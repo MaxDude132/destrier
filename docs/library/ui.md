@@ -139,13 +139,21 @@ fun update(form: Signup, message: Msg) -> Step<Signup, Msg> {
 App(Signup(), view, update)
 ```
 
-With `look = ChoiceLook.Buttons`, a choice is a row of buttons, the chosen one filled in, going on to a next line when they do not fit. `option_style` changes its buttons, and `chosen_style` the chosen one besides. For a keyboard and a screen reader it is the same group as with round buttons:
+With `look = ChoiceLook.Buttons`, a choice is a row of buttons, the chosen one filled in, going on to a next line when they do not fit. `option_style` changes its buttons, `style_of` gives each option a style of its own over that (a function of the option), and `chosen_style` changes the chosen one besides. For a keyboard and a screen reader it is the same group as with round buttons. `label_style` changes the label of a choice, whatever its look:
 
 ```destrier check
-from ui import App, Ui, Step, Style, ChoiceLook, choice
+from ui import App, Ui, Step, Style, Color, ChoiceLook, choice
 
 fun chosen(part: String) -> String {
     part
+}
+
+fun colored(part: String) -> Style {
+    match part {
+        "Verse" => Style(background = Color.hex("#2b6cb0"), color = Color.hex("#ffffff"))
+        "Chorus" => Style(background = Color.hex("#c05621"), color = Color.hex("#ffffff"))
+        _ => Style()
+    }
 }
 
 fun view(part: String) -> Ui<String> {
@@ -156,7 +164,9 @@ fun view(part: String) -> Ui<String> {
         label = "Part",
         look = ChoiceLook.Buttons,
         option_style = Style(corner = 999),
-        chosen_style = Style(bold = true),
+        style_of = colored,
+        chosen_style = Style(bold = true, underline = true),
+        label_style = Style(size = 20, bold = true),
     )
 }
 
@@ -511,6 +521,8 @@ fun branded(plain: Bytes, bold: Bytes) -> Theme {
 ```
 
 A weight or an italic without a file of its own is drawn from the nearest. TrueType and OpenType files (`.ttf`, `.otf`) work everywhere; a page takes `.woff2` too, which a window can't read.
+
+In a page, a `Font` whose name, file, weight and italic are written out (`Font("Familjen Grotesk", asset("fonts/familjen.woff2"))`, anywhere in the program) is there from the first paint: the build writes its file beside the page and names it in the page's head. Text waits a moment for it rather than show in another font first. A font made from values known only as the program runs is loaded once it does.
 
 ### The accent
 

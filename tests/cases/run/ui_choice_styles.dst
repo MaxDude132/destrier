@@ -1,0 +1,50 @@
+// A choice's buttons, each option with a style of its own, and its label's.
+from ui import App, Ui, Step, Style, Color, Border, ChoiceLook, choice, column
+
+fun same(mood: String) -> String {
+    mood
+}
+
+fun colored(mood: String) -> Style {
+    match mood {
+        "Calm" => Style(background = Color.hex("#2266cc"), color = Color.hex("#ffffff"))
+        "Angry" => Style(background = Color.hex("#cc2222"))
+        _ => Style()
+    }
+}
+
+fun view(mood: String) -> Ui<String> {
+    column {
+        choice(
+            mood,
+            ["Calm", "Angry", "Plain"],
+            on_change = same,
+            label = "Mood",
+            look = ChoiceLook.Buttons,
+            option_style = Style(corner = 999),
+            style_of = colored,
+            chosen_style = Style(border = Border(3, Color.hex("#112233"))),
+            label_style = Style(size = 24, color = Color.hex("#aa5500")),
+        )
+        choice(
+            mood,
+            ["Calm", "Angry"],
+            on_change = same,
+            label = "Again",
+            label_style = Style(size = 20),
+        )
+    }
+}
+
+fun update(mood: String, message: String) -> Step<String, String> {
+    Step(message)
+}
+
+app = App("Calm", view, update)
+print(app.test().window(400.0, 300.0).text())
+print(app.test().choose("Mood", "Angry").window(400.0, 300.0).text())
+html = app.test().html()
+fun wanted(line: String) -> Bool {
+    line.contains("#2266cc") || line.contains("#aa5500") || line.contains("<legend")
+}
+print(html.split("}").filter(wanted).join("}\n"))

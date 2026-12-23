@@ -222,5 +222,15 @@ Every design decision, newest areas last, with the date it was made and a link t
 | The `zip` module: `zip_bytes`, `unzip`, `crc32`, in pages too | 2026-12-22 | [item 333](spec-questions.md#item-333) |
 | `save(key, value, done)` tells whether the value was kept | 2026-12-22 | [item 334](spec-questions.md#item-334) |
 | `app.test(storage, storage_full)` answers `load`, `save` and `remove` in `ui` and `browser` | 2026-12-22 | [item 335](spec-questions.md#item-335) |
+| `fold(none, f)`, and generic views whose local functions name the type around them, build | 2026-12-23 | [item 337](spec-questions.md#item-337) |
+| A list returned, bound or given as a default converts its items with `from`, as an argument does | 2026-12-23 | [item 338](spec-questions.md#item-338) |
+| Control characters in a page's address stay encoded until its parts are read | 2026-12-23 | [item 339](spec-questions.md#item-339) |
+| A page's head takes `asset(...).to_base64()`, and names the fonts written in the program | 2026-12-23 | [item 340](spec-questions.md#item-340) |
+| `choice(style_of, label_style)`: a style for each option, and for the label | 2026-12-23 | [item 341](spec-questions.md#item-341) |
+| `items.group_by(key)` gives a map, ordered by key; `first.zip(second)` a list of pairs, as long as the shorter | 2026-12-23 | [item 342](spec-questions.md#item-342) |
+| `map` and `filter` over a nested function without effects run on several cores | 2026-12-23 | [item 343](spec-questions.md#item-343) |
+| A list, map or set in a field that is not read again is added to in place | 2026-12-23 | [item 344](spec-questions.md#item-344) |
+| Type arguments and type parameters may end with a comma | 2026-12-23 | [item 345](spec-questions.md#item-345) |
+| `dst graph` shows the code that compiler-written code stands for | 2026-12-23 | [item 346](spec-questions.md#item-346) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

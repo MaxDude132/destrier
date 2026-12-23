@@ -1,0 +1,50 @@
+// Issue #407: `items.group_by(key)`, a map from each key to the items that
+// have it, in their order.
+class Song {
+    name: String
+    year: Int
+}
+
+class Day {
+    number: Int
+    fun equals(other: Day) -> Bool { self.number == other.number }
+    fun compare(other: Day) -> Int { self.number - other.number }
+}
+
+fun parity(number: Int) -> Int { number % 2 }
+fun year_of(song: Song) -> Int { song.year }
+fun first_letter(song: Song) -> String { song.name.slice(0, 1) }
+fun day_of(song: Song) -> Day { Day(song.year % 3) }
+fun both(song: Song) -> Pair<String, Int> { first_letter(song) -> song.year }
+
+fun group<T>(items: List<T>, key: (T) -> String) -> Map<String, List<T>> { items.group_by(key) }
+
+fun main() {
+    print([1, 2, 3].group_by(parity))
+    songs = [
+        Song("Blue", 1971),
+        Song("Hey", 1968),
+        Song("Bold", 1968),
+        Song("Help", 1965),
+        Song("Hey", 1971),
+    ]
+    fun names(some: List<Song>) -> String {
+        fun name(song: Song) -> String { song.name }
+        some.map(name).join(", ")
+    }
+    for pair in songs.group_by(year_of) {
+        print("{pair.first}: {names(pair.second)}")
+    }
+    for pair in group(songs, first_letter) {
+        print("{pair.first}: {names(pair.second)}")
+    }
+    for pair in songs.group_by(day_of) {
+        print("{pair.first.number}: {names(pair.second)}")
+    }
+    print(songs.group_by(both).length())
+    nothing: List<Song> = []
+    print(nothing.group_by(year_of).length())
+    groups = (0..100000).to_list().group_by(parity)
+    print((groups.get(1) ?? []).length())
+}
+main()

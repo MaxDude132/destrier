@@ -67,6 +67,8 @@ const FUNCTION_BUDGET: u64 = 512;
 const BORROWING: &[(&str, u32)] = &[
     ("destrier_retain", 0),
     ("destrier_release", 0),
+    // Empties a field of the object, and forgets it.
+    ("destrier_give_up_field", 0),
     // Eager list and generator methods call the function value while they
     // run (on the pool for a pure function), and return once all is done.
     ("destrier_list_map", 1),
@@ -79,6 +81,7 @@ const BORROWING: &[(&str, u32)] = &[
     ("destrier_list_search", 1),
     ("destrier_list_sorted_by", 1),
     ("destrier_list_extreme_by", 1),
+    ("destrier_list_group_by", 1),
     ("destrier_list_fold", 2),
     ("destrier_generator_fold", 2),
 ];

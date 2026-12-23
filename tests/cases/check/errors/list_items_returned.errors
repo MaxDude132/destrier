@@ -1,0 +1,22 @@
+error: expected `Dog`, found `Price`
+ --> check/errors/list_items_returned.dst:3:38
+  |
+3 | fun dogs() -> List<Dog> { [Dog("a"), Price(3)] }
+  |                                      ^^^^^^^^ an item of a `List<Dog>`
+  = help: `Price` has no field `name`
+
+error: expected `Dog`, found `Price`
+ --> check/errors/list_items_returned.dst:4:63
+  |
+4 | fun returned(x: Bool) -> List<Dog> { if x { return [Dog("a"), Price(3)] }
+  |                                                               ^^^^^^^^ an item of a `List<Dog>`
+  = help: `Price` has no field `name`
+
+error: expected `Dog`, found `Price`
+ --> check/errors/list_items_returned.dst:6:31
+  |
+6 | found: List<Dog> = [Dog("a"), Price(3)]
+  |                               ^^^^^^^^ an item of a `List<Dog>`
+  = help: `Price` has no field `name`
+
+3 errors found in check/errors/list_items_returned.dst

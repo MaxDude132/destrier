@@ -96,6 +96,7 @@ pub fn format_program(program: &Program, text: &str) -> String {
                 used: Cell::new(false),
             })
             .collect(),
+        types_on_one_line: Cell::new(false),
         private: program.private.iter().map(|name| name.span).collect(),
     };
     let doc = formatter.program(program);
@@ -346,6 +347,10 @@ struct Formatter<'a> {
     comments: Vec<Comment>,
     /// The name spans of declarations written `private`.
     private: HashSet<Span>,
+    /// Set in a type that stays on one line: what a function returns (its
+    /// parameters are laid over several lines instead) and the type
+    /// arguments of a call.
+    types_on_one_line: Cell<bool>,
 }
 
 /// How tightly an expression binds, loosest first (see the table at the top
@@ -1123,7 +1128,10 @@ impl Formatter<'_> {
 
     fn return_type(&self, return_type: &Option<TypeExpression>) -> Doc {
         match return_type {
-            Some(return_type) => concat(vec![text(" -> "), self.type_expression(return_type)]),
+            Some(return_type) => concat(vec![
+                text(" -> "),
+                self.on_one_line(|| self.type_expression(return_type)),
+            ]),
             None => concat(Vec::new()),
         }
     }
@@ -1271,6 +1279,26 @@ impl Formatter<'_> {
 
     // ----- Types -----------------------------------------------------------
 
+    /// `<String, List<Int>>`, or one type per line when it doesn't fit.
+    fn type_arguments(&self, arguments: &[TypeExpression]) -> Doc {
+        let types = arguments
+            .iter()
+            .map(|argument| self.type_at(argument, 0))
+            .collect();
+        if self.types_on_one_line.get() {
+            concat(vec![text("<"), join(types, vec![text(", ")]), text(">")])
+        } else {
+            bracketed("<", types, ">")
+        }
+    }
+
+    fn on_one_line(&self, write: impl FnOnce() -> Doc) -> Doc {
+        let before = self.types_on_one_line.replace(true);
+        let doc = write();
+        self.types_on_one_line.set(before);
+        doc
+    }
+
     fn type_expression(&self, type_expression: &TypeExpression) -> Doc {
         self.type_at(type_expression, 0)
     }
@@ -1291,18 +1319,7 @@ impl Formatter<'_> {
                 if arguments.is_empty() {
                     text(&name.name)
                 } else {
-                    concat(vec![
-                        text(&name.name),
-                        text("<"),
-                        join(
-                            arguments
-                                .iter()
-                                .map(|argument| self.type_at(argument, 0))
-                                .collect(),
-                            vec![text(", ")],
-                        ),
-                        text(">"),
-                    ])
+                    concat(vec![text(&name.name), self.type_arguments(arguments)])
                 }
             }
             TypeKind::Unit => text("()"),
@@ -1336,7 +1353,7 @@ impl Formatter<'_> {
                 concat(vec![
                     bracketed("(", parameters, ")"),
                     text(" -> "),
-                    self.type_at(return_type, 0),
+                    self.on_one_line(|| self.type_at(return_type, 0)),
                 ])
             }
         };
@@ -1462,17 +1479,10 @@ impl Formatter<'_> {
             ExpressionKind::Unit => text("()"),
             ExpressionKind::String(parts) => self.string(expression.span, parts),
             ExpressionKind::Name(name) => text(name),
-            ExpressionKind::TypeApplied { name, types } => {
-                let mut parts = vec![text(&name.name), text("<")];
-                for (index, type_expression) in types.iter().enumerate() {
-                    if index > 0 {
-                        parts.push(text(", "));
-                    }
-                    parts.push(self.type_expression(type_expression));
-                }
-                parts.push(text(">"));
-                concat(parts)
-            }
+            ExpressionKind::TypeApplied { name, types } => concat(vec![
+                text(&name.name),
+                self.on_one_line(|| self.type_arguments(types)),
+            ]),
             ExpressionKind::SelfValue => text("self"),
             ExpressionKind::List(items) => {
                 let docs = |formatter: &Self| {

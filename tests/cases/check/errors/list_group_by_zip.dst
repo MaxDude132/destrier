@@ -1,0 +1,8 @@
+fun half(number: Int) -> Int? { none }
+fun length(text: String) -> Int { text.length() }
+
+print([1].group_by(half))
+print([1].group_by(3))
+print([1].group_by(length))
+print([1].zip(3))
+print([1].zip())

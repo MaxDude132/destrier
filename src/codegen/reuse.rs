@@ -16,179 +16,315 @@
 //! `if`, `match` and `return`. Inside loops, lazy `for`, `??`, `&&`, `||`,
 //! presence checks and closures nothing counts, which keeps the analysis
 //! simple and safe.
+//!
+//! A field of a binding counts too: in `Made(items = made.items.append(item),
+//! count = made.count + 1)`, `made.items` is read for the last time, though
+//! `made` is not. When nothing else holds the object `made` either, its
+//! field is emptied just before the append (`destrier_give_up_field`), and
+//! the list has one holder again. Nothing reads the empty field: the object
+//! is only dropped after that, or read for its other fields.
 
 use crate::source::Span;
 use crate::stable::HashSet;
 use crate::syntax::*;
 
-/// Names that may be read after the code being looked at.
+/// What code reads of a binding.
+#[derive(Clone, PartialEq, Eq)]
+enum Part {
+    Whole,
+    /// `made.items`
+    Field(String),
+    /// `made.with(items = ...)` copies the fields it is not given.
+    AllBut(Vec<String>),
+}
+
+type Read = (String, Part);
+
+/// What may be read after the code being looked at.
 #[derive(Clone, Default)]
-struct Live(HashSet<String>);
+struct Live(Vec<Read>);
 
 impl Live {
-    fn with(&self, names: &[String]) -> Live {
-        let mut set = self.0.clone();
-        set.extend(names.iter().cloned());
-        Live(set)
+    fn with(&self, reads: &[Read]) -> Live {
+        let mut all = self.0.clone();
+        for read in reads {
+            if !all.contains(read) {
+                all.push(read.clone());
+            }
+        }
+        Live(all)
     }
 
-    fn contains(&self, name: &str) -> bool {
-        self.0.contains(name)
+    /// Whether any part of the binding is read.
+    fn reads(&self, name: &str) -> bool {
+        self.0.iter().any(|(other, _)| other == name)
+    }
+
+    fn reads_field(&self, name: &str, field: &str) -> bool {
+        self.0.iter().any(|(other, part)| {
+            other == name
+                && match part {
+                    Part::Whole => true,
+                    Part::Field(other) => other == field,
+                    Part::AllBut(others) => !others.iter().any(|other| other == field),
+                }
+        })
+    }
+}
+
+/// The names of every method, which a field of the same name is not told
+/// from here: `made.items` reads all of `made` if `items` is a method.
+pub type Methods = HashSet<String>;
+
+pub fn methods<'a>(functions: impl Iterator<Item = &'a Function>) -> Methods {
+    functions
+        .map(|function| {
+            let name = function.name.name.as_str();
+            name.rsplit_once('.').map_or(name, |(_, last)| last).into()
+        })
+        .collect()
+}
+
+/// `made.items`: the binding and the field, when it is a field of a binding.
+pub fn binding_field(expression: &Expression) -> Option<(&str, &str)> {
+    let ExpressionKind::Field { object, field } = &expression.kind else {
+        return None;
+    };
+    Some((binding(object)?, &field.name))
+}
+
+fn binding(expression: &Expression) -> Option<&str> {
+    match &expression.kind {
+        ExpressionKind::Name(name) => Some(name),
+        ExpressionKind::SelfValue => Some("self"),
+        _ => None,
     }
 }
 
 /// The spans of the `Name` expressions in a function body that read their
-/// binding for the last time.
-pub fn last_uses(body: &Block, found: &mut HashSet<Span>) {
+/// binding for the last time, and of the `Field` expressions on a binding
+/// that read that field for the last time.
+pub fn last_uses(body: &Block, methods: &Methods, found: &mut HashSet<Span>) {
     // Under the debugger a value is never taken over: it shows them all.
     if crate::probes::mode() == Some(crate::probes::Mode::Debug) {
         return;
     }
-    block(body, &Live::default(), found);
+    Finder { methods, found }.block(body, &Live::default());
 }
 
-fn names_in(expression: &Expression) -> Vec<String> {
-    let mut names = Vec::new();
-    super::lower::collect_names(expression, &mut names);
-    names
+struct Finder<'a> {
+    methods: &'a Methods,
+    found: &'a mut HashSet<Span>,
 }
 
-fn names_in_statement(statement: &Statement) -> Vec<String> {
-    let mut names = Vec::new();
-    super::parallel::collect_statement_names(statement, &mut names);
-    names
-}
-
-fn block(block: &Block, after: &Live, found: &mut HashSet<Span>) {
-    let statements = &block.statements;
-    for (index, statement) in statements.iter().enumerate() {
-        let mut later = Vec::new();
-        for next in &statements[index + 1..] {
-            later.extend(names_in_statement(next));
-        }
-        let live = after.with(&later);
-        match statement {
-            Statement::Binding { value, .. } => expression(value, &live, found),
-            Statement::Expression(value) => expression(value, &live, found),
-            Statement::Function(_) => {}
-        }
-    }
-}
-
-/// Children that are all evaluated, in some order: each may be the last use
-/// only if no other child reads the same name.
-fn together(children: &[&Expression], after: &Live, found: &mut HashSet<Span>) {
-    let names: Vec<Vec<String>> = children.iter().map(|child| names_in(child)).collect();
-    for (index, child) in children.iter().enumerate() {
-        let mut others = Vec::new();
-        for (other, list) in names.iter().enumerate() {
-            if other != index {
-                others.extend(list.iter().cloned());
-            }
-        }
-        expression(child, &after.with(&others), found);
-    }
-}
-
-fn expression(expression_: &Expression, after: &Live, found: &mut HashSet<Span>) {
-    match &expression_.kind {
-        ExpressionKind::Name(name) => {
-            if !after.contains(name) {
-                found.insert(expression_.span);
-            }
-        }
-        ExpressionKind::Field { object, .. } => expression(object, after, found),
-        ExpressionKind::Unary { operand, .. } => expression(operand, after, found),
-        ExpressionKind::Binary {
-            operator: BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Default,
-            ..
-        } => {}
-        ExpressionKind::Binary { left, right, .. } => together(&[left, right], after, found),
-        ExpressionKind::Index { object, index } => together(&[object, index], after, found),
-        ExpressionKind::List(items) => {
-            let children: Vec<&Expression> = items.iter().collect();
-            together(&children, after, found);
-        }
-        ExpressionKind::String(parts) => {
-            let children: Vec<&Expression> = parts
-                .iter()
-                .filter_map(|part| match part {
-                    StringPart::Interpolation(inner) => Some(inner),
-                    StringPart::Text(_) => None,
-                })
-                .collect();
-            together(&children, after, found);
-        }
-        // `items.method(arguments)`: the arguments are evaluated, owned,
-        // before the method runs, so the receiver's read is the last one
-        // even when they read the same name (`counts.with(key,
-        // counts.get(key) ?? 0)`). They never take it themselves.
-        ExpressionKind::Call { callee, arguments }
-            if matches!(&callee.kind, ExpressionKind::Field { object, .. }
-                if matches!(object.kind, ExpressionKind::Name(_))) =>
-        {
-            let receiver = names_in(callee);
-            let children: Vec<&Expression> =
-                arguments.iter().map(|argument| &argument.value).collect();
-            together(&children, &after.with(&receiver), found);
-            // A closure among them that captures the receiver holds a
-            // reference, which the runtime sees in the count.
-            expression(callee, after, found);
-        }
-        ExpressionKind::Call { callee, arguments } => {
-            let mut children: Vec<&Expression> = vec![callee];
-            children.extend(arguments.iter().map(|argument| &argument.value));
-            together(&children, after, found);
-        }
-        ExpressionKind::PassUp(inner, _) => expression(inner, after, found),
-        // Nothing runs after these but the function's exit.
-        ExpressionKind::Return(Some(value)) | ExpressionKind::Fail(value) => {
-            expression(value, &Live::default(), found)
-        }
-        ExpressionKind::Block(inner) => block(inner, after, found),
-        ExpressionKind::If {
-            condition,
-            then_block,
-            else_branch,
-        } => {
-            let mut branches = Vec::new();
-            for statement in &then_block.statements {
-                branches.extend(names_in_statement(statement));
-            }
-            if let Some(branch) = else_branch {
-                branches.extend(names_in(branch));
-            }
-            expression(condition, &after.with(&branches), found);
-            // `if x is Pattern` binds parts of `x` for the body.
-            let branch_after = if matches!(condition.kind, ExpressionKind::Is { .. }) {
-                after.with(&names_in(condition))
-            } else {
-                after.clone()
+impl Finder<'_> {
+    /// What evaluating an expression may read, now or later.
+    fn reads_in(&self, expression: &Expression) -> Vec<Read> {
+        let mut reads: Vec<Read> = Vec::new();
+        // Parts of an expression already looked at: `visit` comes to the
+        // whole before its parts.
+        let mut seen: Vec<*const Expression> = Vec::new();
+        super::parallel::visit(expression, &mut |expression| {
+            let read = match &expression.kind {
+                _ if seen.contains(&std::ptr::from_ref(expression)) => return,
+                ExpressionKind::Call { callee, arguments } => {
+                    let Some(read) = self.receiver_read(callee, arguments) else {
+                        return;
+                    };
+                    seen.push(std::ptr::from_ref(&**callee));
+                    if let ExpressionKind::Field { object, .. } = &callee.kind {
+                        seen.push(std::ptr::from_ref(&**object));
+                    }
+                    read
+                }
+                ExpressionKind::Field { object, .. } => {
+                    let Some((name, field)) = binding_field(expression) else {
+                        return;
+                    };
+                    if self.methods.contains(field) {
+                        return;
+                    }
+                    seen.push(std::ptr::from_ref(&**object));
+                    (name.to_string(), Part::Field(field.to_string()))
+                }
+                _ => match binding(expression) {
+                    Some(name) => (name.to_string(), Part::Whole),
+                    None => return,
+                },
             };
-            self::block(then_block, &branch_after, found);
-            if let Some(branch) = else_branch {
-                expression(branch, &branch_after, found);
+            if !reads.contains(&read) {
+                reads.push(read);
+            }
+        });
+        reads
+    }
+
+    /// What `made.method(arguments)` reads of `made`, a binding.
+    fn receiver_read(&self, callee: &Expression, arguments: &[Argument]) -> Option<Read> {
+        let (name, method) = binding_field(callee)?;
+        let given: Option<Vec<String>> = arguments
+            .iter()
+            .map(|argument| argument.name.as_ref().map(|name| name.name.clone()))
+            .collect();
+        let part = match given {
+            Some(given) if method == "with" && !self.methods.contains(method) => {
+                Part::AllBut(given)
+            }
+            _ => Part::Whole,
+        };
+        Some((name.to_string(), part))
+    }
+
+    fn reads_in_statement(&self, statement: &Statement) -> Vec<Read> {
+        match statement {
+            Statement::Binding { value, .. } | Statement::Expression(value) => self.reads_in(value),
+            Statement::Function(_) => Vec::new(),
+        }
+    }
+
+    fn block(&mut self, block: &Block, after: &Live) {
+        let statements = &block.statements;
+        for (index, statement) in statements.iter().enumerate() {
+            let mut later = Vec::new();
+            for next in &statements[index + 1..] {
+                later.extend(self.reads_in_statement(next));
+            }
+            let live = after.with(&later);
+            match statement {
+                Statement::Binding { value, .. } => self.expression(value, &live),
+                Statement::Expression(value) => self.expression(value, &live),
+                Statement::Function(_) => {}
             }
         }
-        ExpressionKind::Match { subject, arms } => {
-            let mut in_arms = Vec::new();
-            for arm in arms {
-                in_arms.extend(names_in(&arm.body));
-                if let Some(guard) = &arm.guard {
-                    in_arms.extend(names_in(guard));
+    }
+
+    /// Children that are all evaluated, in some order: each may be the last use
+    /// only if no other child reads the same name.
+    fn together(&mut self, children: &[&Expression], after: &Live) {
+        let names: Vec<Vec<Read>> = children.iter().map(|child| self.reads_in(child)).collect();
+        for (index, child) in children.iter().enumerate() {
+            let mut others = Vec::new();
+            for (other, list) in names.iter().enumerate() {
+                if other != index {
+                    others.extend(list.iter().cloned());
                 }
             }
-            expression(subject, &after.with(&in_arms), found);
-            // The arms' bindings may borrow from the subject.
-            let arm_after = after.with(&names_in(subject));
-            for arm in arms {
-                if arm.guard.is_none() {
-                    expression(&arm.body, &arm_after, found);
-                }
-            }
+            self.expression(child, &after.with(&others));
         }
-        // Loops, lazy code, conditional operands, closures and the rest: no
-        // last uses inside.
-        _ => {}
+    }
+
+    fn expression(&mut self, expression_: &Expression, after: &Live) {
+        match &expression_.kind {
+            ExpressionKind::Name(name) => {
+                if !after.reads(name) {
+                    self.found.insert(expression_.span);
+                }
+            }
+            ExpressionKind::Field { object, .. } => {
+                if let Some((name, field)) = binding_field(expression_)
+                    && !self.methods.contains(field)
+                    && !after.reads_field(name, field)
+                {
+                    self.found.insert(expression_.span);
+                }
+                self.expression(object, after)
+            }
+            ExpressionKind::Unary { operand, .. } => self.expression(operand, after),
+            ExpressionKind::Binary {
+                operator: BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Default,
+                ..
+            } => {}
+            ExpressionKind::Binary { left, right, .. } => self.together(&[left, right], after),
+            ExpressionKind::Index { object, index } => self.together(&[object, index], after),
+            ExpressionKind::List(items) => {
+                let children: Vec<&Expression> = items.iter().collect();
+                self.together(&children, after);
+            }
+            ExpressionKind::String(parts) => {
+                let children: Vec<&Expression> = parts
+                    .iter()
+                    .filter_map(|part| match part {
+                        StringPart::Interpolation(inner) => Some(inner),
+                        StringPart::Text(_) => None,
+                    })
+                    .collect();
+                self.together(&children, after);
+            }
+            // `items.method(arguments)`: the arguments are evaluated, owned,
+            // before the method runs, so the receiver's read is the last one
+            // even when they read the same name (`counts.with(key,
+            // counts.get(key) ?? 0)`). They never take it themselves. The
+            // same goes for a field, `made.counts.with(...)`.
+            ExpressionKind::Call { callee, arguments }
+                if matches!(&callee.kind, ExpressionKind::Field { object, .. }
+                    if binding(object).is_some() || binding_field(object).is_some()) =>
+            {
+                let receiver = match self.receiver_read(callee, arguments) {
+                    Some(read) => vec![read],
+                    None => self.reads_in(callee),
+                };
+                let children: Vec<&Expression> =
+                    arguments.iter().map(|argument| &argument.value).collect();
+                self.together(&children, &after.with(&receiver));
+                // A closure among them that captures the receiver holds a
+                // reference, which the runtime sees in the count.
+                self.expression(callee, after);
+            }
+            ExpressionKind::Call { callee, arguments } => {
+                let mut children: Vec<&Expression> = vec![callee];
+                children.extend(arguments.iter().map(|argument| &argument.value));
+                self.together(&children, after);
+            }
+            ExpressionKind::PassUp(inner, _) => self.expression(inner, after),
+            // Nothing runs after these but the function's exit.
+            ExpressionKind::Return(Some(value)) | ExpressionKind::Fail(value) => {
+                self.expression(value, &Live::default())
+            }
+            ExpressionKind::Block(inner) => self.block(inner, after),
+            ExpressionKind::If {
+                condition,
+                then_block,
+                else_branch,
+            } => {
+                let mut branches = Vec::new();
+                for statement in &then_block.statements {
+                    branches.extend(self.reads_in_statement(statement));
+                }
+                if let Some(branch) = else_branch {
+                    branches.extend(self.reads_in(branch));
+                }
+                self.expression(condition, &after.with(&branches));
+                // `if x is Pattern` binds parts of `x` for the body.
+                let branch_after = if matches!(condition.kind, ExpressionKind::Is { .. }) {
+                    after.with(&self.reads_in(condition))
+                } else {
+                    after.clone()
+                };
+                self.block(then_block, &branch_after);
+                if let Some(branch) = else_branch {
+                    self.expression(branch, &branch_after);
+                }
+            }
+            ExpressionKind::Match { subject, arms } => {
+                let mut in_arms = Vec::new();
+                for arm in arms {
+                    in_arms.extend(self.reads_in(&arm.body));
+                    if let Some(guard) = &arm.guard {
+                        in_arms.extend(self.reads_in(guard));
+                    }
+                }
+                self.expression(subject, &after.with(&in_arms));
+                // The arms' bindings may borrow from the subject.
+                let arm_after = after.with(&self.reads_in(subject));
+                for arm in arms {
+                    if arm.guard.is_none() {
+                        self.expression(&arm.body, &arm_after);
+                    }
+                }
+            }
+            // Loops, lazy code, conditional operands, closures and the rest: no
+            // last uses inside.
+            _ => {}
+        }
     }
 }

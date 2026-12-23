@@ -1,0 +1,55 @@
+// Issue #412: the items of a list with loops in it are code the compiler
+// writes, with no text of its own to show.
+class Packed {
+    name: String
+    bytes: Bytes
+    sum: Int
+}
+fun packed(name: String, bytes: Bytes) -> Packed {
+    Packed(name = name, bytes = bytes, sum = checksum(bytes))
+}
+fun zip_file(files: List<Packed>) -> Bytes {
+    fun size(file: Packed) -> Int { 30 + file.name.to_bytes().length() + file.bytes.length() }
+    fun entry(file: Packed) -> List<Bytes> {
+        [
+            about(file),
+        ]
+    }
+    fun start_of(index: Int) -> Int { files.take(index).map(size).sum() }
+    fun listed(numbered: Pair<Int, Packed>) -> Bytes {
+        file = numbered.second
+        Bytes.join(
+            [
+            ],
+        )
+    }
+    list = Bytes.join(files.with_index().map(listed))
+    Bytes.join(
+        [for file in files { for piece in entry(file) { piece } }] +
+            [
+            ],
+    )
+}
+private fun version() -> Int { 10 }
+private fun about(file: Packed) -> Bytes {
+    Bytes.join(
+        [
+            number(file.bytes.length(), 4),
+        ],
+    )
+}
+private fun number(value: Int, size: Int) -> Bytes {
+    Bytes.from_int_little(value, size) ?? panic("{value} does not fit in {size} bytes")
+}
+fun checksum(bytes: Bytes) -> Int {
+    fun divided(left: Int, bit: Int) -> Int {
+        if left & 1 == 1 { left >> 1 ^ 0xedb88320 } else { left >> 1 }
+    }
+    fun remainder(value: Int) -> Int { (0..8).fold(value, divided) }
+    remainders = (0..256).map(remainder).to_list()
+    fun add(left: Int, index: Int) -> Int {
+        byte = bytes.get(index) ?? 0
+        left >> 8 ^ (remainders.get((left ^ byte) & 0xff) ?? 0)
+    }
+    (0..bytes.length()).fold(0xffffffff, add) ^ 0xffffffff
+}

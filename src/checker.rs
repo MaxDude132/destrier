@@ -44,6 +44,11 @@ pub struct Checked {
     /// Every function declared inside a function body, by the span of its
     /// name.
     pub local_functions: HashMap<Span, LocalFunction>,
+    /// For each lifted local function that needs them, the type parameters
+    /// of the functions around it that it speaks of: its own parameters may
+    /// not tell what they stand for (`fun shapes(size: Size) -> Scene<M>`
+    /// inside `strip<M>`). Filled in by [`crate::lift`].
+    pub outer_parameters: HashMap<String, Vec<String>>,
     /// Local functions with default values, by where their name starts,
     /// for the helpers of calls leaving arguments out.
     pub local_defaults: HashMap<usize, Function>,
@@ -190,6 +195,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         annotations: std::mem::take(&mut checker.annotations),
         expression_types: std::mem::take(&mut checker.expression_types),
         local_functions: std::mem::take(&mut checker.local_functions),
+        outer_parameters: HashMap::default(),
         local_defaults: std::mem::take(&mut checker.local_defaults),
         json_requests: std::mem::take(&mut checker.json_requests),
         equality_requests: std::mem::take(&mut checker.equality_requests),
@@ -248,6 +254,16 @@ fn is_built_in_value(ty: &Type) -> bool {
             | Type::Set(_)
             | Type::Generator(_)
     )
+}
+
+/// The type of the items of a list that goes where `expected` is wanted:
+/// its item type converts them (see `converts_item`).
+fn items_type(expected: &Type) -> Option<Type> {
+    match expected {
+        Type::List(item) => Some((**item).clone()),
+        Type::Optional(inner) | Type::Fallible(inner, _) => items_type(inner),
+        _ => None,
+    }
 }
 
 /// The names of `name` and the parameters after it.
@@ -2306,7 +2322,9 @@ impl Checker {
             }
         }
 
+        let hint = std::mem::replace(&mut self.item_hint, items_type(&signature.return_type));
         let body_type = self.block_contents(&function.body, true);
+        self.item_hint = hint;
         self.type_parameters
             .truncate(self.type_parameters.len() - pushed);
         self.check_returned(function, signature, &body_type);
@@ -2325,7 +2343,9 @@ impl Checker {
         later: &[String],
     ) {
         let errors = self.diagnostics.len();
+        let hint = std::mem::replace(&mut self.item_hint, items_type(expected));
         let ty = self.expression(default, true);
+        self.item_hint = hint;
         // Naming one that comes after is the likely mistake.
         for diagnostic in &mut self.diagnostics[errors..] {
             if let Some(unknown) = diagnostic
@@ -2387,6 +2407,30 @@ impl Checker {
         self.context = None;
     }
 
+    /// Reports the item of the list literal `value` that is not what
+    /// `expected` lists, when its items are of types with nothing in
+    /// common: their list's own type (`List<{}>`) says nothing. Gives
+    /// whether it did.
+    fn misfit_item(&mut self, value: &Expression, actual: &Type, expected: &Type) -> bool {
+        let made_up = matches!(actual, Type::List(element)
+            if matches!(&**element, Type::Shape(shape) if shape.name.is_none()));
+        let (ExpressionKind::List(items), true, Some(wanted)) =
+            (&value.kind, made_up, items_type(expected))
+        else {
+            return false;
+        };
+        let misfit = items.iter().find_map(|item| {
+            let ty = self.expression_types.get(&item.span)?;
+            (!self.types.fits(ty, &wanted)).then(|| (ty.clone(), item.span))
+        });
+        let Some((ty, span)) = misfit else {
+            return false;
+        };
+        let context = format!("an item of a `{}`", self.display(expected));
+        self.mismatch(&ty, &wanted, span, &context);
+        true
+    }
+
     /// Checks what a body gives back against the declared return type.
     fn check_returned(&mut self, function: &Function, signature: &Signature, body_type: &Type) {
         let body_type = body_type.clone();
@@ -2419,6 +2463,11 @@ impl Checker {
                 _ => {}
             }
         } else if !self.types.fits(&body_type, &return_type) {
+            if let Some(Statement::Expression(last)) = function.body.statements.last()
+                && self.misfit_item(last, &body_type, &return_type)
+            {
+                return;
+            }
             let message = format!(
                 "`{}` returns `{}`, but its body ends with `{}`",
                 function.name.name,
@@ -2777,12 +2826,15 @@ impl Checker {
                     Some(annotated) => self.await_function(value, annotated),
                     None => self.function_hint.take(),
                 };
+                self.item_hint = annotated.as_ref().and_then(items_type);
                 let value_type = self.expression(value, true);
                 self.function_hint = awaited;
                 self.item_hint = hint;
                 let ty = match annotated {
                     Some(annotated) => {
-                        if !self.types.fits(&value_type, &annotated) {
+                        if !self.types.fits(&value_type, &annotated)
+                            && !self.misfit_item(value, &value_type, &annotated)
+                        {
                             self.mismatch(
                                 &value_type,
                                 &annotated,
@@ -3539,9 +3591,13 @@ impl Checker {
                 }
                 match value {
                     Some(value) => {
+                        let hint = std::mem::replace(&mut self.item_hint, items_type(&return_type));
                         let ty = self.expression(value, true);
+                        self.item_hint = hint;
                         self.check_kept_resource(&ty, value.span, "`return`");
-                        if !self.types.fits(&ty, &return_type) {
+                        if !self.types.fits(&ty, &return_type)
+                            && !self.misfit_item(value, &ty, &return_type)
+                        {
                             let message =
                                 format!("the function returns `{}`", self.display(&return_type));
                             self.mismatch(&ty, &return_type, value.span, &message);
@@ -3853,7 +3909,9 @@ impl Checker {
                 }
             }
         }
+        let hint = std::mem::replace(&mut self.item_hint, items_type(&signature.return_type));
         let body_type = self.block_contents(&function.body, true);
+        self.item_hint = hint;
         self.check_returned(function, &signature, &body_type);
         self.report_unhandled_bindings_from(boundary);
         self.pop_scope();
@@ -5572,8 +5630,8 @@ impl Checker {
                 _ if crate::items::is_flatten(description.trim_matches('`')) => {
                     self.item_hint.clone()
                 }
-                Some((_, Type::List(item))) => Some((**item).clone()),
-                _ => None,
+                Some((_, ty)) => items_type(ty),
+                None => None,
             };
             let saved = std::mem::replace(&mut self.item_hint, hint);
             let awaited = match parameter {
@@ -7101,8 +7159,12 @@ impl Checker {
                 | "sorted_by"
                 | "sorted_by_descending"
                 | "minimum_by"
-                | "maximum_by",
+                | "maximum_by"
+                | "group_by",
             ) => Some(self.list_test_method(element, field, arguments, span)),
+            (Type::List(element) | Type::Generator(element), "zip") => {
+                Some(self.zip(element, arguments, span))
+            }
             (Type::List(element), "with_index") => {
                 let signature = Signature {
                     defaults: None,
@@ -7457,6 +7519,37 @@ impl Checker {
         Type::Error
     }
 
+    /// `first.zip(second)`: a list of pairs, from a list or a generator of
+    /// any items.
+    fn zip(&mut self, element: &Type, arguments: &[Argument], span: Span) -> Type {
+        let parameters = vec![("other".to_string(), Type::Error)];
+        let matched = self.match_arguments(&parameters, arguments, span, "`.zip`");
+        let Some(Some((other, other_span))) = matched.first().cloned() else {
+            return Type::Error;
+        };
+        match other {
+            Type::List(other) | Type::Generator(other) => {
+                let pair = self.pair_type(element.clone(), *other);
+                Type::List(Box::new(pair))
+            }
+            Type::Error => Type::Error,
+            other => {
+                self.error(
+                    Diagnostic::error(
+                        format!(
+                            "`.zip` needs a list or a generator, but this is `{}`",
+                            self.display(&other)
+                        ),
+                        other_span,
+                    )
+                    .with_label("not a list")
+                    .with_help("`.zip` pairs the items at the same positions: `names.zip(ages)`"),
+                );
+                Type::Error
+            }
+        }
+    }
+
     /// List methods that call a function on each item: `find`, `any`, `all`
     /// and `count` take a test, `sorted_by` and `sorted_by_descending` a key.
     fn list_test_method(
@@ -7472,10 +7565,13 @@ impl Checker {
             "find" | "minimum_by" | "maximum_by" => Type::optional(item.clone()),
             "any" | "all" => Type::Bool,
             "count" => Type::Int,
+            // Told by what the key function gives, below.
+            "group_by" => Type::Error,
             _ => Type::List(Box::new(item.clone())),
         };
+        let grouping = method == "group_by";
         let sorting = method.starts_with("sorted_by") || method.ends_with("imum_by");
-        let parameter = if sorting { "key" } else { "test" };
+        let parameter = if sorting || grouping { "key" } else { "test" };
         let description = format!("`.{method}`");
         let parameters = vec![(parameter.to_string(), any_function(1))];
         let matched = self.match_arguments(&parameters, arguments, span, &description);
@@ -7489,6 +7585,11 @@ impl Checker {
             format!(
                 "`fun key(item: {}) -> Int` (or `Float`, `String`, or a pair or a list of these \
                  for several keys in turn)",
+                self.display(&item)
+            )
+        } else if grouping {
+            format!(
+                "`fun key(item: {}) -> K`, with a `K` that can be the key of a map",
                 self.display(&item)
             )
         } else {
@@ -7513,7 +7614,7 @@ impl Checker {
         let returns = if sorting {
             self.is_sort_key(&signature.return_type)
         } else {
-            signature.return_type == Type::Bool
+            grouping || signature.return_type == Type::Bool
         };
         if !takes_item || !returns {
             self.error(
@@ -7527,6 +7628,13 @@ impl Checker {
                 .with_label("incompatible function")
                 .with_help(format!("the function should look like {shape}")),
             );
+        } else if grouping {
+            let key = signature.return_type.clone();
+            if key.is_error() {
+                return Type::Error;
+            }
+            self.require_key(&key, function_span, "the keys of `.group_by`");
+            return Type::Map(Box::new(key), Box::new(Type::List(Box::new(item))));
         }
         result
     }

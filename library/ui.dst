@@ -782,6 +782,10 @@ enum TextAlign {
 //     font = Font("Familjen Grotesk", asset("fonts/familjen.ttf"))
 //     App(state, view, update, theme = Theme(font = "Familjen Grotesk", fonts = [font]))
 //
+// A page built with a `Font` of written values (a name, an `asset`) also has
+// the file beside it and named in its HTML, so that the first text shown is
+// in the font already.
+//
 // `weight` is how bold its letters are (400 for plain, 700 for bold), for a
 // family given as several files; a face it has no file for is drawn from the
 // nearest. TrueType and OpenType files (`.ttf`, `.otf`) work everywhere; a
@@ -1355,19 +1359,22 @@ enum ChoiceLook {
     Buttons
 }
 
-// How a choice's options look: as buttons or not, a button's style, and the
-// style laid over it for the option chosen.
+// How a choice looks: as buttons or not, each option's style, the style laid
+// over it for the option chosen, and the label's.
 class Faces {
     buttons: Bool = false
-    option: Style = Style()
+    options: List<Style> = []
     chosen: Style = Style()
+    label: Style = Style()
 }
 
 // One of `options`, `selected` the one chosen, shown as a group of round
 // buttons, or as a row of buttons with `look = ChoiceLook.Buttons`; `names`
 // gives the text shown for an option (the option itself when it has none).
 // `on_change` gets the option chosen. `option_style` changes the buttons of a
-// row, and `chosen_style` the chosen one's besides.
+// row, `style_of` gives one option's its own style over that, and
+// `chosen_style` changes the chosen one's besides. `label_style` changes the
+// label.
 fun choice<M>(
     selected: String,
     options: List<String>,
@@ -1382,9 +1389,14 @@ fun choice<M>(
     look: ChoiceLook = ChoiceLook.Radios,
     option_style: Style = Style(),
     chosen_style: Style = Style(),
+    style_of: ((String) -> Style)? = none,
+    label_style: Style = Style(),
 ) -> Ui<M> {
     fun named(option: String) -> Pair<String, String> {
         option -> names.get(option) ?? option
+    }
+    fun styled_option(option: String) -> Style {
+        style_of? { option_style.merge(style_of(option)) } else { option_style }
     }
     changed = if enabled { edits(on_change) } else { [] }
     Ui.Choice(
@@ -1394,7 +1406,7 @@ fun choice<M>(
         enabled,
         changed,
         false,
-        Faces(look == ChoiceLook.Buttons, option_style, chosen_style),
+        Faces(look == ChoiceLook.Buttons, options.map(styled_option), chosen_style, label_style),
         Look(style, id, tooltip, hidden),
     )
 }
@@ -3476,7 +3488,8 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                 )
                 return element("label", "field", look, [], field_parts(label, box, ""))
             }
-            fun option(each: Pair<String, String>) -> Lowered<M> {
+            fun option(entry: Pair<Int, Pair<String, String>>) -> Lowered<M> {
+                each = entry.second
                 button: Html<M> = Html.Element(
                     "input",
                     [
@@ -3495,7 +3508,7 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                 if faces.buttons {
                     // The round button is there, unseen, for the keyboard and
                     // screen readers.
-                    face: Look<M> = Look(face_of(faces, each.first == selected))
+                    face: Look<M> = Look(face_of(faces, entry.first, each.first == selected))
                     return element(
                         "label",
                         "pick",
@@ -3514,22 +3527,14 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                 )
             }
             legend_words: Html<M> = Html.Text(label)
+            legend_look: Look<M> = Look(faces.label)
             legend: List<Lowered<M>> = if label != "" {
-                [
-                    Lowered(
-                        Html.Element(
-                            "legend",
-                            [Attribute.Property("class", "ui-field-label")],
-                            [legend_words],
-                        ),
-                        [],
-                    ),
-                ]
+                [element("legend", "field-label", legend_look, [], [Lowered(legend_words, [])])]
             } else {
                 []
             }
             kind = if faces.buttons { "choice ui-picks" } else { "choice" }
-            element("fieldset", kind, look, [], legend + options.map(option))
+            element("fieldset", kind, look, [], legend + options.with_index().map(option))
         }
         Ui.Slider { value, minimum, maximum, step, label, enabled, moved, look } => {
             fun slid(slide: Slide<M>) -> Attribute<M> {
@@ -7925,18 +7930,16 @@ private fun content_size<M>(
         }
         Ui.Lazy { count, row_height, .. } => Size(room, (count * row_height).to_float())
         Ui.Layer => Size(0.0, 0.0)
-        Ui.Choice { label, enabled, faces: Faces { buttons: true, .. }, .. } => {
-            small = pen.with(size = pen.size * 0.875)
-            legend = if label != "" { words_size(label, small, room).height + 4.0 } else { 0.0 }
+        Ui.Choice { faces: Faces { buttons: true, .. }, .. } => {
+            legend = legend_room(ui, pen, scope, room)
             lines = wrapped(pick_sizes(ui, pen, scope, room), room, pick_gap())
             fun widest(found: Float, line: List<Size>) -> Float {
                 found.maximum(along(line, pick_gap()))
             }
             Size(lines.fold(0.0, widest), legend + stacked(lines, pick_gap()))
         }
-        Ui.Choice { options, label, .. } => {
-            small = pen.with(size = pen.size * 0.875)
-            legend = if label != "" { words_size(label, small, room).height + 4.0 } else { 0.0 }
+        Ui.Choice { options, .. } => {
+            legend = legend_room(ui, pen, scope, room)
             fun widest(found: Float, option: Pair<String, String>) -> Float {
                 found.maximum(26.0 + words_size(option.second, pen, room).width)
             }
@@ -10437,22 +10440,42 @@ private fun pick_gap() -> Float {
     8.0
 }
 
-// The style of one of a choice's buttons.
-private fun face_of(faces: Faces, chosen: Bool) -> Style {
+// The style of button `index` of a choice's.
+private fun face_of(faces: Faces, index: Int, chosen: Bool) -> Style {
+    own = faces.options.get(index) ?? Style()
     if chosen {
         Style(
             background = theme().primary,
             color = theme().on_primary,
             border = Border(1, theme().primary),
         )
-            .merge(faces.option)
+            .merge(own)
             .merge(faces.chosen)
     } else {
         Style(
             background = theme().surface,
             color = theme().on_surface,
             border = Border(1, theme().outline),
-        ).merge(faces.option)
+        ).merge(own)
+    }
+}
+
+// A choice's label, as text in the small print of labels.
+private fun legend_of<M>(label: String, faces: Faces) -> Ui<M> {
+    Ui.Words(label, Role.Plain, Look(faces.label))
+}
+
+// How much of the height of a choice its label takes.
+private fun legend_room<M>(ui: Ui<M>, pen: Pen, scope: Scope, room: Float) -> Float {
+    match ui {
+        Ui.Choice { label, faces, .. } => {
+            if label == "" {
+                return 0.0
+            }
+            legend: Ui<M> = legend_of(label, faces)
+            measure(legend, pen.with(size = pen.size * 0.875), scope, "", room).height + 4.0
+        }
+        _ => 0.0
     }
 }
 
@@ -10462,7 +10485,7 @@ private fun pick_of<M>(ui: Ui<M>, index: Int) -> Ui<M> {
         Ui.Choice { selected, options, enabled, faces, .. } => {
             option = options.get(index) ?? ("" -> "")
             words: Ui<M> = Ui.Words(option.second, Role.Plain, Look())
-            Ui.Press([words], enabled, Look(face_of(faces, option.first == selected)))
+            Ui.Press([words], enabled, Look(face_of(faces, index, option.first == selected)))
         }
         _ => ui
     }
@@ -10571,16 +10594,20 @@ private fun choice_laid<M>(
             theme = scope.theme
             opacity = if enabled { pen.opacity } else { pen.opacity * 0.5 }
             small = pen.with(size = pen.size * 0.875, color = theme.muted, opacity = opacity)
-            legend_size = words_size(label, small, 100000.0)
-            legend_height = if label != "" { legend_size.height + 4.0 } else { 0.0 }
+            legend_height = legend_room(ui, pen, scope, width)
+            no_drawings: List<Drawing<Felt<M>>> = []
+            bare: Laid<M> = Laid(no_drawings, [])
             legend = if label != "" {
-                words_drawings(label, small, theme, x, y, legend_size.width)
+                titled: Ui<M> = legend_of(label, faces)
+                size = measure(titled, small, scope, "", width)
+                // Drawn only: a screen reader has the label from the group.
+                drawn = place(titled, small, scope, "{path}/label", x, y, size.width, size.height)
+                drawn.with(hits = [], boxes = [])
             } else {
-                []
+                bare
             }
             if faces.buttons {
-                start: Laid<M> = Laid(legend, [])
-                return picks_laid(ui, pen, scope, path, x, y + legend_height, width, start)
+                return picks_laid(ui, pen, scope, path, x, y + legend_height, width, legend)
             }
             row = (pen.size * pen.line_height).maximum(18.0)
             no_clicks: List<Click<Felt<M>>> = []
@@ -10640,7 +10667,7 @@ private fun choice_laid<M>(
             fun add(found: Laid<M>, index: Int) -> Laid<M> {
                 found.then(one(index))
             }
-            (0..options.length()).fold(Laid(legend, []), add)
+            (0..options.length()).fold(legend, add)
         }
         _ => nothing_laid(shown_items(ui, path, scope))
     }

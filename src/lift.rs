@@ -181,6 +181,7 @@ impl Lifter<'_> {
         self.block(&mut function.body, &name);
         self.scopes.pop();
 
+        self.note_outer_parameters(&mut function, &info, &name);
         let span = function.name.span;
         let mut parameters: Vec<Parameter> = info
             .captures
@@ -209,6 +210,68 @@ impl Lifter<'_> {
             return_type: info.signature.return_type.clone(),
         }));
         self.lifted.push(function);
+    }
+
+    /// Notes the type parameters of the functions around `function` that its
+    /// signature, its body or the local functions it uses speak of (see
+    /// [`Checked::outer_parameters`]).
+    fn note_outer_parameters(
+        &mut self,
+        function: &mut Function,
+        info: &crate::checker::LocalFunction,
+        name: &str,
+    ) {
+        struct Mentions<'a> {
+            checked: &'a Checked,
+            found: Vec<Arc<crate::types::TypeParameter>>,
+            /// Those of the lifted functions used.
+            used: Vec<String>,
+        }
+        impl crate::web::visit::Visitor for Mentions<'_> {
+            fn expression(&mut self, expression: &mut Expression) {
+                if let Some(ty) = self.checked.expression_types.get(&expression.span) {
+                    self.checked.types.parameters_in(ty, &mut self.found);
+                }
+                if let ExpressionKind::Name(name) | ExpressionKind::Partial { function: name, .. } =
+                    &expression.kind
+                    && let Some(outer) = self.checked.outer_parameters.get(name)
+                {
+                    self.used.extend(outer.iter().cloned());
+                }
+                crate::web::visit::walk_expression(self, expression);
+            }
+        }
+        let mut mentions = Mentions {
+            checked: self.checked,
+            found: Vec::new(),
+            used: Vec::new(),
+        };
+        let types = &self.checked.types;
+        for (_, ty) in info.captures.iter().chain(&info.signature.parameters) {
+            types.parameters_in(ty, &mut mentions.found);
+        }
+        types.parameters_in(&info.signature.return_type, &mut mentions.found);
+        crate::web::visit::walk_block(&mut mentions, &mut function.body);
+        let mut outer: Vec<String> = Vec::new();
+        for mentioned in mentions
+            .found
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .chain(mentions.used)
+        {
+            let own = function
+                .type_parameters
+                .iter()
+                .any(|parameter| parameter.name.name == mentioned);
+            if !own && !outer.contains(&mentioned) {
+                outer.push(mentioned);
+            }
+        }
+        if !outer.is_empty() {
+            self.checked
+                .outer_parameters
+                .insert(name.to_string(), outer);
+        }
     }
 
     fn statement(&mut self, statement: &mut Statement) {

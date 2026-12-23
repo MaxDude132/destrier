@@ -1,0 +1,16 @@
+// The same with a function written inside another one, reading its bindings
+// (issue #409).
+fun fibonacci(n: Int) -> Int {
+    if n < 2 { n } else { fibonacci(n - 1) + fibonacci(n - 2) }
+}
+
+fun add(total: Int, item: Int) -> Int {
+    total + item
+}
+
+fun summed(sizes: List<Int>, more: Int) -> Int {
+    fun larger(size: Int) -> Int { fibonacci(size + more) }
+    sizes.map(larger).fold(0, add)
+}
+
+print(summed([26, 27, 26, 27, 26, 27, 26, 27], 1))

@@ -1,0 +1,47 @@
+// `fold(none, f)`: what `none` is comes from the function's first parameter.
+fun cheaper(best: Int?, item: Int) -> Int? {
+    best? { if item < best { item } else { best } } else { item }
+}
+
+fun longest(best: String?, item: String) -> String? {
+    best? { if item.length() > best.length() { item } else { best } } else { item }
+}
+
+class Extremes {
+    low: Int
+    high: Int
+}
+
+fun wider(so_far: Extremes?, item: Int) -> Extremes? {
+    so_far? {
+        Extremes(so_far.low.minimum(item), so_far.high.maximum(item))
+    } else {
+        Extremes(item, item)
+    }
+}
+
+fun best_of<T>(items: List<T>, better: (T, T) -> Bool) -> T? {
+    fun pick(best: T?, item: T) -> T? {
+        best? { if better(item, best) { item } else { best } } else { item }
+    }
+    items.fold(none, pick)
+}
+
+fun less(a: Int, b: Int) -> Bool {
+    a < b
+}
+
+fun after(a: String, b: String) -> Bool {
+    a > b
+}
+
+nothing: List<Int> = []
+print([3, 1, 2].fold(none, cheaper) ?? 0)
+print(nothing.fold(none, cheaper) ?? 0)
+print((4..9).fold(none, cheaper) ?? 0)
+print([3, 1, 2].fold(9, cheaper) ?? 0)
+print(["a", "ccc", "bb"].fold(none, longest) ?? "")
+found = [3, 1, 2].fold(none, wider)
+found? { print("{found.low} to {found.high}") }
+print(best_of([3, 1, 2], less) ?? 0)
+print(best_of(["b", "c", "a"], after) ?? "")

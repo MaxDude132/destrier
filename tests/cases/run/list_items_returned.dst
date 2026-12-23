@@ -1,0 +1,76 @@
+// A list where a type is declared (a return type, a binding's, a default
+// value's) converts its items with that type's `from`, as an argument does.
+from ui import App, Command, Step, Ui, load, text
+from sound import SoundRole, sound_role
+
+class Word {
+    text: String
+
+    fun from(text: String) -> Word {
+        Word(text)
+    }
+
+    fun to_string() -> String {
+        "<{self.text}>"
+    }
+}
+
+fun plain() -> List<Word> {
+    ["a", Word("b")]
+}
+
+fun maybe(some: Bool) -> List<Word>? {
+    if some { ["c"] } else { none }
+}
+
+fun early(some: Bool) -> List<Word> ! String {
+    if some {
+        return ["early", Word("x")]
+    }
+    // These are lists of their own.
+    fun inner() -> List<String> {
+        ["not", "words"]
+    }
+    names = ["still", "text"]
+    print(inner() + names)
+    ["late"]
+}
+
+fun given(words: List<Word> = ["d"]) -> List<Word> {
+    words
+}
+
+class Page {
+    words: List<Word> = ["e", Word("f")]
+}
+
+bound: List<Word> = [Word("g"), "h"]
+print(plain())
+print(maybe(true) ?? [])
+print(early(true)!)
+print(early(false)!)
+print(given())
+print(Page().words)
+print(bound)
+
+// The commands an app starts with, given by a function.
+enum Msg {
+    Loaded { value: String? }
+}
+
+fun view(state: String) -> Ui<Msg> {
+    text(state)
+}
+
+fun update(state: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Loaded { value } => Step(value ?? "nothing")
+    }
+}
+
+fun opening() -> List<Command<Msg>> {
+    [sound_role(SoundRole.Playback), load("x", Msg.Loaded)]
+}
+
+print(opening().length())
+print(App("", view, update, run = opening()).test(storage = Map("x" -> "kept")).state)

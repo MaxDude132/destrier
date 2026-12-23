@@ -1,0 +1,36 @@
+// Issue #408: `first.zip(second)`, the items at the same positions in pairs,
+// as many as the shorter one has.
+class Song {
+    name: String
+}
+
+fun beside<A, B>(left: List<A>, right: List<B>) -> List<Pair<A, B>> { left.zip(right) }
+fun product(pair: Pair<Int, Int>) -> Int { pair.first * pair.second }
+fun half(number: Float) -> Float { number / 2.0 }
+fun shown(pair: Pair<Song, Int>) -> String { "{pair.first.name}{pair.second}" }
+fun loud(number: Int) -> Int {
+    print("read {number}")
+    number
+}
+
+fun main() {
+    songs = [Song("Blue"), Song("Hey"), Song("Help")]
+    nothing: List<Song> = []
+    print([1, 2].zip(["a", "b"]))
+    print([1, 2, 3].zip(["a", "b"]))
+    print(beside(songs, [10, 20]).map(shown).join(" "))
+    print((0..5).zip(["x", "y", "z"]))
+    print(["x", "y", "z"].zip(10..100))
+    print((0..5).zip(5..9))
+    fun double(number: Int) -> String { "{number * 2}" }
+    print((0..5).map(double).zip([1.5, 2.5].map(half)))
+    print(nothing.zip([1]).length())
+    print([].zip([1]).length())
+    print([1].zip(other = []).length())
+    print((0..40).zip(0..50).length())
+    print([1, 2, 3].zip([4, 5, 6]).map(product).sum())
+    // A generator is read one item at a time, and no further than needed.
+    print(["a", "b"].zip((0..9).map(loud)))
+    print((5..9).map(loud).zip(["a", "b"]))
+}
+main()

@@ -1,0 +1,77 @@
+// A local function of a generic one may speak of the type parameters around
+// it when its own parameters do not tell what they stand for.
+enum Mark<M> {
+    Dot { at: Int }
+    Press { message: M }
+}
+
+class Scene<M> {
+    marks: List<Mark<M>>
+}
+
+class Holder<M> {
+    make: (Int) -> Scene<M>
+    message: M
+
+    fun made(size: Int) -> List<Mark<M>> {
+        self.make(size).marks + [Mark.Press(self.message)]
+    }
+}
+
+fun holder<M>(make: (Int) -> Scene<M>, message: M) -> Holder<M> {
+    Holder(make, message)
+}
+
+// Given as a value.
+fun strip<M>(message: M) -> Holder<M> {
+    fun scene(size: Int) -> Scene<M> {
+        Scene([Mark.Dot(size)])
+    }
+    holder(scene, message)
+}
+
+// Called, and by another local function that says nothing of `M`.
+fun count_of<M>(message: M) -> Int {
+    fun scene(size: Int) -> Scene<M> {
+        Scene([Mark.Dot(size)])
+    }
+    fun count(size: Int) -> Int {
+        scene(size).marks.append(Mark.Dot(0)).length()
+    }
+    all = scene(1).marks + [Mark.Press(message)]
+    count(3) + all.length()
+}
+
+class Shelf<T> {
+    items: List<T>
+
+    fun parts() -> List<List<T>> {
+        fun first(count: Int) -> List<T> {
+            self.items.take(count)
+        }
+        fun empty(count: Int) -> List<T> {
+            []
+        }
+        [1, 2].map(first) + [1].map(empty)
+    }
+}
+
+fun shown_text(mark: Mark<String>) -> String {
+    match mark {
+        Mark.Dot { at } => "dot {at}"
+        Mark.Press { message } => "press {message}"
+    }
+}
+
+fun shown_number(mark: Mark<Int>) -> String {
+    match mark {
+        Mark.Dot { at } => "dot {at}"
+        Mark.Press { message } => "press {message + 1}"
+    }
+}
+
+print(strip("go").made(3).map(shown_text))
+print(strip(41).made(4).map(shown_number))
+print(count_of("x"))
+print(count_of(2.5))
+print(Shelf(["a", "b", "c"]).parts())

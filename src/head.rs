@@ -6,15 +6,20 @@
 //! view and link previews and search engines see the meta tags. So the head
 //! must be known without running the program: strings (interpolating only
 //! such values), `+` of strings, lists, pairs, the head functions of the
-//! `browser` module, and top-level names of the entry script bound to these.
+//! `browser` module, a file's bytes in base64 (`asset("icon.png")
+//! .to_base64()`), and top-level names of the entry script bound to these.
 //! The page can still change its title and meta tags as it runs, with the
 //! `title` and `set_meta` commands.
 //!
 //! What this file computes must match `head_text` in library/browser.dst,
 //! which gives the same HTML for `PageTest.head_html()`.
+//!
+//! The fonts an app brings (`Font("Name", asset("name.woff2"))`) are read
+//! here too: the build writes their files beside the page and an
+//! `@font-face` rule for each into its head.
 
 use crate::diagnostic::Diagnostic;
-use crate::source::Span;
+use crate::source::{SourceMap, Span};
 use crate::stable::HashMap;
 use crate::syntax::{
     Argument, BinaryOperator, Expression, ExpressionKind, Item, Program, Statement, StringPart,
@@ -29,6 +34,30 @@ pub struct PageHead {
     /// The `lang` of `<html>`; empty for `en`.
     pub language: String,
     pub tags: Vec<HeadTag>,
+    /// The fonts the program brings, for text to be in from the first paint.
+    pub fonts: Vec<HeadFont>,
+}
+
+/// A `ui` `Font` whose values are all written in the program.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeadFont {
+    pub family: String,
+    pub weight: i64,
+    pub italic: bool,
+    /// Its file's extension, in lower case.
+    pub extension: String,
+    pub bytes: Vec<u8>,
+}
+
+impl HeadFont {
+    /// The name of its file beside the page `page`, as font number `index`.
+    pub fn file(&self, page: &str, index: usize) -> String {
+        format!("{page}-font-{}.{}", index + 1, self.extension)
+    }
+
+    fn kind(&self) -> String {
+        format!("font/{}", self.extension)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -71,6 +100,48 @@ impl PageHead {
         }
         html
     }
+
+    /// The tags for the page's fonts, one a line, each after `indent`: their
+    /// files asked for at once, and the rules naming them. Text waits for its
+    /// font a moment (`block`) rather than show in another first.
+    pub fn fonts_html(&self, page: &str, root: &str, indent: &str) -> String {
+        let mut html = String::new();
+        let mut rules = String::new();
+        for (index, font) in self.fonts.iter().enumerate() {
+            let at = format!("{root}{}", font.file(page, index));
+            html.push_str(&format!(
+                "{indent}<link rel=\"preload\" href=\"{}\" as=\"font\" type=\"{}\" crossorigin>\n",
+                escape(&at),
+                font.kind()
+            ));
+            rules.push_str(&format!(
+                "@font-face{{font-family:{};src:url({});font-weight:{};font-style:{};font-display:block}}",
+                css_string(&font.family),
+                css_string(&at),
+                font.weight,
+                if font.italic { "italic" } else { "normal" }
+            ));
+        }
+        if !rules.is_empty() {
+            html.push_str(&format!("{indent}<style>{rules}</style>\n"));
+        }
+        html
+    }
+}
+
+/// Text as a CSS string, which cannot end the string nor the `<style>`
+/// around it.
+fn css_string(text: &str) -> String {
+    let mut written = String::from("\"");
+    for c in text.chars() {
+        if c.is_control() || matches!(c, '"' | '\\' | '<' | '>') {
+            written.push_str(&format!("\\{:x} ", c as u32));
+        } else {
+            written.push(c);
+        }
+    }
+    written.push('"');
+    written
 }
 
 /// Text for HTML, `&`, `<`, `>` and `"` escaped.
@@ -82,9 +153,13 @@ pub fn escape(text: &str) -> String {
 }
 
 /// The head of the page `program` declares: the `head` of its
-/// `Page(...)`, or the default head when it gives none.
-pub fn read(program: &Program) -> Result<PageHead, Vec<Diagnostic>> {
-    let mut finder = Finder { found: Vec::new() };
+/// `Page(...)`, or the default head when it gives none. `sources` are its
+/// files, which the paths of assets are relative to.
+pub fn read(program: &Program, sources: &SourceMap) -> Result<PageHead, Vec<Diagnostic>> {
+    let mut finder = Finder {
+        found: Vec::new(),
+        fonts: Vec::new(),
+    };
     let mut items = program.items.clone();
     for item in &mut items {
         visit::walk_item(&mut finder, item);
@@ -99,8 +174,33 @@ pub fn read(program: &Program) -> Result<PageHead, Vec<Diagnostic>> {
             _ => None,
         })
         .collect();
-    let mut reader = Reader { names, depth: 0 };
+    let mut reader = Reader {
+        names,
+        depth: 0,
+        sources,
+    };
+    // A font made from values known only as the page runs is loaded by the
+    // page then (`Command.Font`), as every font is in a window.
+    let mut fonts: Vec<HeadFont> = Vec::new();
+    for (arguments, span) in &finder.fonts {
+        if let Some(font) = reader.font(arguments, *span)
+            && !fonts.contains(&font)
+        {
+            fonts.push(font);
+        }
+    }
     let mut heads: Vec<(PageHead, Span)> = Vec::new();
+    // `app = App(...)` with routes attached to it is an item of its own. Its
+    // pages are rendered when built, which works out any head; this one is
+    // for `404.html`, and is left as it was when it cannot be read here.
+    for item in &items {
+        if let Item::App(app) = item
+            && let Some(head) = head_argument(&app.callee, &app.arguments)
+            && let Ok(Value::Head(read)) = reader.value(head)
+        {
+            heads.push((read, head.span));
+        }
+    }
     let mut problems = Vec::new();
     for expression in &finder.found {
         match reader.value(expression).and_then(|value| match value {
@@ -122,37 +222,57 @@ pub fn read(program: &Program) -> Result<PageHead, Vec<Diagnostic>> {
                     .with_help("a build writes one index.html: give every `Page` the same head"),
             ]);
         }
-        return Ok(first.clone());
+        return Ok(PageHead {
+            fonts,
+            ..first.clone()
+        });
     }
-    Ok(PageHead::default())
+    Ok(PageHead {
+        fonts,
+        ..PageHead::default()
+    })
 }
 
-/// Finds the `head` argument of every `Page(...)` call.
+/// Finds the `head` argument of every `Page(...)` call, and the arguments
+/// of every `Font(...)`.
 struct Finder {
     found: Vec<Expression>,
+    fonts: Vec<(Vec<Argument>, Span)>,
+}
+
+/// The `head` given to `Page(...)` or `App(...)`.
+fn head_argument<'a>(callee: &Expression, arguments: &'a [Argument]) -> Option<&'a Expression> {
+    // `Page(state, view, update, run, head)`;
+    // `App(state, view, update, run, opened, routes, head)`.
+    let position = match &callee.kind {
+        ExpressionKind::Name(name) if name == "browser.Page" => 4,
+        ExpressionKind::Name(name) if name == "ui.App" => 6,
+        _ => return None,
+    };
+    let named = arguments.iter().find(|argument| {
+        argument
+            .name
+            .as_ref()
+            .is_some_and(|name| name.name == "head")
+    });
+    let positional = arguments
+        .iter()
+        .filter(|argument| argument.name.is_none())
+        .nth(position);
+    named.or(positional).map(|argument| &argument.value)
 }
 
 impl Visitor for Finder {
     fn expression(&mut self, expression: &mut Expression) {
         if let ExpressionKind::Call { callee, arguments } = &expression.kind
-            && let ExpressionKind::Name(name) = &callee.kind
-            && (name == "browser.Page" || name == "ui.App")
+            && let Some(head) = head_argument(callee, arguments)
         {
-            let named = arguments.iter().find(|argument| {
-                argument
-                    .name
-                    .as_ref()
-                    .is_some_and(|name| name.name == "head")
-            });
-            // `Page(state, view, update, run, head)`;
-            // `App(state, view, update, run, opened, routes, head)`.
-            let positional = arguments
-                .iter()
-                .filter(|argument| argument.name.is_none())
-                .nth(if name == "ui.App" { 6 } else { 4 });
-            if let Some(argument) = named.or(positional) {
-                self.found.push(argument.value.clone());
-            }
+            self.found.push(head.clone());
+        }
+        if let ExpressionKind::Call { callee, arguments } = &expression.kind
+            && matches!(&callee.kind, ExpressionKind::Name(name) if name == "ui.Font")
+        {
+            self.fonts.push((arguments.clone(), expression.span));
         }
         visit::walk_expression(self, expression);
     }
@@ -161,6 +281,10 @@ impl Visitor for Finder {
 #[derive(Clone, Debug)]
 enum Value {
     Text(String),
+    Number(i64),
+    Truth(bool),
+    /// A file read by `asset`: its extension and its bytes.
+    File(String, Vec<u8>),
     List(Vec<Value>),
     Pair(Box<Value>, Box<Value>),
     Head(PageHead),
@@ -171,6 +295,7 @@ struct Reader<'a> {
     /// The entry script's top-level bindings.
     names: HashMap<&'a str, &'a Expression>,
     depth: usize,
+    sources: &'a SourceMap,
 }
 
 fn not_known(span: Span) -> Diagnostic {
@@ -181,7 +306,8 @@ fn not_known(span: Span) -> Diagnostic {
     .with_label("not known until the page runs")
     .with_help(
         "write the head with strings, lists and the head functions of `browser` \
-             (`meta`, `stylesheet`, `script`, ...), or a top-level name bound to them; \
+             (`meta`, `stylesheet`, `script`, ...), a file as \
+             `asset(\"icon.png\").to_base64()`, or a top-level name bound to them; \
              to change the title or a meta tag as the page runs, give back the \
              `title(...)` or `set_meta(...)` command from `update`",
     )
@@ -213,6 +339,8 @@ impl Reader<'_> {
     fn value(&mut self, expression: &Expression) -> Result<Value, Diagnostic> {
         let span = expression.span;
         match &expression.kind {
+            ExpressionKind::Integer(value) => Ok(Value::Number(*value)),
+            ExpressionKind::Bool(value) => Ok(Value::Truth(*value)),
             ExpressionKind::String(parts) => {
                 let mut text = String::new();
                 for part in parts {
@@ -268,9 +396,22 @@ impl Reader<'_> {
                 })
             }
             ExpressionKind::Call { callee, arguments } => {
+                // `asset("icon.png").to_base64()`
+                if let ExpressionKind::Field { object, field } = &callee.kind
+                    && field.name == "to_base64"
+                    && arguments.is_empty()
+                {
+                    return match self.value(object)? {
+                        Value::File(_, bytes) => Ok(Value::Text(base64(&bytes))),
+                        _ => Err(not_known(span)),
+                    };
+                }
                 let ExpressionKind::Name(function) = &callee.kind else {
                     return Err(not_known(span));
                 };
+                if function == "graphics.asset" {
+                    return self.asset(arguments, span);
+                }
                 let Some(parameters) = parameters(function) else {
                     return Err(not_known(span));
                 };
@@ -325,6 +466,7 @@ impl Reader<'_> {
                             title: text(0)?,
                             language: text(1)?,
                             tags,
+                            fonts: Vec::new(),
                         })
                     }
                     "browser.HeadTag" | "browser.head_tag" => Value::Tag(HeadTag {
@@ -371,6 +513,56 @@ impl Reader<'_> {
         }
     }
 
+    /// `asset("icon.png")`: the file, read now. One that cannot be read is
+    /// reported where the program is checked (see [`crate::assets`]).
+    fn asset(&mut self, arguments: &[Argument], span: Span) -> Result<Value, Diagnostic> {
+        let [argument] = arguments else {
+            return Err(not_known(span));
+        };
+        let literal = self.text(&argument.value)?;
+        let path = crate::assets::resolve(&self.sources.file(span.start).name, &literal);
+        let bytes = std::fs::read(&path).map_err(|_| not_known(span))?;
+        let extension = path
+            .extension()
+            .map(|extension| extension.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        Ok(Value::File(extension, bytes))
+    }
+
+    /// `Font(family, source, weight, italic)`, when its values are known.
+    fn font(&mut self, arguments: &[Argument], span: Span) -> Option<HeadFont> {
+        let parameters = [
+            ("family", false),
+            ("source", false),
+            ("weight", true),
+            ("italic", true),
+        ];
+        let given = self.bind(&parameters, arguments, span).ok()?;
+        let mut given = given.into_iter();
+        let (Some(Value::Text(family)), Some(Value::File(extension, bytes))) =
+            (given.next()?, given.next()?)
+        else {
+            return None;
+        };
+        let weight = match given.next()? {
+            None => 400,
+            Some(Value::Number(weight)) => weight,
+            Some(_) => return None,
+        };
+        let italic = match given.next()? {
+            None => false,
+            Some(Value::Truth(italic)) => italic,
+            Some(_) => return None,
+        };
+        matches!(extension.as_str(), "ttf" | "otf" | "woff" | "woff2").then_some(HeadFont {
+            family,
+            weight,
+            italic,
+            extension,
+            bytes,
+        })
+    }
+
     fn text(&mut self, expression: &Expression) -> Result<String, Diagnostic> {
         match self.value(expression)? {
             Value::Text(text) => Ok(text),
@@ -414,6 +606,26 @@ impl Reader<'_> {
     }
 }
 
+/// Bytes in base64, as `Bytes.to_base64()` writes them.
+fn base64(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for group in bytes.chunks(3) {
+        let bits = group
+            .iter()
+            .fold(0u32, |bits, byte| bits << 8 | u32::from(*byte))
+            << (8 * (3 - group.len()));
+        for place in 0..4 {
+            if place <= group.len() {
+                text.push(DIGITS[(bits >> (18 - 6 * place)) as usize & 63] as char);
+            } else {
+                text.push('=');
+            }
+        }
+    }
+    text
+}
+
 /// A tag the build can write as given.
 fn check_tag(tag: &HeadTag, span: Span) -> Result<(), Diagnostic> {
     let name_ok = |name: &str| {
@@ -437,4 +649,23 @@ fn check_tag(tag: &HeadTag, span: Span) -> Result<(), Diagnostic> {
         .with_help("load it from a file instead (`script(src)`, `stylesheet(href)`)"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{base64, css_string};
+
+    #[test]
+    fn base64_pads_the_last_group() {
+        for (bytes, text) in [("", ""), ("M", "TQ=="), ("Ma", "TWE="), ("Man", "TWFu")] {
+            assert_eq!(base64(bytes.as_bytes()), text);
+        }
+        assert_eq!(base64(&[0xff, 0xfe, 0xfd, 0xfb]), "//79+w==");
+    }
+
+    #[test]
+    fn a_css_string_stays_a_string() {
+        assert_eq!(css_string("Fira Code"), "\"Fira Code\"");
+        assert_eq!(css_string("a\"</style>"), "\"a\\22 \\3c /style\\3e \"");
+    }
 }

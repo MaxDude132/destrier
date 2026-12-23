@@ -366,6 +366,22 @@ void destrier_release_slot(void *slot) {
     release_object(*(Object **)slot);
 }
 
+// Before a value read from the field at `offset` of `holder` is added to in
+// place: when nothing else holds `holder`, and nothing reads the field after
+// this (the compiler knows, see src/codegen/reuse.rs), the field gives up its
+// reference, so that the value may have one holder only. The field is empty
+// from then on.
+void destrier_give_up_field(Object *holder, int64_t offset) {
+    int64_t count = atomic_load_explicit(&holder->count, memory_order_acquire);
+    if (count != 1 && count != STACK_OBJECT + 1) {
+        return;
+    }
+    Object **field = (Object **)((char *)holder + offset);
+    Object *value = *field;
+    *field = NULL;
+    release_object(value);
+}
+
 static inline void free_object(Object *object) {
     if (object->drop != NULL) {
         object->drop(object);
@@ -11305,6 +11321,33 @@ Map *destrier_map_from_list(Map *map, List *list, PairSplitter split) {
     return map;
 }
 
+// `list.group_by(key)`: adds each item to the list of its key in `map` (owned
+// and empty). Nothing else holds the map, so the lists in it grow in place.
+Map *destrier_list_group_by(List *list, Closure *function, Adapter1 adapter, Map *map) {
+    const TypeInfo *element = list->element;
+    for (int64_t index = 0; index < list->length; index++) {
+        char item[element->size > 0 ? element->size : 1];
+        memcpy(item, element_at(list, index), (size_t)element->size);
+        // One reference for the function, one for the group.
+        retain_element(element, item);
+        char key[map->key_type->size > 0 ? map->key_type->size : 1];
+        adapter(function, item, key);
+        retain_element(element, item);
+        List **group = destrier_map_find(map, key);
+        if (group != NULL) {
+            *group = destrier_list_append_owned(*group, item);
+            if (map->key_type->release != NULL) {
+                map->key_type->release(key);
+            }
+        } else {
+            List *first = destrier_list_new(element, 1);
+            memcpy(first->data, item, (size_t)element->size);
+            map = destrier_map_with_owned(map, key, &first);
+        }
+    }
+    return map;
+}
+
 // Adds `keys[i] -> values[i]` to `map` (owned) for each index; the lists
 // are borrowed. Used to copy a map into one whose values have another type
 // (a map of `Cat` joined with a map of `Dog`).
@@ -11746,6 +11789,84 @@ int64_t destrier_generator_search(Generator *generator, Closure *function, Adapt
     }
     destrier_release(iterator);
     return result;
+}
+
+// One side of `zip`: a list, or a generator being read.
+typedef struct {
+    List *list;
+    Iterator *iterator;
+    const TypeInfo *element;
+} ZipSide;
+
+static ZipSide zip_side(void *source, int64_t lazy) {
+    if (lazy) {
+        Generator *generator = source;
+        return (ZipSide){NULL, destrier_generator_start_in_order(generator), generator->element};
+    }
+    List *list = source;
+    return (ZipSide){list, NULL, list->element};
+}
+
+// Stores the item at `index` (owned) in `out`, or gives false at the end.
+static bool zip_next(ZipSide *side, int64_t index, void *out) {
+    if (side->iterator != NULL) {
+        return side->iterator->next(side->iterator, out);
+    }
+    if (index >= side->list->length) {
+        return false;
+    }
+    memcpy(out, element_at(side->list, index), (size_t)side->element->size);
+    retain_element(side->element, out);
+    return true;
+}
+
+// `first.zip(second)`: a pair of the items at each position, as many as the
+// shorter one has. Generators are read one item at a time, in order, so that
+// one without an end can be beside a list.
+List *destrier_zip(void *first, int64_t first_lazy, void *second, int64_t second_lazy,
+                   const TypeInfo *pair_type, PairBuilder build) {
+    ZipSide left = zip_side(first, first_lazy);
+    ZipSide right = zip_side(second, second_lazy);
+    // A list says how many there can be, and is asked first.
+    int64_t most = INT64_MAX;
+    if (!first_lazy) {
+        most = left.list->length;
+    }
+    if (!second_lazy && right.list->length < most) {
+        most = right.list->length;
+    }
+    int64_t room = most == INT64_MAX ? 16 : most;
+    char *pairs = allocate_bytes((size_t)((room > 0 ? room : 1) * pair_type->size));
+    char one[left.element->size > 0 ? left.element->size : 1];
+    char other[right.element->size > 0 ? right.element->size : 1];
+    int64_t count = 0;
+    while (count < most && zip_next(&left, count, one)) {
+        if (!zip_next(&right, count, other)) {
+            if (left.element->release != NULL) {
+                left.element->release(one);
+            }
+            break;
+        }
+        if (count == room) {
+            room *= 2;
+            char *larger = allocate_bytes((size_t)(room * pair_type->size));
+            memcpy(larger, pairs, (size_t)(count * pair_type->size));
+            free(pairs);
+            pairs = larger;
+        }
+        build(one, other, pairs + count * pair_type->size);
+        count++;
+    }
+    if (left.iterator != NULL) {
+        destrier_release(left.iterator);
+    }
+    if (right.iterator != NULL) {
+        destrier_release(right.iterator);
+    }
+    List *zipped = destrier_list_new(pair_type, count);
+    memcpy(zipped->data, pairs, (size_t)(count * pair_type->size));
+    free(pairs);
+    return zipped;
 }
 
 // ----- Library: streamed HTTP answers ----------------------------------------

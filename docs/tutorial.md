@@ -292,7 +292,7 @@ print(names("Max") {
 Max, Ada, Root, Ada (3), Cy (2)
 ```
 
-When the list's item type is a class or an enum with a static `from` taking one value, an item of another type goes through it: with `fun from(text: String) -> Cell` on `Cell`, the item `"plain text"` of a `List<Cell>` is `Cell.from("plain text")`. This is how a page writes its text as plain strings ([Pages in the browser](library/browser.md)):
+When the list's item type is a class or an enum with a static `from` taking one value, an item of another type goes through it: with `fun from(text: String) -> Cell` on `Cell`, the item `"plain text"` of a `List<Cell>` is `Cell.from("plain text")`. The same goes for a list written where its type is declared: at the end of a function returning a `List<Cell>`, in a `return`, in `cells: List<Cell> = [...]`, or as a default value. This is how a page writes its text as plain strings ([Pages in the browser](library/browser.md)):
 
 ```destrier
 enum Cell {

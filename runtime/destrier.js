@@ -225,9 +225,30 @@ function bytesOf(base64) {
   return array;
 }
 
-// A font of the app's own, from its file's bytes.
-function addFont({ family, source, weight, italic }) {
+// The face of a font index.html names already (see src/head.rs), whose file
+// the browser has or is loading.
+function namedFont({ family, weight, italic }) {
+  const plain = (text) => text.replace(/^(["'])(.*)\1$/, "$2");
+  const number = (text) => ({ normal: "400", bold: "700" })[text] ?? text;
+  for (const face of document.fonts) {
+    const same = plain(face.family) === family && number(face.weight) === String(weight);
+    if (same && face.style === (italic ? "italic" : "normal")) return face;
+  }
+  return null;
+}
+
+// A font of the app's own, from its file's bytes, unless the page has it.
+function addFont(font) {
   if (typeof FontFace === "undefined" || !document.fonts) return;
+  const ready = namedFont(font);
+  if (ready) {
+    ready.load().catch(() => addFace(font));
+    return;
+  }
+  addFace(font);
+}
+
+function addFace({ family, source, weight, italic }) {
   const face = new FontFace(family, bytesOf(source), {
     weight: String(weight),
     style: italic ? "italic" : "normal",
@@ -944,8 +965,8 @@ function patch(parent, element, old, node, send) {
 
 // ----- URLs --------------------------------------------------------------------------
 //
-// The program reads a URL with only `%`, `/`, `?`, `#`, `&`, `=`, `+`, `"`
-// and spaces encoded (library/browser.dst, `url_decode`), so the script
+// The program reads a URL with only `%`, `/`, `?`, `#`, `&`, `=`, `+`, `"`,
+// spaces and control characters encoded (library/browser.dst, `url_decode`), so the script
 // gives it URLs in that form: each part decoded, then those encoded again.
 
 function part(text) {
@@ -958,7 +979,10 @@ function part(text) {
     .replace(/&/g, "%26")
     .replace(/=/g, "%3D")
     .replace(/\+/g, "%2B")
-    .replace(/"/g, "%22");
+    .replace(/"/g, "%22")
+    // A line break as it is would end the URL in the message, and what
+    // follows would be read as the page's origin.
+    .replace(/[\x00-\x1f\x7f]/g, (control) => `%${control.charCodeAt(0).toString(16).toUpperCase().padStart(2, "0")}`);
 }
 
 function decoded(text) {

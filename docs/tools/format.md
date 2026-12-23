@@ -11,7 +11,7 @@ dst format --check .        # list files that are not formatted; exit code 1 if 
 The style:
 
 - Four spaces of indentation, lines up to 100 columns.
-- Argument, parameter and list brackets that do not fit put one item per line, with a trailing comma.
+- Argument, parameter and list brackets that do not fit put one item per line, with a trailing comma. So do the type arguments of a parameter, a field or a binding (`Map<String, List<Int>>`); the type a function returns stays on one line.
 - A long `a + b + c` breaks after each operator; a chain of two or more method calls breaks before each `.call()`.
 - A block written on one line stays on one line when it holds a single statement and fits; otherwise every statement goes on its own line, as do `match` arms.
 - Blank lines are kept, at most one in a row, and none are added. Declarations are never reordered.

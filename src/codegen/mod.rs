@@ -441,6 +441,8 @@ pub struct Generator<'ctx, 'program> {
     /// Names read for the last time, by the span of the `Name` expression
     /// (see reuse.rs), for the function bodies lowered so far.
     last_uses: HashSet<Span>,
+    /// The names of every method (see reuse.rs).
+    methods: reuse::Methods,
     /// Which parameters of each function and method are borrowed (see
     /// borrow.rs).
     borrowing: borrow::Borrowing,
@@ -449,7 +451,7 @@ pub struct Generator<'ctx, 'program> {
     borrowed_read: Option<Span>,
     /// Set while lowering a library method whose receiver is a binding read
     /// for the last time, or a temporary: the method may take the reference.
-    consumable_receiver: Option<calls::Consumable>,
+    consumable_receiver: Option<calls::Consumable<'ctx>>,
     /// The temporary a method is called on (or that is called), until the
     /// call's arguments are evaluated: they hold it (see `hold_receiver`).
     held_receiver: Option<Value<'ctx>>,
@@ -559,7 +561,23 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ));
             }
         }
-        let borrowing = borrow::infer(&callables, &function_names, &class_names);
+        let methods = reuse::methods(callables.iter().filter_map(|(callable, function)| {
+            let method =
+                matches!(callable, Callable::Method { .. }) || function.name.name.contains('.');
+            method.then_some(*function)
+        }));
+        let borrowing = borrow::infer(
+            &callables,
+            &function_names,
+            &class_names,
+            &methods,
+            &|expression| {
+                matches!(
+                    checked.expression_types.get(&expression.span),
+                    Some(crate::types::Type::List(_))
+                )
+            },
+        );
 
         let module = context.create_module("program");
         let plans = parallel::plans(graph);
@@ -628,6 +646,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             constant_objects: HashMap::default(),
             states: Vec::new(),
             last_uses: HashSet::default(),
+            methods,
             borrowing,
             borrowed_read: None,
             consumable_receiver: None,
@@ -2020,6 +2039,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_list_with_index" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer], false)
             }
+            "destrier_give_up_field" => void.fn_type(&[pointer, i64_type], false),
+            "destrier_list_group_by" => {
+                pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
+            }
+            "destrier_zip" => pointer_return.fn_type(
+                &[pointer, i64_type, pointer, i64_type, pointer, pointer],
+                false,
+            ),
             "destrier_list_present" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer, i64_type, pointer], false)
             }
@@ -2957,11 +2984,49 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         parameters: Vec<CType>,
         span: Span,
     ) -> Result<FunctionInstance<'ctx>> {
-        let key = FunctionKey {
+        let key = self.function_key(callable, parameters);
+        self.keyed_instance(key, span)
+    }
+
+    /// The copy of `callable` for `parameters`, called or made into a value
+    /// here.
+    fn function_key(&mut self, callable: Callable, parameters: Vec<CType>) -> FunctionKey {
+        let mut key = FunctionKey {
             callable,
             parameters,
             fixed: std::mem::take(&mut self.fixed_bindings),
         };
+        // A local function of a generic one speaks of the type parameters
+        // around it, which its own parameters may not tell: they stand for
+        // what they do here.
+        let Callable::Function(index) = callable else {
+            return key;
+        };
+        let name = &self.function_items[index].name.name;
+        let (Some(outer), Some(here)) = (
+            self.checked.outer_parameters.get(name),
+            self.type_arguments.last(),
+        ) else {
+            return key;
+        };
+        let mut told = key.fixed.clone();
+        let signature = self.callable_signature(callable);
+        for ((_, declared), actual) in signature.parameters.iter().zip(&key.parameters) {
+            self.bind_concrete(declared, actual, &mut told);
+        }
+        for name in outer {
+            if !told.iter().any(|(known, _)| known == name)
+                && let Some((_, ty)) = here.iter().find(|(known, _)| known == name)
+                && *ty != CType::Never
+            {
+                key.fixed.push((name.clone(), ty.clone()));
+            }
+        }
+        key
+    }
+
+    fn keyed_instance(&mut self, key: FunctionKey, span: Span) -> Result<FunctionInstance<'ctx>> {
+        let callable = key.callable;
         if let Some(instance) = self.function_instances.get(&key) {
             return Ok(instance.clone());
         }
@@ -3268,7 +3333,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             None
         };
         self.state().declared = self.callable_signature(key.callable).parameters;
-        reuse::last_uses(&item.body, &mut self.last_uses);
+        reuse::last_uses(&item.body, &self.methods, &mut self.last_uses);
         let borrowed = self.borrowed_parameters(key.callable);
         self.push_scope();
         for (index, (name, ty)) in parameter_names(item)
@@ -3558,12 +3623,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         parameters: Vec<CType>,
         span: Span,
     ) -> Result<Value<'ctx>> {
-        let instance = self.function_instance(callable, parameters.clone(), span)?;
-        let key = FunctionKey {
-            callable,
-            parameters: parameters.clone(),
-            fixed: Vec::new(),
-        };
+        let key = self.function_key(callable, parameters.clone());
+        let instance = self.keyed_instance(key.clone(), span)?;
         let function_type = Rc::new(FunctionType {
             parameters: parameters.clone(),
             return_type: instance.return_type.clone(),
@@ -3657,12 +3718,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let captured_types: Vec<CType> = captured.iter().map(|value| value.ty.clone()).collect();
         let mut all = captured_types.clone();
         all.extend(parameters.iter().cloned());
-        let instance = self.function_instance(callable, all.clone(), span)?;
-        let key = FunctionKey {
-            callable,
-            parameters: all,
-            fixed: Vec::new(),
-        };
+        let key = self.function_key(callable, all);
+        let instance = self.keyed_instance(key.clone(), span)?;
         let function_type = Rc::new(FunctionType {
             parameters: parameters.clone(),
             return_type: instance.return_type.clone(),

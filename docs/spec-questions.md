@@ -2434,3 +2434,49 @@ Build step 5 (the thread pool) needed these.
     - **Other failures are the block's own business**, as before: a full disk or a refused folder, let go, does not run it again.
     - **Test:** `a_write_that_waited_too_long_is_not_lost` in `tests/server.rs`.
     - **On Windows, a file that another program has open is replaced once it is closed**, waiting up to a second (`destrier_win_rename` in `runtime/win32.h`). Windows refuses the replacement meanwhile, and the request or the job panicked: something reading a log at the wrong moment made the write fail. Test: `a_file_read_by_another_program_is_replaced`.
+
+337. **Two programs that passed `dst check` and did not build (issues #401 and #403).** Fixed on 2026-12-23.
+    - **`fold(none, f)`** takes the type of `none` from the function's first parameter, as `fold([], f)` does. So does a starting value where that parameter may be absent: `fold(9, f)` with `f(best: Int?, item: Int)`.
+    - **A local function of a generic one** may name the type parameters around it where its own parameters do not tell them (`fun shapes(size: Size) -> Scene<M>` in `strip<M>`). Its compiled copy now takes them from the function around it; they counted as nothing (`Never`) before.
+    - **Tests:** `fold_from_none.dst`, `local_function_outer_types.dst` and `ui_generic_fitted.dst` in `tests/cases/run`.
+
+338. **A list converts its items wherever its type is declared (issue #404).** Built on 2026-12-23. `[sound_role(...), load(...)]` was a list of commands as an argument, where an item of another type goes through the item type's static `from`, but not at the end of a function returning `List<Command<Msg>>`. A `return`, a binding with a type and a default value now do the same.
+    - **An item that does not fit is named** (`expected Dog, found Price`), in place of the list's made-up type, `List<{}>`.
+    - **A single value is not converted**, as before: `Command.from(...)` is written out there.
+    - **Tests:** `list_items_returned.dst` in `tests/cases/run` and `tests/cases/check/errors`.
+
+339. **A line break in a page's address (issue #402).** Fixed on 2026-12-23. The page's script decodes each part of the address and gave a `%0A` to the program as a line break, which ended the address there; what followed was read as `Location.origin`, so a link could choose it. Control characters now stay encoded until the program reads the part, as `Location.url()` writes them.
+    - **Test:** `a_line_break_in_the_address_stays_in_its_part` in `tests/browser.rs`.
+
+340. **Files in a page's head (issue #405).** Built on 2026-12-23.
+    - **`asset("favicon.png").to_base64()`** is a value the build knows, so an icon can be a file of the project.
+    - **Fonts written in the program** (`Font("Name", asset("name.woff2"), weight = 700)`, wherever it stands) get their file beside the page (`page-font-1.woff2`), an `@font-face` rule and a `preload` in every HTML file, and from a server too. They are found by their `Font(...)` call rather than by the `App`'s theme, which a function may make.
+    - **`404.html`** of a page with routes now has the app's head too; it had the default one.
+    - **`font-display: block`**: text waits for its font (three seconds at most) rather than show in another and change.
+    - **The bytes stay in the program too**, since it may use them elsewhere (a drawing's text), so a visitor downloads such a font twice. The program does not load it a second time.
+    - **Test:** `a_page_has_its_icon_and_fonts_from_the_first_paint` in `tests/browser.rs`.
+
+341. **A style for each option of a choice, and for its label (issue #406).** Built on 2026-12-23: `choice(..., style_of = colored, label_style = Style(...))`.
+    - **`style_of` is its own parameter**, a function `(String) -> Style`, rather than `option_style` taking either a style or a function: a parameter has one type. It is laid over `option_style`, and `chosen_style` over both.
+    - **`label_style`** works with every look of `choice`.
+    - **Test:** `ui_choice_styles.dst` in `tests/cases/run`.
+
+342. **`group_by` and `zip` (issues #407 and #408).** Built on 2026-12-23.
+    - **`items.group_by(key)`** gives a `Map<Key, List<Item>>`. The issue asked for the keys in the order they are first met; a map is always ordered by its keys, so the groups are too. Within a group, items keep their order. The key is anything a map takes.
+    - **`first.zip(second)`** pairs a list or a generator with a list or a generator, and gives a list as long as the shorter one. It is a list for generators too, read one item at a time and no further than needed, so a side without an end can be beside a list. What a generator does (printing, reading a file) happens then.
+    - **Tests:** `list_group_by.dst` and `list_zip.dst` in `tests/cases/run`, `list_group_by_zip.dst` in `tests/cases/check/errors`.
+
+343. **`map` and `filter` over a function written inside another run on several cores (issue #409).** Built on 2026-12-23. Only a top-level function or a method did. A nested function without effects now counts as well: what it reads around it never changes, so any thread may read it. On 4 cores, 8 calls of 0.4 s went from 2.8 s to 1.2 s.
+    - **Test:** `mapping_a_nested_function_computes_items_at_once` in `tests/parallel.rs`.
+
+344. **A list, a map or a set held in an object or a pair is added to in place (issue #410).** Built on 2026-12-23, extending [item 76](#item-76) and [item 105](#item-105). In `Made(items = made.items.append(x), count = made.count + 1)`, `made` is read again after `made.items`, but `made.items` is not. When nothing else holds `made` at run time, its field is emptied just before the append (`destrier_give_up_field`), so the list has one holder again and grows in place. 80,000 steps went from 8.6 s to 4 ms.
+    - **Which reads count** is found by syntax (`src/codegen/reuse.rs`): a read of the whole object (passing it on, printing it, calling a method on it) keeps the field, and `made.with(items = ...)` reads only the fields it is not given.
+    - **Covered:** `append`, `append_all`, `+`, `with` and `without`, on a field of a parameter, a binding or `self`.
+    - **Not covered:** a field of a field, a text (`"{made.text}more"`), and a function that only passes the object, or a list, on to another one that adds to it: the caller still holds it, and it is copied.
+    - **Test:** `list_field_taken.dst` in `tests/cases/run`.
+
+345. **A comma after the last type argument (issue #411).** Built on 2026-12-23. `Map<String, List<Int>,>` over several lines is read as parameters and lists are, and so are type parameters (`fun f<A, B,>`) and the types given to a call. `dst format` lays the type arguments of a parameter, a field or a binding over several lines when they do not fit; the type a function returns stays on one line, since its parameters are laid out instead, as before.
+    - **Tests:** `type_arguments_lines.dst` in `tests/cases/run`, `long_types.dst` in `tests/format`.
+
+346. **`dst graph` on code the compiler writes (issue #412).** Fixed on 2026-12-23. A list with a `for` or an `if` among its items becomes code with positions of its own, past the end of every file, which the graph looked up in the file. It now shows the code they stand for.
+    - **Test:** `written_spans.dst` in `tests/cases/graph`.
