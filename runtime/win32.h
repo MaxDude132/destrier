@@ -242,15 +242,31 @@ static inline int destrier_win_kill(pid_t child, int signal) {
     return TerminateProcess((HANDLE)(intptr_t)child, 1) ? 0 : -1;
 }
 
-// Renaming over a file replaces it, as on POSIX systems.
+// Renaming over a file replaces it, as on POSIX systems. Windows refuses
+// while another program has the file open (one that reads it, an antivirus),
+// which is mostly over at once: tried again for up to a second.
 static inline int destrier_win_rename(const char *from, const char *to) {
-    if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
-        return 0;
+    for (int waited = 0;; waited += 10) {
+        if (MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+            return 0;
+        }
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            errno = ENOENT;
+            return -1;
+        }
+        // A folder or a read-only file stays refused.
+        DWORD kind = GetFileAttributesA(to);
+        bool open_elsewhere =
+            (error == ERROR_ACCESS_DENIED || error == ERROR_SHARING_VIOLATION) &&
+            (kind == INVALID_FILE_ATTRIBUTES ||
+             (kind & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_READONLY)) == 0);
+        if (!open_elsewhere || waited >= 1000) {
+            errno = EACCES;
+            return -1;
+        }
+        Sleep(10);
     }
-    errno = GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND
-                ? ENOENT
-                : EACCES;
-    return -1;
 }
 #define rename destrier_win_rename
 

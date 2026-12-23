@@ -2433,3 +2433,4 @@ Build step 5 (the thread pool) needed these.
     - **The outermost atomic block now looks at the conflict itself** when it ends (`destrier_atomic_end` in `runtime/runtime.c`), whatever the block did with the failure. After five tries it panics, so a request answers 500 rather than claim a write it did not make.
     - **Other failures are the block's own business**, as before: a full disk or a refused folder, let go, does not run it again.
     - **Test:** `a_write_that_waited_too_long_is_not_lost` in `tests/server.rs`.
+    - **On Windows, a file that another program has open is replaced once it is closed**, waiting up to a second (`destrier_win_rename` in `runtime/win32.h`). Windows refuses the replacement meanwhile, and the request or the job panicked: something reading a log at the wrong moment made the write fail. Test: `a_file_read_by_another_program_is_replaced`.

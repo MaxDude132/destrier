@@ -582,11 +582,12 @@ fn jobs_and_schedules_run_while_serving() {
         waited += 1;
     }
     let log = read("jobs.log");
-    assert!(log.starts_with("first\n"), "{log}");
-    assert!(log.contains("first later\n"), "{log}");
-    assert!(!log.contains("undone"), "{log}");
-    assert!(read("beats.log").starts_with("beat\n"));
+    let beats = read("beats.log");
     let (code, printed) = served.stop();
+    assert!(log.starts_with("first\n"), "{log}{printed}");
+    assert!(log.contains("first later\n"), "{log}{printed}");
+    assert!(!log.contains("undone"), "{log}{printed}");
+    assert!(beats.starts_with("beat\n"), "{beats}{printed}");
     assert_eq!(code, 0, "{printed}");
     assert!(
         printed.contains("server: job note failed, run 1 of 1, kept as failed: refused on purpose"),
@@ -724,6 +725,32 @@ app.serve(port = 0)!
     assert_eq!(status(first), 201);
     let log = std::fs::read_to_string(served.work.join("names.log")).unwrap();
     assert_eq!(log, "first\nsecond\n");
+}
+
+/// Windows refuses to replace a file that another program has open: the
+/// server waits for it to be closed.
+#[test]
+fn a_file_read_by_another_program_is_replaced() {
+    let served = Served::start("read-elsewhere", false);
+    let path = served.work.join("users.log");
+    std::fs::write(&path, "before\n").unwrap();
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Others may read and write it, not replace it, as C's `fopen` does.
+        options.share_mode(3);
+    }
+    let reader = options.open(&path).unwrap();
+    let closing = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        drop(reader);
+    });
+    let answer = served.post("/users", "{\"name\":\"Ada\",\"age\":36}");
+    closing.join().unwrap();
+    assert_eq!(answer.status, 201);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "before\nAda\n");
 }
 
 #[test]
