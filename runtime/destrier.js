@@ -3426,6 +3426,50 @@ export function localZone() {
   }
 }
 
+// Text a drawing's font does not have, and emoji, drawn by the browser:
+// `text_drawn` gives how many bytes its picture takes and writes its
+// advance, left, top, width and height; `text_copy` writes its pixels.
+function textImports(memory) {
+  let context = null;
+  let pixels = null;
+  return {
+    text_drawn(pointer, length, size, backward, into) {
+      const text = decoder.decode(new Uint8Array(memory().buffer, pointer, length));
+      const told = new Float64Array(memory().buffer, into, 5);
+      pixels = null;
+      if (typeof document === "undefined") {
+        told[0] = size / 2;
+        return 0;
+      }
+      context ??= document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+      const ready = () => {
+        context.font = `${size}px system-ui, sans-serif`;
+        context.direction = backward ? "rtl" : "ltr";
+        context.textAlign = "left";
+        context.fillStyle = "#fff";
+      };
+      ready();
+      const box = context.measureText(text);
+      const left = Math.floor(-box.actualBoundingBoxLeft) - 1;
+      const top = Math.floor(-box.actualBoundingBoxAscent) - 1;
+      const width = Math.ceil(box.actualBoundingBoxRight) + 1 - left;
+      const height = Math.ceil(box.actualBoundingBoxDescent) + 1 - top;
+      told[0] = box.width;
+      if (!(width > 2 && height > 2 && width <= 2048 && height <= 2048)) return 0;
+      context.canvas.width = width;
+      context.canvas.height = height;
+      ready();
+      context.fillText(text, -left, -top);
+      pixels = context.getImageData(0, 0, width, height).data;
+      told.set([left, top, width, height], 1);
+      return pixels.length;
+    },
+    text_copy(into) {
+      new Uint8Array(memory().buffer, into, pixels.length).set(pixels);
+    },
+  };
+}
+
 function zoneImports(memory) {
   let found = [];
   return {
@@ -3457,6 +3501,7 @@ function programImports(memory, soundGiven) {
       },
       sound_given: soundGiven,
       ...zoneImports(memory),
+      ...textImports(memory),
     },
   };
 }

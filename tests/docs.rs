@@ -270,6 +270,7 @@ fn run(label: &str, snippet: &Snippet) -> Result<(), String> {
         .args([command, "example.dst"])
         .current_dir(&folder)
         .env("DESTRIER_CHECK_LEAKS", "1")
+        .env("DESTRIER_SYSTEM_FONTS", "0")
         .env("TZ", "Europe/Paris")
         .stdin(Stdio::null())
         .output()

@@ -2563,3 +2563,11 @@ Build step 5 (the thread pool) needed these.
     - **`charts`** is a module of its own: columns, lines and rings made of widgets, so that text, tooltips and themes work as elsewhere. One axis, colors in a fixed order, values readable as a table.
     - **A drawing without a background** now shows the page behind it on the web, as it did in a window, and `max_width` holds for a row's growing widgets in a window, as in a page.
     - **Tests:** `ui_dates_tabs.dst` and `ui_charts.dst` in `tests/cases/run`.
+
+362. **Emoji and every script in drawn text.** Built on 2026-12-23 in `runtime/text.c`, after the ranked list of what was missing.
+    - **Written for the runtime** rather than taken from HarfBuzz, which is C++ and larger than the rest of the runtime: the bidirectional algorithm without explicit marks, GSUB, the anchors of marks in GPOS, and color glyphs (CBDT and COLR version 0).
+    - **Characters the font lacks** come from the system: its font files on Linux, Windows and Android, CoreText on macOS and iOS, the browser in a page. The app carries no larger font.
+    - **Plain text keeps its quick way**: only a text with such characters, or a font with ligatures, is shaped.
+    - **In a text field** of a window the caret, clicks, the selection and the arrow keys follow the way a line is read.
+    - **Not done:** Indic and Southeast Asian reordering where the runtime draws them, color glyphs as gradients (COLR version 1), and text cut in styled parts (`rich_text`) mixing directions across its parts.
+    - **Tests:** `graphics_text_ways.dst` in `tests/cases/run`, `emoji_and_arabic_come_from_the_system` in `tests/graphics.rs`.

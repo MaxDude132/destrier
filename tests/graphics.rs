@@ -146,6 +146,60 @@ fn near(pixel: [u8; 4], expected: [u8; 3], slack: u8) -> bool {
     (0..3).all(|index| pixel[index].abs_diff(expected[index]) <= slack)
 }
 
+/// Emoji in their colors and Arabic letters, from the system's fonts (on
+/// macOS, by CoreText).
+#[test]
+fn emoji_and_arabic_come_from_the_system() {
+    let folder = Path::new("/usr/share/fonts/truetype");
+    if cfg!(target_os = "linux")
+        && !(folder.join("noto/NotoColorEmoji.ttf").exists()
+            && folder.join("dejavu/DejaVuSans.ttf").exists())
+    {
+        eprintln!("skipped: no Noto Color Emoji and DejaVu Sans here");
+        return;
+    }
+    let work = work("emoji");
+    std::fs::write(
+        work.join("emoji.dst"),
+        r##"from graphics import App, scene, label, Color, Scene, Step
+
+fun draw(state: Int) -> Scene<Int> {
+    ink = Color(0.0, 0.0, 1.0)
+    scene(background = Color(1.0, 1.0, 1.0)) {
+        label("😀", 20.0, 20.0, size = 100.0, color = ink)
+        label("سلام", 20.0, 220.0, size = 100.0, color = ink)
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+app = App(0, draw, update)
+app.start()
+"##,
+    )
+    .unwrap();
+    let Some(image) = capture(&work, "emoji.dst", 2) else {
+        return;
+    };
+    let count = |top, wanted: &dyn Fn([u8; 4]) -> bool| {
+        let mut found = 0;
+        for y in top..top + 160 {
+            for x in 0..400 {
+                found += u32::from(wanted(image.at(x, y)));
+            }
+        }
+        found
+    };
+    // A yellow face, not a blue shape.
+    let yellow = count(10, &|[r, g, b, _]| r > 200 && g > 140 && b < 120);
+    assert!(yellow > 1500, "{yellow} yellow pixels");
+    // Blue letters, in one piece: more ink than a box for each would have.
+    let blue = count(210, &|[r, g, b, _]| r < 60 && g < 60 && b > 200);
+    assert!(blue > 1000, "{blue} blue pixels");
+}
+
 #[test]
 fn the_spinning_cube_draws_2d_and_3d() {
     let work = work("cube");

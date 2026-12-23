@@ -354,7 +354,8 @@ fn dst_with(root: &Path, command: &str, case: &str, threads: Option<&str>) -> Ou
     dst.arg(command)
         .arg(case)
         .current_dir(root)
-        .env("DESTRIER_CHECK_LEAKS", "1");
+        .env("DESTRIER_CHECK_LEAKS", "1")
+        .env("DESTRIER_SYSTEM_FONTS", "0");
     if let Some(threads) = threads {
         dst.env("DESTRIER_THREADS", threads);
     }
@@ -400,6 +401,7 @@ fn run_under_wine(root: &Path, case: &str, threads: Option<&str>) -> Outcome {
     run.arg(&program)
         .current_dir(root)
         .env("DESTRIER_CHECK_LEAKS", "1")
+        .env("DESTRIER_SYSTEM_FONTS", "0")
         .env("WINEDEBUG", "-all");
     if let Some(threads) = threads {
         run.env("DESTRIER_THREADS", threads);
@@ -442,7 +444,9 @@ fn run_on_android(root: &Path, case: &str, threads: Option<&str>, how: OnAndroid
     let output = match how {
         OnAndroid::Here => {
             let mut run = Command::new(&program);
-            run.current_dir(root).env("DESTRIER_CHECK_LEAKS", "1");
+            run.current_dir(root)
+                .env("DESTRIER_CHECK_LEAKS", "1")
+                .env("DESTRIER_SYSTEM_FONTS", "0");
             if let Some(threads) = threads {
                 run.env("DESTRIER_THREADS", threads);
             }
@@ -463,7 +467,7 @@ fn run_on_android(root: &Path, case: &str, threads: Option<&str>, how: OnAndroid
             Command::new("adb")
                 .arg("shell")
                 .arg(format!(
-                    "cd {folder} && DESTRIER_CHECK_LEAKS=1 {threads}./{file}; status=$?; \
+                    "cd {folder} && DESTRIER_CHECK_LEAKS=1 DESTRIER_SYSTEM_FONTS=0 {threads}./{file}; status=$?; \
                      rm -f {file}; exit $status"
                 ))
                 .output()
@@ -512,6 +516,7 @@ fn run_on_ios(root: &Path, case: &str, threads: Option<&str>) -> Outcome {
         .arg(&program)
         .current_dir(root)
         .env("SIMCTL_CHILD_DESTRIER_CHECK_LEAKS", "1")
+        .env("SIMCTL_CHILD_DESTRIER_SYSTEM_FONTS", "0")
         .env("SIMCTL_CHILD_DESTRIER_IOS_FOLDER", root);
     if let Some(threads) = threads {
         run.env("SIMCTL_CHILD_DESTRIER_THREADS", threads);

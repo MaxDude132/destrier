@@ -48,6 +48,7 @@ from graphics import Color,
     Stroke,
     TextStyle,
     text_size,
+    text_caret,
     scene_text,
     Place,
     map_drawings,
@@ -6054,11 +6055,17 @@ private fun area_told<S, M>(
         match found.ui {
             Ui.Field { value, kind, .. } => {
                 shown = shown_value(value, kind)
-                before = shown.slice(0, desk.caret.minimum(shown.length()).maximum(0))
-                row = before.split("\n").last() ?? ""
+                caret = desk.caret.minimum(shown.length()).maximum(0)
+                place = row_place(shown, caret)
                 cursor = found.text_x -
                     found.x +
-                    text_size(row, size = found.size, font = found.face, crisp = found.crisp).width
+                    text_caret(
+                        place.first,
+                        place.second,
+                        size = found.size,
+                        font = found.face,
+                        crisp = found.crisp,
+                    )
                 "{found.x} {found.y} {found.width} {found.height} {cursor}"
             }
             _ => ""
@@ -6743,6 +6750,13 @@ private fun shown_value(value: String, kind: FieldKind) -> String {
     }
 }
 
+// The line of `text` its place `index` is on, and that place's column.
+private fun row_place(text: String, index: Int) -> Pair<String, Int> {
+    before = text.slice(0, index).split("\n")
+    column = (before.last() ?? "").length()
+    text.split("\n").get(before.length() - 1) ?? "" -> column
+}
+
 // The caret's place in `text` nearest to `point`, in a field drawn as `hit`
 // says.
 private fun caret_at<M>(hit: Hit<M>, text: String, lines: Int, point: Point) -> Int {
@@ -6756,8 +6770,7 @@ private fun caret_at<M>(hit: Hit<M>, text: String, lines: Int, point: Point) -> 
     }
     start = rows.slice(0, index).fold(0, before)
     fun nearest(found: Pair<Int, Float>, column: Int) -> Pair<Int, Float> {
-        written = line.slice(0, column)
-        wide = text_size(written, size = hit.size, font = hit.face, crisp = hit.crisp).width
+        wide = text_caret(line, column, size = hit.size, font = hit.face, crisp = hit.crisp)
         x = hit.text_x + wide
         away = (x - point.x).absolute()
         if away < found.second { column -> away } else { found }
@@ -7033,9 +7046,21 @@ private fun field_key<S, M>(
     line_start = caret - (value.slice(0, caret).split("\n").last() ?? "").length()
     line_end = (value.slice(caret, length).index_of("\n") ?? length - caret) + caret
     column = caret - line_start
+    // In a line read from right to left, the next letter is at the left.
+    line = value.slice(line_start, line_end)
+    backward = text_caret(line, 0) > text_caret(line, line.length())
+    on = if backward { -1 } else { 1 }
     match press.key {
-        Key.Left => if chosen && !press.shift { go_to(ends.first) } else { go_to(caret - 1) }
-        Key.Right => if chosen && !press.shift { go_to(ends.second) } else { go_to(caret + 1) }
+        Key.Left => if chosen && !press.shift {
+            go_to(if backward { ends.second } else { ends.first })
+        } else {
+            go_to(caret - on)
+        }
+        Key.Right => if chosen && !press.shift {
+            go_to(if backward { ends.first } else { ends.second })
+        } else {
+            go_to(caret + on)
+        }
         Key.Up => {
             if line_start == 0 {
                 go_to(0)
@@ -10881,17 +10906,16 @@ private fun field_laid<M>(
             tall = pen.size * pen.line_height
             // Where a place in the text is: its row and its x from the text's start.
             fun place_of(index: Int) -> Point {
-                before = shown.slice(0, index)
-                row = before.split("\n")
-                last = row.last() ?? ""
+                place = row_place(shown, index)
                 Point(
-                    text_size(
-                        last,
+                    text_caret(
+                        place.first,
+                        place.second,
                         size = pen.size,
                         font = pen.face().source,
                         crisp = pen.crisp,
-                    ).width,
-                    (row.length() - 1).to_float() * tall,
+                    ),
+                    row_of(shown, index) * tall,
                 )
             }
             caret_at_place = place_of(caret)
@@ -10933,18 +10957,23 @@ private fun field_laid<M>(
                 to = high.minimum(end)
                 index = found.second.length()
                 boxes = if focused && to > from {
-                    left = text_size(
-                        row.slice(0, from - start),
+                    one = text_caret(
+                        row,
+                        from - start,
                         size = pen.size,
                         font = pen.face().source,
                         crisp = pen.crisp,
-                    ).width
-                    right = text_size(
-                        row.slice(0, to - start),
+                    )
+                    other = text_caret(
+                        row,
+                        to - start,
                         size = pen.size,
                         font = pen.face().source,
                         crisp = pen.crisp,
-                    ).width
+                    )
+                    // (The other way round when read from right to left.)
+                    left = one.minimum(other)
+                    right = one.maximum(other)
                     found.second.append(
                         plain_rectangle(
                             text_x + left,

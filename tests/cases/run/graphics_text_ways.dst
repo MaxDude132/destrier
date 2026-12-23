@@ -1,0 +1,39 @@
+// Text read from right to left, mixed text, emoji and carets, by what does
+// not depend on the fonts of the system: places and order.
+from graphics import text_caret, text_size
+
+fun places(text: String) -> List<Float> {
+    fun place(index: Int) -> Float {
+        text_caret(text, index)
+    }
+    (0..(text.length() + 1)).map(place).to_list()
+}
+
+fun rises(places: List<Float>) -> Bool {
+    fun up(pair: Pair<Float, Float>) -> Bool {
+        pair.first <= pair.second
+    }
+    places.zip(places.skip(1)).all(up)
+}
+
+// From left to right the caret goes right, a space at the end included.
+print(rises(places("Hello, world 123")))
+print(text_caret("ab ", 3) > text_caret("ab ", 2))
+print((text_caret("Hello", 5) - text_size("Hello").width).absolute() < 0.001)
+// Hebrew and Arabic: it goes left, to the text's left end.
+print(rises(places("שלום עולם").reversed()))
+print(rises(places("مرحبا").reversed()))
+print(text_caret("שלום", 4))
+// Mixed: the English at the left of a text that starts in English, at the
+// right of... the Hebrew when it starts in Hebrew.
+print(text_caret("hello שלום", 0))
+print(text_caret("שלום hello", 5) < text_caret("שלום hello", 0))
+print(text_caret("שלום hello", 6) > text_caret("שלום hello", 5))
+// Digits keep their order inside.
+print(text_caret("שלום 12", 6) > text_caret("שלום 12", 5))
+// A flag, a family and a tinted hand are one sign each: no wider than two.
+fun wide(text: String) -> Float {
+    text_size(text).width
+}
+print(wide("🇫🇷") < wide("🎉🎉") + 0.001)
+print(wide("👍🏽") < wide("🎉🎉") + 0.001)

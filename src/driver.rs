@@ -67,6 +67,8 @@ const WEBSOCKET_RUNTIME: &str = include_str!("../runtime/websocket.c");
 /// in Redis.
 const REDIS_RUNTIME: &str = include_str!("../runtime/redis.c");
 const GRAPHICS_RUNTIME: &str = include_str!("../runtime/graphics.c");
+/// Shaping, system fonts and emoji, which graphics.c includes.
+const TEXT_RUNTIME: &str = include_str!("../runtime/text.c");
 /// The `webgpu.h` API that wgpu-native implements, for the graphics part.
 const WEBGPU_HEADER: &str = include_str!("../runtime/webgpu/webgpu.h");
 const WGPU_HEADER: &str = include_str!("../runtime/webgpu/wgpu.h");
@@ -109,6 +111,7 @@ fn default_font_header() -> &'static str {
 /// Writes the graphics part of the runtime, with its headers, into `folder`.
 fn write_graphics(folder: &Path) -> std::io::Result<()> {
     std::fs::write(folder.join("graphics.c"), GRAPHICS_RUNTIME)?;
+    std::fs::write(folder.join("text.c"), TEXT_RUNTIME)?;
     std::fs::create_dir_all(folder.join("webgpu"))?;
     std::fs::write(folder.join("webgpu").join("webgpu.h"), WEBGPU_HEADER)?;
     std::fs::write(folder.join("webgpu").join("wgpu.h"), WGPU_HEADER)?;
@@ -1913,6 +1916,7 @@ fn compiled_runtime(
         REDIS_TABLES_RUNTIME,
         EMBEDDED_DECLARATIONS,
         GRAPHICS_RUNTIME,
+        TEXT_RUNTIME,
         HTTP_NATIVE_RUNTIME,
         STB_TRUETYPE_HEADER,
         SOUND_RUNTIME,

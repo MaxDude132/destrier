@@ -840,6 +840,22 @@ fun text_size(
     measured(text, style, width)
 }
 
+// How far from its left the place before the character number `index` of
+// `text`, a text of one line, is: where a caret goes. In a text read from
+// right to left, the first place is at its right.
+fun text_caret(
+    text: String,
+    index: Int,
+    size: Float = 16.0,
+    font: Bytes? = none,
+    spacing: Float = 0.0,
+    crisp: Bool = false,
+) -> Float {
+    // Parts 4 and 5 (crisp) take the character's number for the width.
+    part = if crisp { 5 } else { 4 }
+    graphics_measure(text, font ?? "".to_bytes(), size, index.to_float(), 1.0, spacing, part)
+}
+
 private fun measured(text: String, style: TextStyle, width: Float?) -> Size {
     font = style.font ?? "".to_bytes()
     wrap = width ?? -1.0

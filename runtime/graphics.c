@@ -2854,7 +2854,16 @@ typedef struct GraphicsFont {
     // The glyphs of the first characters (most text's), found once: one more
     // than the glyph, 0 when not looked for yet.
     int32_t glyphs[GRAPHICS_KNOWN_CHARACTERS];
+    // Where its tables for text.c are (0 for none): GSUB, GPOS, the classes
+    // of GDEF, CBLC and CBDT, COLR and CPAL; and whether letters that are
+    // not joined by their script may change beside others.
+    uint32_t substitutions, positions, glyph_classes, bitmap_places, bitmaps, layers, palettes;
+    bool ligates;
 } GraphicsFont;
+
+// Reads a font whose glyphs may only be pictures, and where its tables for
+// text.c are; false for a file that is not a font it can read.
+static bool text_font_read(GraphicsFont *font, const unsigned char *data, int offset);
 
 static struct {
     GraphicsFont **fonts;  // fonts[0] is the default font
@@ -2877,7 +2886,7 @@ static GraphicsFont *graphics_font_add(const String *bytes, const unsigned char 
         destrier_retain((void *)bytes);
     }
     int offset = length > 0 && length < INT32_MAX ? stbtt_GetFontOffsetForIndex(data, 0) : -1;
-    if (offset >= 0 && stbtt_InitFont(&font->info, data, offset)) {
+    if (offset >= 0 && text_font_read(font, data, offset)) {
         int ascent = 0, descent = 0, gap = 0;
         stbtt_GetFontVMetrics(&font->info, &ascent, &descent, &gap);
         double scale = stbtt_ScaleForMappingEmToPixels(&font->info, 1.0f);
@@ -2905,7 +2914,7 @@ static GraphicsFont *graphics_font(const String *bytes, int32_t *index) {
     uint64_t sample = graphics_sample(bytes);
     for (size_t at = 1; at < graphics_fonts.count; at++) {
         GraphicsFont *font = graphics_fonts.fonts[at];
-        if (font->length == bytes->length && font->sample == sample &&
+        if (font->bytes != NULL && font->length == bytes->length && font->sample == sample &&
             (font->bytes == bytes ||
              memcmp(font->bytes->bytes, bytes->bytes, (size_t)bytes->length) == 0)) {
             *index = (int32_t)at;
@@ -2936,6 +2945,9 @@ typedef struct GraphicsGlyph {
     int32_t generation;
     int32_t x, y, width, height;
     double left, top;
+    // An image, not a distance field: 1 to be colored as the text, 2 in its
+    // own colors.
+    int32_t image;
 } GraphicsGlyph;
 
 static struct {
@@ -3242,6 +3254,8 @@ typedef struct GraphicsText {
 // text's width and height.
 typedef void (*GraphicsGlyphAt)(void *context, const GraphicsGlyph *glyph, const double box[5]);
 
+#include "text.c"
+
 static void graphics_text_walk(const GraphicsText *given, GraphicsGlyphAt glyph_at, void *context,
                                double *width, double *height) {
     GraphicsText crisp_text = *given;
@@ -3250,6 +3264,10 @@ static void graphics_text_walk(const GraphicsText *given, GraphicsGlyphAt glyph_
         crisp_text.spacing = round(given->spacing);
     }
     const GraphicsText *text = given->crisp ? &crisp_text : given;
+    if (!graphics_text_is_plain(text)) {
+        graphics_text_shaped(text, glyph_at, context, width, height, 0, NULL);
+        return;
+    }
     GraphicsFont *font = text->font;
     double unit = text->size / font->units_per_em;
     double crisp = text->crisp ? unit : 0.0;
@@ -3378,12 +3396,14 @@ static void graphics_glyph_2d(void *context, const GraphicsGlyph *glyph, const d
     }
     double corners[4][4];
     graphics_glyph_corners(glyph, placed, corners);
+    const double own[4] = {1.0, 1.0, 1.0, at->color[3]};
     static const int order[6] = {0, 1, 2, 0, 2, 3};
     for (int index = 0; index < 6; index++) {
         const double *corner = corners[order[index]];
         double leaned = at->slant * (placed[4] - corner[1]);
-        graphics_point_2d(at->frame, at->transform, corner[0] + leaned, corner[1], at->color,
-                          at->width, at->height, corner[2], corner[3], at->crisp ? 3.0 : 2.0);
+        graphics_point_2d(at->frame, at->transform, corner[0] + leaned, corner[1],
+                          glyph->image == 2 ? own : at->color, at->width, at->height, corner[2],
+                          corner[3], at->crisp ? 3.0 : glyph->image != 0 ? 1.0 : 2.0);
     }
 }
 
@@ -3412,10 +3432,11 @@ static void graphics_glyph_3d(void *context, const GraphicsGlyph *glyph, const d
         double across = corner[0] - at->box_width / 2.0;
         double up = at->box_height / 2.0 - corner[1];
         GraphicsVertex vertex = {
-            .color = {at->color[0], at->color[1], at->color[2], at->color[3]},
+            .color = {glyph->image == 2 ? 1.0 : at->color[0], glyph->image == 2 ? 1.0 : at->color[1],
+                      glyph->image == 2 ? 1.0 : at->color[2], at->color[3]},
             .u = corner[2],
             .v = corner[3],
-            .textured = 2.0,
+            .textured = glyph->image != 0 ? 1.0 : 2.0,
             .emissive = 1.0,
             .shininess = 1.0,
         };
@@ -3479,7 +3500,8 @@ static void graphics_glyph_crisp_3d(void *context, const GraphicsGlyph *glyph,
     for (int index = 0; index < 6; index++) {
         const double *corner = corners[order[index]];
         GraphicsVertex vertex = {
-            .color = {at->color[0], at->color[1], at->color[2], at->color[3]},
+            .color = {glyph->image == 2 ? 1.0 : at->color[0], glyph->image == 2 ? 1.0 : at->color[1],
+                      glyph->image == 2 ? 1.0 : at->color[2], at->color[3]},
             .u = corner[2],
             .v = corner[3],
             .textured = 4.0,
@@ -3517,7 +3539,8 @@ static uint64_t graphics_mix(uint64_t hash, uint64_t bits) {
 // The size of text (`graphics_measure` in Destrier): its width (`part` 0,
 // a small Int) or height (1), in the units of `size`, with `font` (empty for the
 // default font), wrapped at `width` when it is above 0; `part` 2 and 3 for
-// the same of crisp text.
+// the same of crisp text; 4, and 5 for crisp text, for how far from its left
+// the place before its character number `width` is, in a text of one line.
 double destrier_graphics_measure(String *text, String *font_bytes, double size, double width,
                                  double line_height, double spacing, int64_t part_word) {
     int64_t part = small_value(part_word);
@@ -3533,8 +3556,16 @@ double destrier_graphics_measure(String *text, String *font_bytes, double size, 
         .spacing = spacing,
         .text = text->bytes,
         .length = text->length,
-        .crisp = part >= 2,
+        .crisp = part == 2 || part == 3 || part == 5,
     };
+    if (part >= 4) {
+        text_of.wrap = -1.0;
+        double ignored_width = 0, ignored_height = 0, caret = 0;
+        graphics_text_shaped(&text_of, NULL, NULL, &ignored_width, &ignored_height,
+                             (int64_t)width, &caret);
+        GRAPHICS_SHARED_UNLOCK();
+        return caret;
+    }
     // The same text is measured again and again (a layout for each update of
     // a window): the last sizes are kept, by a hash of all that makes them.
     const double makes[] = {number, text_of.size, width, line_height, spacing, text_of.crisp,
@@ -3712,7 +3743,11 @@ static void graphics_shadow_glyph(void *context, const GraphicsGlyph *glyph, con
     double from_y = (at->y + box[1] - at->top) * at->scale;
     double to_y = (at->y + box[1] + box[3] - at->top) * at->scale;
     // Distance field units to mask pixels.
-    double per_pixel = at->size / GRAPHICS_GLYPH_EM * at->scale / GRAPHICS_GLYPH_SPREAD;
+    // (An image has the coverage itself.)
+    double per_pixel = glyph->image != 0
+                           ? 1.0 / 255.0
+                           : at->size / GRAPHICS_GLYPH_EM * at->scale / GRAPHICS_GLYPH_SPREAD;
+    double edge = glyph->image != 0 ? 0.0 : 0.5;
     for (int32_t row = (int32_t)fmax(floor(from_y), 0); row < at->height && row < to_y; row++) {
         double local_y = at->top + (row + 0.5) / at->scale - at->y;
         double gy = (local_y - box[1]) / box[3] * glyph->height;
@@ -3729,8 +3764,9 @@ static void graphics_shadow_glyph(void *context, const GraphicsGlyph *glyph, con
             }
             int32_t px = glyph->x + (int32_t)gx, py = glyph->y + (int32_t)gy;
             double distance =
-                graphics_atlas.pixels[((size_t)py * GRAPHICS_ATLAS + px) * 4 + 3] - 128.0;
-            double covered = fmin(fmax(distance * per_pixel + 0.5, 0.0), 1.0);
+                graphics_atlas.pixels[((size_t)py * GRAPHICS_ATLAS + px) * 4 + 3] -
+                (glyph->image != 0 ? 0.0 : 128.0);
+            double covered = fmin(fmax(distance * per_pixel + edge, 0.0), 1.0);
             float *cell = at->coverage + (size_t)row * at->width + column;
             if (covered > *cell) {
                 *cell = (float)covered;
