@@ -1,0 +1,21 @@
+error: `.to_set` needs `Int`, `Float`, `String` or `Bool` items, classes with `equals` and `compare`, or pairs or lists of these, but the generator holds `Dog`
+ --> check/errors/generator_to_set_map.dst:7:23
+  |
+7 | print((0..3).map(dog).to_set().length())
+  |                       ^^^^^^ unsupported items
+  = help: give the class `equals` and `compare` methods, or use a field of each item, as in `users.map(name_of).to_set()`
+
+error: `.to_map` needs a generator of pairs, but the generator holds `Int`
+ --> check/errors/generator_to_set_map.dst:8:14
+  |
+8 | print((0..3).to_map().length())
+  |              ^^^^^^ not pairs
+  = help: make pairs first, as in `users.map(entry).to_map()` with `fun entry(user: User) -> Pair<String, User> { user.name -> user }`
+
+error: `.to_set` takes 0 arguments, but more are given
+ --> check/errors/generator_to_set_map.dst:9:21
+  |
+9 | print((0..3).to_set(1).length())
+  |                     ^ extra argument
+
+3 errors found in check/errors/generator_to_set_map.dst

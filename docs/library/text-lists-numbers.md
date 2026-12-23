@@ -280,7 +280,7 @@ print(adult ? adult.name : "nobody")` line works because the top level of a scri
 
 ### Generators
 
-A range (`1..10`, `1..=10`) and a `for` used as a value are lazy `Generator<T>`s: nothing runs until they are consumed. Generators have `map`, `filter` (both stay lazy), `fold`, `any`, `all`, `find`, `count`, `zip(other)` and `to_list()`. `any`, `all` and `find` stop at the item that gives the answer: the ones after it are never computed. `zip` reads one item at a time and gives a list. A generator can be consumed only once; call `to_list()` to keep the items.
+A range (`1..10`, `1..=10`) and a `for` used as a value are lazy `Generator<T>`s: nothing runs until they are consumed. Generators have `map`, `filter` (both stay lazy), `fold`, `any`, `all`, `find`, `count`, `zip(other)`, `to_list()`, `to_set()` and, for a generator of pairs, `to_map()`. `any`, `all` and `find` stop at the item that gives the answer: the ones after it are never computed. `zip` reads one item at a time and gives a list. A generator can be consumed only once; call `to_list()` to keep the items.
 
 ```destrier
 fun text(number: Int) -> String { "{number}" }
@@ -291,12 +291,15 @@ print(squares.to_list().map(text).join(" "))
 print((1..=100).fold(0, add))
 fun is_beat(step: Int) -> Bool { step % 4 == 0 }
 print((5..9).any(is_beat))
+fun half(number: Int) -> Int { number / 2 }
+print((0..6).map(half).to_set())
 ```
 
 ```text output
 1 4 9 16 25
 5050
 true
+Set(0, 1, 2)
 ```
 
 ### Sorting by several keys

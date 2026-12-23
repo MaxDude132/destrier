@@ -2662,3 +2662,15 @@ Build step 5 (the thread pool) needed these.
     - **`restart()`** leaves a child that waits for the program to end, then starts it (`open -n` for an `.app`); on Windows the new one starts at once. It does not end the app: that is `quit()`.
     - **`pack(bundle, private_key)`** is a function, not a `dst` option: signing for the system (`codesign`, `signtool`) comes between `dst bundle` and it, and a release script already says how.
     - **Left out:** differences between versions (the whole app is downloaded), channels (use another `url`), installers of the system (`.msi`, `.deb`: their own tools update them).
+
+376. **A divisor kept off zero, whatever the other side is (issue #415).** Built on 2026-12-23. `xs.count(f) / n.maximum(1)` was accepted by the checker and refused by code generation: both sides were calls worth working out at the same time, so each got a name of its own, and the division no longer showed that it cannot fail (item 320). Such a divisor now stays in the division; what `maximum` is called on may still be worked out apart.
+    - **Tests:** `division_kept_off_zero.dst` in `tests/cases/run`.
+
+377. **`to_set` and `to_map` on generators (issue #416).** Built on 2026-12-23. `(0..6).map(half).to_set()` and, for pairs, `to_map()`, with the rules of a list's: the same items allowed, and the last pair with a key wins. The items go into the map one by one, with no list in between. Like `to_list()`, they consume the generator.
+    - **Tests:** `generator_to_set_map.dst` in `tests/cases/run` and `tests/cases/check/errors`.
+
+378. **`dst check` on one module (issue #417).** Built on 2026-12-23. Module paths started from the folder of the file checked, so `dst check lib/tune.dst` took `lib/midi.dst` for the library's `midi`, and did not find `lib.midi`.
+    - **The file's own folder still comes first**, so that `dst check` agrees with `dst run` on a program in any folder. Only when an import is not found from there, or is both a library module and a file, are the project's folder (`destrier.toml`), the current folder and the ones above tried; the first from which the fewest imports fail is taken, as `dst test` does.
+    - **`dst graph` does the same. `dst run` and `dst build` do not:** the file they are given is the program, and its folder is the project's.
+    - **`dst test` counts such a clash too** when it picks its folder.
+    - **Tests:** `a_module_is_checked_as_its_program_sees_it` in `tests/testing.rs`.

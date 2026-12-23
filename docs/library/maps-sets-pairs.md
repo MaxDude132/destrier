@@ -141,7 +141,7 @@ A set is built by passing its items to `Set`: `Set("red", "green")`. Duplicates 
 | `union(other)`, `intersection(other)`, `difference(other)` | `Set<T>` |
 | `to_list()` | `List<T>`, sorted |
 
-A list becomes a set with `to_set()`.
+A list or a generator becomes a set with `to_set()`.
 
 ```destrier
 fun text(number: Int) -> String { "{number}" }

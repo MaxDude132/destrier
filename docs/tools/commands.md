@@ -67,6 +67,8 @@ script
   greeting: String
 ```
 
+Module paths start from the folder of the file given, as when it runs. `dst check` and `dst graph` also take one module of a project (`dst check lib/tune.dst`): when some of its imports are not found from its own folder, or name a library module that has a file of the same name there, they are looked for from the project's folder (the nearest with a `destrier.toml`), the current one and the ones above.
+
 ## Databases and servers
 
 | Command | What it does |

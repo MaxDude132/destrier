@@ -12054,6 +12054,28 @@ List *destrier_generator_to_list(Generator *generator) {
     return list;
 }
 
+// `destrier_map_from_list`, with the items of a generator, one at a time.
+Map *destrier_map_from_generator(Map *map, Generator *generator, PairSplitter split) {
+    const TypeInfo *element = generator->element;
+    Iterator *iterator = generator->start(generator);
+    char item[element->size > 0 ? element->size : 1];
+    while (iterator->next(iterator, item)) {
+        if (split != NULL) {
+            char key[map->key_type->size];
+            char value[map->value_type->size > 0 ? map->value_type->size : 1];
+            split(item, key, value);
+            map = destrier_map_with_owned(map, key, value);
+            if (element->release != NULL) {
+                element->release(item);
+            }
+        } else {
+            map = destrier_map_with_owned(map, item, NULL);
+        }
+    }
+    destrier_release(iterator);
+    return map;
+}
+
 void destrier_generator_fold(Generator *generator, void *total, Closure *function, Adapter2 adapter,
                             const TypeInfo *total_type) {
     Iterator *iterator = generator->start(generator);

@@ -1,0 +1,41 @@
+// `to_set` and `to_map` of a generator (item 377).
+class Point {
+    x: Int
+
+    fun equals(other: Point) -> Bool { self.x == other.x }
+
+    fun compare(other: Point) -> Int { self.x - other.x }
+}
+
+fun half(number: Int) -> Int {
+    match number / 2 {
+        half => half
+    }
+}
+fun name(number: Int) -> String { "n{half(number)}" }
+fun named(number: Int) -> Pair<String, String> { name(number) -> "v{number}" }
+fun is_big(number: Int) -> Bool { number > 3 }
+fun point(number: Int) -> Point { Point(half(number)) }
+
+fun seen(number: Int) -> String {
+    print("made {number}")
+    "s{half(number)}"
+}
+
+print((0..6).map(half).to_set().length())
+print((0..6).map(name).to_set())
+print((0..6).filter(is_big).to_set())
+print((3..3).to_set())
+print((0..6).map(point).to_set().length())
+print((0..200000).map(half).to_set().length())
+
+// The last pair with a key wins, as for a list.
+print((0..6).map(named).to_map())
+print((3..3).map(named).to_map().length())
+
+// What the generator does happens there, in order.
+print("before")
+made = (for i in 0..4 { seen(i) }).to_set()
+print(made)
+pairs = (for i in 0..2 { seen(i) -> i }).to_map()
+print(pairs)

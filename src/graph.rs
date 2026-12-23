@@ -2671,10 +2671,9 @@ impl<'a> Analyzer<'a> {
             // `compare` method.
             let ordered = match (object_type, method) {
                 (Some(Type::Map(key, _) | Type::Set(key)), _) => Some(&**key),
-                (Some(Type::List(item)), "sorted" | "minimum" | "maximum" | "to_set") => {
-                    Some(&**item)
-                }
-                (Some(Type::List(_)), "to_map") => match self.type_of(call) {
+                (Some(Type::List(item)), "sorted" | "minimum" | "maximum" | "to_set")
+                | (Some(Type::Generator(item)), "to_set") => Some(&**item),
+                (Some(Type::List(_) | Type::Generator(_)), "to_map") => match self.type_of(call) {
                     Some(Type::Map(key, _)) => Some(&**key),
                     _ => None,
                 },
@@ -2703,6 +2702,10 @@ impl<'a> Analyzer<'a> {
                 }
                 (Some(Type::Generator(_)), "to_list") => {
                     value.effects.extend(receiver.deferred);
+                }
+                (Some(Type::Generator(_)), "to_set" | "to_map") => {
+                    value.effects.extend(receiver.deferred);
+                    value.value = self.unknown(call);
                 }
                 (Some(Type::Generator(_)), "find" | "any" | "all" | "count") => {
                     value.effects.extend(receiver.deferred);

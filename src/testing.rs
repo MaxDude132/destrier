@@ -189,6 +189,65 @@ fn project_root(folder: &Path, files: &[PathBuf], written: &str) -> (PathBuf, Pa
         candidates.push(current.clone());
     }
     candidates.extend(full.ancestors().map(Path::to_path_buf));
+    let files = files
+        .iter()
+        .map(|file| full.join(file.strip_prefix(folder).unwrap_or(file)))
+        .filter(|file| std::fs::read_to_string(file).is_ok_and(|text| text.contains(written)))
+        .collect::<Vec<_>>();
+    match best_root(&full, candidates, &files) {
+        // Shown as it was given, or from the current folder, when it can be.
+        Some((root, _)) if root == full && root != current => given,
+        Some((root, below)) => (shown_root(root, &current), below),
+        None => given,
+    }
+}
+
+/// The folder the module paths of `file` start from, for `dst check`: its
+/// own, as `dst run` has it, unless more imports are found from the
+/// project's folder (the nearest with a `destrier.toml`), the current one
+/// or another above. So a module is checked as the program that imports it
+/// sees it.
+pub fn root_of(file: &Path) -> PathBuf {
+    let folder = file
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map_or_else(|| PathBuf::from("."), Path::to_path_buf);
+    let (Ok(full), Ok(current), Some(name)) = (
+        std::fs::canonicalize(&folder),
+        std::env::current_dir().and_then(std::fs::canonicalize),
+        file.file_name(),
+    ) else {
+        return folder;
+    };
+    let mut candidates = vec![full.clone()];
+    candidates.extend(crate::packages::find_manifest(&full));
+    if full.starts_with(&current) {
+        candidates.push(current.clone());
+    }
+    candidates.extend(full.ancestors().skip(1).map(Path::to_path_buf));
+    match best_root(&full, candidates, &[full.join(name)]) {
+        Some((root, _)) if root != full => shown_root(root, &current),
+        _ => folder,
+    }
+}
+
+/// `root` from the current folder, when it is inside it.
+fn shown_root(root: PathBuf, current: &Path) -> PathBuf {
+    match root.strip_prefix(current) {
+        Ok(inside) if inside.as_os_str().is_empty() => PathBuf::from("."),
+        Ok(inside) => inside.to_path_buf(),
+        Err(_) => root,
+    }
+}
+
+/// The first of `candidates`, folders at or above `full`, from which the
+/// fewest imports of `files` cannot be found, and the path from it to
+/// `full`.
+fn best_root(
+    full: &Path,
+    candidates: Vec<PathBuf>,
+    files: &[PathBuf],
+) -> Option<(PathBuf, PathBuf)> {
     let mut imports = Imports::default();
     let mut best: Option<(usize, PathBuf, PathBuf)> = None;
     for root in candidates {
@@ -202,11 +261,7 @@ fn project_root(folder: &Path, files: &[PathBuf], written: &str) -> (PathBuf, Pa
         {
             continue;
         }
-        let starts: Vec<PathBuf> = files
-            .iter()
-            .map(|file| full.join(file.strip_prefix(folder).unwrap_or(file)))
-            .collect();
-        let missing = imports.missing(&root, starts, written);
+        let missing = imports.missing(&root, files.to_vec());
         if best.as_ref().is_none_or(|(fewest, ..)| missing < *fewest) {
             best = Some((missing, root.clone(), below.to_path_buf()));
         }
@@ -214,16 +269,7 @@ fn project_root(folder: &Path, files: &[PathBuf], written: &str) -> (PathBuf, Pa
             break;
         }
     }
-    match best {
-        // Shown as it was given, or from the current folder, when it can be.
-        Some((_, root, _)) if root == full && root != current => given,
-        Some((_, root, below)) => match root.strip_prefix(&current) {
-            Ok(inside) if inside.as_os_str().is_empty() => (PathBuf::from("."), below),
-            Ok(inside) => (inside.to_path_buf(), below),
-            Err(_) => (root, below),
-        },
-        None => given,
-    }
+    best.map(|(_, root, below)| (root, below))
 }
 
 /// The imports of the files read so far, by file: the parts of each module
@@ -252,16 +298,13 @@ impl Imports {
         })
     }
 
-    /// How many imports of the test files among `files`, and of the files
-    /// they import, name a file that is not there when module paths start
-    /// from `root`.
-    fn missing(&mut self, root: &Path, files: Vec<PathBuf>, written: &str) -> usize {
+    /// How many imports of `files`, and of the files they import, name a
+    /// file that is not there, or both a file and a library module, when
+    /// module paths start from `root`.
+    fn missing(&mut self, root: &Path, files: Vec<PathBuf>) -> usize {
         let mut missing = 0;
         let mut seen: HashSet<PathBuf> = HashSet::default();
-        let mut waiting: Vec<PathBuf> = files
-            .into_iter()
-            .filter(|file| std::fs::read_to_string(file).is_ok_and(|text| text.contains(written)))
-            .collect();
+        let mut waiting = files;
         while let Some(file) = waiting.pop() {
             if !seen.insert(file.clone()) {
                 continue;
@@ -282,11 +325,13 @@ impl Imports {
                     target.set_extension("dst");
                     target
                 });
-                match found {
-                    Some(target) if target.is_file() => waiting.push(target),
-                    _ if *level == 0
-                        && crate::modules::library_module(&parts.join(".")).is_some() => {}
-                    _ => missing += 1,
+                let library =
+                    *level == 0 && crate::modules::library_module(&parts.join(".")).is_some();
+                match found.filter(|target| target.is_file()) {
+                    Some(_) if library => missing += 1,
+                    Some(target) => waiting.push(target),
+                    None if library => {}
+                    None => missing += 1,
                 }
             }
         }
