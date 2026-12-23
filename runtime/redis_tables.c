@@ -1377,6 +1377,10 @@ static String *rt_eval(Rt *rt, Node *node, RtScope *scope) {
         if (value == NULL) {
             rt_fail(rt, text_format("no value is given for $%" PRId64, node->integer));
         }
+        // A decimal, of at most 15 digits, is kept as a number.
+        if (value->length > 0 && value->bytes[0] == 'm') {
+            return tagged_c('r', value->bytes + 1);
+        }
         destrier_retain(value);
         return value;
     }
@@ -1548,6 +1552,20 @@ static String *rt_eval(Rt *rt, Node *node, RtScope *scope) {
                 destrier_release(value);
             }
             return rt_null();
+        }
+        if (strcmp(node->name, "round") == 0 && node->count == 2) {
+            String *value = rt_eval(rt, node->items[0], scope);
+            String *places = rt_eval(rt, node->items[1], scope);
+            if (!rt_is_null(value) && !rt_is_null(places)) {
+                char digits[400];
+                int count = (int)rt_number(places);
+                snprintf(digits, sizeof digits, "%.*f", count < 0 ? 0 : count > 15 ? 15 : count,
+                         rt_number(value));
+                destrier_release(value);
+                value = tagged_c('r', digits);
+            }
+            destrier_release(places);
+            return value;
         }
         if ((strcmp(node->name, "lower") == 0 || strcmp(node->name, "upper") == 0) &&
             node->count == 1) {

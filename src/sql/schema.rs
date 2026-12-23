@@ -411,8 +411,37 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
             };
             let vector = matches!(type_name.as_deref(), Some("Vector" | "sql.Vector"))
                 && !table_index.contains_key(type_name.as_deref().unwrap_or_default());
+            let decimal = matches!(type_name.as_deref(), Some("Decimal" | "decimal.Decimal"))
+                && !table_index.contains_key(type_name.as_deref().unwrap_or_default());
+            if decimal {
+                let problem = match column.dimensions {
+                    Some((0..=MOST_PLACES, _)) => None,
+                    Some((places, span)) => Some(
+                        Diagnostic::error(
+                            format!(
+                                "a decimal column has 0 to {MOST_PLACES} digits after the point"
+                            ),
+                            span,
+                        )
+                        .with_label(format!("{places} digits")),
+                    ),
+                    None => Some(
+                        Diagnostic::error(
+                            "a decimal column gives its number of digits after the point",
+                            base.span,
+                        )
+                        .with_label("how many?")
+                        .with_help(format!("like `{}: Decimal(2)`", field.name.name)),
+                    ),
+                };
+                if let Some(problem) = problem {
+                    errors.push(problem);
+                    continue;
+                }
+            }
             if let Some((_, span)) = column.dimensions
                 && !vector
+                && !decimal
             {
                 errors.push(
                     Diagnostic::error("only a vector column has a number of dimensions", span)
@@ -444,6 +473,9 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                 Some("Date" | "time.Date") => Some(Kind::Date),
                 Some("Instant" | "time.Instant") => Some(Kind::Instant),
                 Some("Uuid" | "uuid.Uuid") => Some(Kind::Uuid),
+                Some("Decimal" | "decimal.Decimal") => column
+                    .dimensions
+                    .map(|(places, _)| Kind::Decimal(places as u32)),
                 _ => None,
             };
             let referenced = type_name
@@ -451,7 +483,10 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                 .and_then(|name| table_index.get(name).copied());
             // A table of the database named `Date`, `Instant` or `Uuid` wins.
             let kind = kind.filter(|kind| {
-                !matches!(kind, Kind::Date | Kind::Instant | Kind::Uuid) || referenced.is_none()
+                !matches!(
+                    kind,
+                    Kind::Date | Kind::Instant | Kind::Uuid | Kind::Decimal(_)
+                ) || referenced.is_none()
             });
             match (kind, referenced) {
                 (Some(kind), _) => {
@@ -532,7 +567,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                 }
                 (None, None) => errors.push(
                     Diagnostic::error(
-                        "a column holds an Int, Float, String, Bool, Date, Instant, Vector or enum, or refers to a table",
+                        "a column holds an Int, Float, String, Bool, Date, Instant, Uuid, Decimal, Vector or enum, or refers to a table",
                         base.span,
                     )
                     .with_label("not a column type")
@@ -748,6 +783,10 @@ pub const MOST_DIMENSIONS: i64 = 16000;
 
 /// The most dimensions of an indexed vector column: pgvector's HNSW limit.
 pub const MOST_INDEXED_DIMENSIONS: i64 = 2000;
+
+/// The most digits a `Decimal` column has after the point: SQLite and Redis
+/// keep 15 digits in all exactly.
+pub const MOST_PLACES: i64 = 12;
 
 /// `embedding: Vector(1536) (index)`.
 fn vector_column(

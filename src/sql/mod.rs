@@ -197,7 +197,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 }
                 let known = matches!(
                     name.name.as_str(),
-                    "Int" | "Float" | "String" | "Bool" | "Date" | "time.Date" | "Instant" | "time.Instant" | "Uuid" | "uuid.Uuid"
+                    "Int" | "Float" | "String" | "Bool" | "Date" | "time.Date" | "Instant" | "time.Instant" | "Uuid" | "uuid.Uuid" | "Decimal" | "decimal.Decimal"
                         | "Translated" | "sql.Translated" | "Vector" | "sql.Vector"
                 )
                     || database.members.iter().any(|other| {
@@ -207,7 +207,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
                 if !known {
                     errors.push(
                         Diagnostic::error(
-                            "a column holds an Int, Float, String, Bool, Date, Instant, Uuid, Vector or enum, or refers to a table",
+                            "a column holds an Int, Float, String, Bool, Date, Instant, Uuid, Decimal, Vector or enum, or refers to a table",
                             base.span,
                         )
                         .with_label("not a column type")
@@ -740,7 +740,9 @@ fn literal(text: &str) -> String {
 /// is checked against.
 fn encode_text(sql: &str, kind: Kind, optional: bool, value: &str) -> String {
     match kind {
-        Kind::Vector(size) => format!("{sql}.{}_sized({value}, {size})", encoder(kind, optional)),
+        Kind::Vector(size) | Kind::Decimal(size) => {
+            format!("{sql}.{}_sized({value}, {size})", encoder(kind, optional))
+        }
         _ => format!("{sql}.{}({value})", encoder(kind, optional)),
     }
 }
@@ -755,6 +757,7 @@ fn encoder(kind: Kind, optional: bool) -> String {
         Kind::Instant => "instant",
         Kind::Uuid => "uuid",
         Kind::Vector(_) => "vector",
+        Kind::Decimal(_) => "decimal",
     };
     if optional {
         format!("encode_optional_{base}")
@@ -773,11 +776,21 @@ fn reader(kind: Kind, optional: bool) -> String {
         Kind::Instant => "instant",
         Kind::Uuid => "uuid",
         Kind::Vector(_) => "vector",
+        Kind::Decimal(_) => "decimal",
     };
     if optional {
         format!("optional_{base}")
     } else {
         base.to_string()
+    }
+}
+
+/// The call reading a cell of that kind: `decimal(row, 3, 2)`.
+fn reading(kind: Kind, optional: bool, row: &str, column: usize) -> String {
+    let name = reader(kind, optional);
+    match kind {
+        Kind::Decimal(places) => format!("{name}({row}, {column}, {places})"),
+        _ => format!("{name}({row}, {column})"),
     }
 }
 
@@ -798,6 +811,7 @@ impl Generator<'_> {
             Kind::Date => self.name("time.Date"),
             Kind::Instant => self.name("time.Instant"),
             Kind::Uuid => self.name("uuid.Uuid"),
+            Kind::Decimal(_) => self.name("decimal.Decimal"),
             other => other.destrier().to_string(),
         };
         if optional { format!("{base}?") } else { base }
@@ -1220,8 +1234,8 @@ impl Generator<'_> {
                 self.type_text(column.kind, column.optional)
             );
             reads.push(format!(
-                "rows.{}(row, {index})!",
-                reader(column.kind, column.optional)
+                "rows.{}!",
+                reading(column.kind, column.optional, "row", index)
             ));
         }
         let _ = writeln!(
@@ -1381,9 +1395,8 @@ impl Generator<'_> {
             let name = &column.name;
             let _ = writeln!(
                 fill,
-                "        value{position} = rows.{}(index, {})!\n        row{} = value{position} ? row{position}.with({name} = row{position}.{name}.with_language(language, value{position})) : row{position}",
-                reader(column.kind, true),
-                position + 2,
+                "        value{position} = rows.{}!\n        row{} = value{position} ? row{position}.with({name} = row{position}.{name}.with_language(language, value{position})) : row{position}",
+                reading(column.kind, true, "index", position + 2),
                 position + 1
             );
         }
@@ -1600,8 +1613,8 @@ impl Generator<'_> {
             .enumerate()
             .map(|(index, column)| {
                 let read = format!(
-                    "rows.{}(row, {index})!",
-                    reader(column.kind, column.optional)
+                    "rows.{}!",
+                    reading(column.kind, column.optional, "row", index)
                 );
                 match (&column.enumeration, column.optional) {
                     (Some(_), false) => format!("{class}.{}_value#({read})", column.name),
@@ -2952,7 +2965,7 @@ fn encode_column(
 
 fn encode(value: Expression, kind: Kind, optional: bool) -> Expression {
     let span = value.span;
-    if let Kind::Vector(size) = kind {
+    if let Kind::Vector(size) | Kind::Decimal(size) = kind {
         let size = Expression {
             kind: ExpressionKind::Integer(i64::from(size)),
             span,
@@ -5491,9 +5504,17 @@ impl Rewriter<'_, '_> {
         };
         let total = Total::from_method(method);
         let fits = match (total, kind) {
-            (Some(Total::Sum | Total::Average), Kind::Int | Kind::Float) => true,
+            (Some(Total::Sum | Total::Average), Kind::Int | Kind::Float | Kind::Decimal(_)) => true,
             (Some(Total::Sum | Total::Average), _) => false,
-            (_, Kind::Int | Kind::Float | Kind::String | Kind::Date | Kind::Instant) => true,
+            (
+                _,
+                Kind::Int
+                | Kind::Float
+                | Kind::String
+                | Kind::Date
+                | Kind::Instant
+                | Kind::Decimal(_),
+            ) => true,
             _ => false,
         };
         if !fits {
@@ -5533,6 +5554,7 @@ impl Rewriter<'_, '_> {
             Kind::String => "string",
             Kind::Date => "date",
             Kind::Instant => "instant",
+            Kind::Decimal(_) => "decimal",
             _ => "int",
         };
         let (rows, reader) = match total {
@@ -5557,7 +5579,13 @@ impl Rewriter<'_, '_> {
                 format!("sql.values_{name}"),
             ),
         };
-        *expression = call(name_expression(&reader, span), vec![rows], span);
+        let mut arguments = vec![rows];
+        if let Kind::Decimal(places) = kind
+            && reader.ends_with("_decimal")
+        {
+            arguments.push(integer_expression(places as usize, span));
+        }
+        *expression = call(name_expression(&reader, span), arguments, span);
         true
     }
 
@@ -5656,6 +5684,10 @@ impl Rewriter<'_, '_> {
                     (BinaryOperator::Add, Kind::Int | Kind::Float) => Arithmetic::Add,
                     (BinaryOperator::Subtract, Kind::Int | Kind::Float) => Arithmetic::Subtract,
                     (BinaryOperator::Multiply, Kind::Int | Kind::Float) => Arithmetic::Multiply,
+                    (BinaryOperator::Add, Kind::Decimal(_)) => Arithmetic::Add,
+                    (BinaryOperator::Subtract, Kind::Decimal(_)) => Arithmetic::Subtract,
+                    // A price by a count: the other side is an Int.
+                    (BinaryOperator::Multiply, Kind::Decimal(_)) => Arithmetic::Multiply,
                     (BinaryOperator::Divide, Kind::Float) => Arithmetic::Divide,
                     _ => {
                         self.errors.push(
@@ -5673,18 +5705,32 @@ impl Rewriter<'_, '_> {
                         return None;
                     }
                 };
-                let left = self.update_value(left, table, kind, parameters)?;
-                let right = self.update_value(right, table, kind, parameters)?;
-                Some(Value::Operation {
+                let (mut left_kind, mut right_kind) = (kind, kind);
+                if matches!(kind, Kind::Decimal(_)) && symbol == Arithmetic::Multiply {
+                    if self.first_kind(left, table) == Some(kind) {
+                        right_kind = Kind::Int;
+                    } else {
+                        left_kind = Kind::Int;
+                    }
+                }
+                let left = self.update_value(left, table, left_kind, parameters)?;
+                let right = self.update_value(right, table, right_kind, parameters)?;
+                let computed = Value::Operation {
                     left: Box::new(left),
                     operator: symbol,
                     right: Box::new(right),
+                };
+                // Some databases compute with Floats: 0.1 + 0.2 is put back
+                // on its digits.
+                Some(match kind {
+                    Kind::Decimal(places) => Value::Round(Box::new(computed), places),
+                    _ => computed,
                 })
             }
             ExpressionKind::Unary {
                 operator: UnaryOperator::Negate,
                 operand,
-            } if matches!(kind, Kind::Int | Kind::Float) => {
+            } if matches!(kind, Kind::Int | Kind::Float | Kind::Decimal(_)) => {
                 let operand = self.update_value(operand, table, kind, parameters)?;
                 Some(Value::Negate(Box::new(operand)))
             }

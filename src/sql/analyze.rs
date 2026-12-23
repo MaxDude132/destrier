@@ -29,6 +29,10 @@ pub enum Kind {
     /// A `Vector(n)` of `n` Floats: pgvector's `vector(n)` in Postgres,
     /// `VECTOR(n)` in MySQL and MariaDB, `[1,2.5,3]` text in SQLite.
     Vector(u32),
+    /// A `decimal.Decimal` with that many digits after the point:
+    /// `NUMERIC(18, n)` in Postgres, a number in SQLite and Redis, which
+    /// keep 15 digits exactly.
+    Decimal(u32),
 }
 
 impl Kind {
@@ -42,6 +46,7 @@ impl Kind {
             Kind::Instant => "Instant",
             Kind::Uuid => "Uuid",
             Kind::Vector(_) => "List<Float>",
+            Kind::Decimal(_) => "Decimal",
         }
     }
 }
@@ -1609,6 +1614,11 @@ impl Parser<'_> {
         let kind = match (left.kind, right.kind) {
             (Some(Kind::Float), _) | (_, Some(Kind::Float)) => Some(Kind::Float),
             (Some(Kind::Int), Some(Kind::Int)) => Some(Kind::Int),
+            (Some(Kind::Decimal(left)), Some(Kind::Decimal(right))) => {
+                Some(Kind::Decimal(left.max(right)))
+            }
+            (Some(decimal @ Kind::Decimal(_)), Some(Kind::Int))
+            | (Some(Kind::Int), Some(decimal @ Kind::Decimal(_))) => Some(decimal),
             (Some(kind), None) | (None, Some(kind)) => Some(kind),
             _ => None,
         };

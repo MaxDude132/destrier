@@ -1805,14 +1805,16 @@ impl Parser {
     /// `name: Type [= default] [unique] [(index)] [on delete cascade|clear|restrict]`,
     /// or `name: List<Table> [through Table] [back name]`.
     fn column(&mut self) -> Result<Column> {
-        let sized = matches!(self.nth_kind(2), TokenKind::Identifier(word) if word == "Vector")
+        let sized = matches!(self.nth_kind(2), TokenKind::Identifier(word) if word == "Vector" || word == "Decimal")
             && matches!(self.nth_kind(3), TokenKind::LeftParenthesis);
         let mut dimensions = None;
         let field = if sized {
-            // `embedding: Vector(1536)`: a vector column with its size.
+            // `embedding: Vector(1536)`: a vector column with its size, or
+            // `price: Decimal(2)` with its digits after the point.
             let name = self.identifier("a field name")?;
             self.expect(&TokenKind::Colon, "`:` and a type")?;
             let type_name = self.identifier("a type")?;
+            let decimal = type_name.name == "Decimal";
             let mut type_expression = TypeExpression {
                 span: type_name.span,
                 kind: TypeKind::Named {
@@ -1823,6 +1825,11 @@ impl Parser {
             let start = self.advance().span.start;
             let size = match self.peek_kind() {
                 TokenKind::Integer(size) => *size,
+                _ if decimal => {
+                    return Err(self
+                        .expected("the number of digits after the point")
+                        .with_help("like `Decimal(2)`"));
+                }
                 _ => {
                     return Err(self
                         .expected("the vector's number of dimensions")

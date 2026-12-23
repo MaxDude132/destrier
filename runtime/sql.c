@@ -2004,6 +2004,7 @@ static char *sqlite_bind(sqlite3 *db, sqlite3_stmt *prepared, const int *places,
             break;
         }
         case 'r':
+        case 'm':  // a decimal of at most 15 digits, which a double keeps
             result = sqlite3_bind_double(prepared, index, strtod(body, NULL));
             break;
         case 'b':
@@ -3752,6 +3753,9 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
                     break;
                 case 'r':
                     type = 701;
+                    break;
+                case 'm':
+                    type = 1700;  // numeric
                     break;
                 case 'b':
                     type = 16;

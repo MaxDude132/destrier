@@ -16,6 +16,7 @@
 // code from the declaration; this module holds what it shares.
 
 // Enum columns are stored as text through their JSON form.
+from decimal import Decimal
 from json import parse, to_json
 // Date and Instant columns are stored as text in SQLite, as DATE and
 // TIMESTAMPTZ in Postgres, as DATE and DATETIME(6) (in UTC) in MySQL and
@@ -367,6 +368,27 @@ class Rows {
         none
     }
 
+    // A decimal: Postgres writes all its digits, SQLite and Redis a number,
+    // put back on the digits after the point of its column.
+    fun decimal(row: Int, column: Int, places: Int) -> Decimal ! SqlError {
+        self.optional_decimal(row, column, places)! ?? fail self.failure(row, column, "a Decimal")
+    }
+
+    fun optional_decimal(row: Int, column: Int, places: Int) -> Decimal? ! SqlError {
+        cell = self.cell(row, column)
+        if cell == "n" {
+            return none
+        }
+        text = cell.slice(1, cell.length())
+        match Decimal.parse(text) {
+            Failure(_) => match Decimal.from_float(text.to_float() ?? 0.0 / 0.0, places) {
+                Failure(_) => fail self.failure(row, column, "a Decimal")
+                made => made
+            }
+            made => made.round(places)
+        }
+    }
+
     fun vector(row: Int, column: Int) -> List<Float> ! SqlError {
         self.optional_vector(row, column)! ?? fail self.failure(row, column, "a vector")
     }
@@ -506,6 +528,24 @@ fun encode_optional_vector_sized(value: List<Float>?, size: Int) -> String {
 
 private fun number_text(number: Float) -> String {
     "{number}"
+}
+
+// A decimal of a column with `places` digits after the point, tagged `m`.
+// One that needs more digits is refused rather than rounded behind the
+// program's back.
+fun encode_decimal_sized(value: Decimal, places: Int) -> String {
+    kept = value.round(places)
+    if !kept.equals(value) {
+        return "e{value} has more than {places} digits after the point: round it first, with `.round({places})`"
+    }
+    if kept.units.absolute().to_string().length() > 15 {
+        return "e{value} has more than the 15 digits a decimal column holds"
+    }
+    "m{kept}"
+}
+
+fun encode_optional_decimal_sized(value: Decimal?, places: Int) -> String {
+    value ? encode_decimal_sized(value, places) : "n"
 }
 
 // The numbers of a vector's text, `[1,2.5,3]`.
@@ -761,6 +801,34 @@ private fun floats_from(rows: Rows, index: Int, done: List<Float>) -> List<Float
     }
     value = rows.optional_float(index, 0)! ?? return floats_from(rows, index + 1, done)
     floats_from(rows, index + 1, done.append(value))
+}
+
+fun sum_decimal(rows: Rows ! SqlError, places: Int) -> Decimal ! SqlError {
+    found = one_decimal(rows, places)!
+    found ?? Decimal(0, places)
+}
+
+fun one_decimal(rows: Rows ! SqlError, places: Int) -> Decimal? ! SqlError {
+    found = rows!
+    found.optional_decimal(0, 0, places)
+}
+
+fun values_decimal(rows: Rows ! SqlError, places: Int) -> List<Decimal> ! SqlError {
+    decimals_from(rows!, places, 0, [])
+}
+
+private fun decimals_from(
+    rows: Rows,
+    places: Int,
+    index: Int,
+    done: List<Decimal>,
+) -> List<Decimal> ! SqlError {
+    if index >= rows.count {
+        return done
+    }
+    value = rows.optional_decimal(index, 0, places)! ??
+        return decimals_from(rows, places, index + 1, done)
+    decimals_from(rows, places, index + 1, done.append(value))
 }
 
 fun one_string(rows: Rows ! SqlError) -> String? ! SqlError {

@@ -1,0 +1,282 @@
+// Exact decimal numbers, for money: 0.1 and 0.2 make 0.3, where `Float`s
+// make 0.30000000000000004.
+//
+//     from decimal import Decimal, decimal
+//
+//     price = decimal("19.99")
+//     total = price.times_int(3).plus(decimal("4.50"))
+//     print(total)    // 64.47
+//
+// A `Decimal` has as many digits as needed, before and after the point, and
+// keeps those it is given: "2.50" stays 2.50, and equals 2.5. Only dividing
+// and `round` drop digits, and both say how many to keep. It is written as
+// text in JSON ("19.99"), since JavaScript would read a number as a float.
+// In a database, `price: Decimal(2)` is a column with two digits after the
+// point. The `i18n` module writes amounts for people: "1,234.50 €".
+
+// Why a text is not a decimal number.
+class DecimalError {
+    message: String
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// The number `text` writes, for one written in the program: stops the
+// program when it is not a number. `Decimal.parse` is for any other text.
+fun decimal(text: String) -> Decimal {
+    match Decimal.parse(text) {
+        Failure(error) => panic("{error}")
+        made => made
+    }
+}
+
+// The number `units` / 10^`places`: `Decimal(1999, 2)` is 19.99.
+class Decimal {
+    // All its digits, as a whole number.
+    units: Int
+    // How many of them are after the point.
+    places: Int = 0
+
+    // ----- Making one ------------------------------------------------
+
+    fun from(value: Int) -> Decimal {
+        Decimal(value, 0)
+    }
+
+    fun zero() -> Decimal {
+        Decimal(0, 0)
+    }
+
+    // The number written in `text`: an optional sign, digits, and perhaps a
+    // point and more digits ("-12.50", "3"). No spaces, no thousands
+    // separators, no exponent.
+    fun parse(text: String) -> Decimal ! DecimalError {
+        negative = text.starts_with("-")
+        digits = if negative || text.starts_with("+") { text.slice(1, text.length()) } else { text }
+        parts = digits.split(".")
+        whole = parts.get(0) ?? ""
+        rest = parts.get(1)
+        if parts.length() > 2 || !are_digits(whole) || !are_digits(rest ?? "0") {
+            fail not_a_number(text)
+        }
+        size = (whole + (rest ?? "")).to_int() ?? fail not_a_number(text)
+        Decimal(if negative { -size } else { size }, (rest ?? "").length())
+    }
+
+    // The number nearest to `value` with `places` digits after the point.
+    // Fails for infinity and NaN.
+    fun from_float(value: Float, places: Int) -> Decimal ! DecimalError {
+        text = value.to_string_with(places.maximum(0))
+        Decimal.parse(text)!
+    }
+
+    // ----- Arithmetic ------------------------------------------------
+
+    fun plus(other: Decimal) -> Decimal {
+        places = self.places.maximum(other.places)
+        Decimal(self.units_at(places) + other.units_at(places), places)
+    }
+
+    fun minus(other: Decimal) -> Decimal {
+        self.plus(other.negated())
+    }
+
+    // With the digits of both after the point: 19.99 x 0.0825 is 1.649175.
+    fun times(other: Decimal) -> Decimal {
+        Decimal(self.units * other.units, self.places + other.places)
+    }
+
+    // The price of `count` of them.
+    fun times_int(count: Int) -> Decimal {
+        Decimal(self.units * count, self.places)
+    }
+
+    // Divided by `other`, rounded to `places` digits after the point (half
+    // away from zero).
+    fun divided_by(other: Decimal, places: Int) -> Decimal ! DivisionByZero {
+        // As a division of whole numbers, rounded once.
+        shift = places + other.places - self.places
+        above = if shift >= 0 { self.units * ten_to(shift) } else { self.units }
+        below = if shift >= 0 { other.units } else { other.units * ten_to(-shift) }
+        Decimal(divide_rounded(above, below)!, places)
+    }
+
+    // This amount in `parts` parts as equal as can be, that add up to it
+    // exactly: 10.00 in 3 is 3.34, 3.33 and 3.33.
+    fun share(parts: Int) -> List<Decimal> {
+        if parts <= 0 {
+            return []
+        }
+        each = match self.units / parts {
+            Failure(_) => 0
+            units => units
+        }
+        left = self.units - each * parts
+        extra = if left < 0 { -1 } else { 1 }
+        [
+            for part in 0..parts {
+                Decimal(if part < left.absolute() { each + extra } else { each }, self.places)
+            },
+        ]
+    }
+
+    fun negated() -> Decimal {
+        Decimal(-self.units, self.places)
+    }
+
+    fun absolute() -> Decimal {
+        Decimal(self.units.absolute(), self.places)
+    }
+
+    // With exactly `places` digits after the point; half away from zero, as
+    // on a bill: 2.345 gives 2.35, and -2.345 gives -2.35.
+    fun round(places: Int = 0) -> Decimal {
+        if places >= self.places {
+            return Decimal(self.units_at(places), places)
+        }
+        match divide_rounded(self.units, ten_to(self.places - places)) {
+            Failure(_) => self
+            units => placed(units, places)
+        }
+    }
+
+    // The same, but half to the even digit: 2.345 gives 2.34, and 2.355
+    // gives 2.36. Many of them then round up as often as down.
+    fun round_even(places: Int = 0) -> Decimal {
+        half = self.minus(self.cut(places)).absolute().times(Decimal(2))
+        middle = half.equals(placed(1, places))
+        kept = self.cut(places)
+        if middle && kept.units_at(places) % 2 == 0 { kept } else { self.round(places) }
+    }
+
+    // The largest number at or below it with `places` digits.
+    fun floor(places: Int = 0) -> Decimal {
+        kept = self.cut(places)
+        if self.is_less_than(kept) { kept.minus(placed(1, places)) } else { kept }
+    }
+
+    // The smallest number at or above it with `places` digits.
+    fun ceiling(places: Int = 0) -> Decimal {
+        self.negated().floor(places).negated()
+    }
+
+    // The digits past `places` left out.
+    private fun cut(places: Int) -> Decimal {
+        if places >= self.places {
+            return Decimal(self.units_at(places), places)
+        }
+        match self.units / ten_to(self.places - places) {
+            Failure(_) => self
+            units => placed(units, places)
+        }
+    }
+
+    // Its digits as a whole number of 10^-places, for at least as many
+    // places as it has.
+    private fun units_at(places: Int) -> Int {
+        self.units * ten_to(places - self.places)
+    }
+
+    // ----- Comparing -------------------------------------------------
+
+    // Below 0 when this number is the smaller, 0 when the same (2.5 and
+    // 2.50), above 0 when the larger.
+    fun compare(other: Decimal) -> Int {
+        places = self.places.maximum(other.places)
+        mine = self.units_at(places)
+        theirs = other.units_at(places)
+        if mine < theirs { -1 } else if mine > theirs { 1 } else { 0 }
+    }
+
+    fun equals(other: Decimal) -> Bool {
+        self.compare(other) == 0
+    }
+
+    fun is_less_than(other: Decimal) -> Bool {
+        self.compare(other) < 0
+    }
+
+    fun is_more_than(other: Decimal) -> Bool {
+        self.compare(other) > 0
+    }
+
+    fun is_zero() -> Bool {
+        self.units == 0
+    }
+
+    fun is_negative() -> Bool {
+        self.units < 0
+    }
+
+    fun minimum(other: Decimal) -> Decimal {
+        if self.compare(other) <= 0 { self } else { other }
+    }
+
+    fun maximum(other: Decimal) -> Decimal {
+        if self.compare(other) >= 0 { self } else { other }
+    }
+
+    // ----- Showing ---------------------------------------------------
+
+    fun to_float() -> Float {
+        self.to_string().to_float() ?? 0.0
+    }
+
+    // Rounded toward zero, as `Float.to_int` does.
+    fun to_int() -> Int {
+        self.cut(0).units
+    }
+
+    // Every digit it has: "19.99", "-0.50", "3".
+    fun to_string() -> String {
+        if self.places <= 0 {
+            return self.units_at(0).to_string()
+        }
+        digits = self.units.absolute().to_string().pad_start(self.places + 1, "0")
+        point = digits.length() - self.places
+        sign = if self.units < 0 { "-" } else { "" }
+        "{sign}{digits.slice(0, point)}.{digits.slice(point, digits.length())}"
+    }
+}
+
+// The sum of several amounts: 0 for none.
+fun total(amounts: List<Decimal>) -> Decimal {
+    amounts.fold(Decimal.zero(), add)
+}
+
+private fun not_a_number(text: String) -> DecimalError {
+    DecimalError("not a decimal number: \"{text}\"")
+}
+
+private fun add(sum: Decimal, amount: Decimal) -> Decimal {
+    sum.plus(amount)
+}
+
+// `units` x 10^-places, also for `places` below 0 (tens, hundreds).
+private fun placed(units: Int, places: Int) -> Decimal {
+    if places >= 0 { Decimal(units, places) } else { Decimal(units * ten_to(-places), 0) }
+}
+
+private fun ten_to(exponent: Int) -> Int {
+    match 10.power(exponent.maximum(0)) {
+        Failure(_) => 1
+        power => power
+    }
+}
+
+// `above` / `below` rounded to a whole number, half away from zero.
+private fun divide_rounded(above: Int, below: Int) -> Int ! DivisionByZero {
+    size = (above.absolute() * 2 + below.absolute()) / (below.absolute() * 2)
+    whole = size!
+    if (above < 0) == (below < 0) { whole } else { -whole }
+}
+
+private fun are_digits(text: String) -> Bool {
+    text.length() > 0 && text.characters().all(is_digit)
+}
+
+private fun is_digit(character: String) -> Bool {
+    "0123456789".contains(character)
+}

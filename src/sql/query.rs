@@ -56,6 +56,8 @@ pub enum Value {
     /// A vector column read as text, `[1,2.5,3]`, whatever the database
     /// keeps it as.
     VectorText(Box<Value>),
+    /// A number rounded to that many digits after the point.
+    Round(Box<Value>, u32),
     /// The distance between a vector column and a bound vector.
     Distance {
         column: Box<Value>,

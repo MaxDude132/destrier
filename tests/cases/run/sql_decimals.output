@@ -1,0 +1,13 @@
+100.10 0.0325 0.00 no rate
+Ana
+1.005 has more than 2 digits after the point: round it first, with `.round(2)`
+99999999999999.99 has more than the 15 digits a decimal column holds
+Cy has 9999999999999.99
+{"id":2,"owner":"Ben","balance":"-3.00","rate":null}
+25.29
+65.87
+19.99
+["0.20", "5.00", "19.99"]
+Ana: 20.29
+Ben: 5.00
+Cy: 0.00

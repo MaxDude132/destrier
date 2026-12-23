@@ -549,6 +549,7 @@ pub fn value_text<B: Backend + ?Sized>(backend: &B, value: &Value) -> String {
         Value::Excluded(name) => format!("excluded.{}", quote(name)),
         Value::Splice(index) => format!("{SPLICE_START}{index}{SPLICE_END}"),
         Value::VectorText(column) => backend.vector_text(column),
+        Value::Round(value, places) => format!("ROUND({}, {places})", backend.value(value)),
         Value::Distance {
             column,
             distance,

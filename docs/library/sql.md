@@ -63,6 +63,7 @@ database Name on location {
 | `Date` (from `time`) | `TEXT`: `2026-12-14` | `DATE` | `DATE` |
 | `Instant` (from `time`) | `TEXT`: UTC `2026-12-14 09:30:00.250000` | `TIMESTAMPTZ` | `DATETIME(6)`, in UTC |
 | `Uuid` (from [`uuid`](hashes-and-ids.md#uuids)) | `TEXT`: lowercase `0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f` | `UUID` | `CHAR(36)`, lowercase |
+| `Decimal(p)`, `p` digits after the point (from [`decimal`](text-lists-numbers.md#decimal)) | `DECIMAL(18, p)`, a number | `NUMERIC(18, p)` | `DECIMAL(18, p)` |
 | `Vector(n)`, `n` numbers (see [Vector columns](#vector-columns)) | `TEXT`: `[0.1,0.2,0.3]` | `vector(n)`, from pgvector | `VECTOR(n)`: MySQL 9 or newer, MariaDB 11.7 or newer |
 | `Translated<T>`, `T` one of the above but a `Uuid`, a `Vector` or an enum | rows of the table's translation table, one per language (see [Translated columns](#translated-columns)) | the same | the same |
 | an enum of the program (not generic) | `TEXT`: the variant's name, or the JSON object of a variant with fields (as [`to_json`](json.md) writes it) | `TEXT`, the same | `TEXT` (`VARCHAR(255)` when unique), the same |
@@ -71,6 +72,7 @@ database Name on location {
 - Every table has an `id: Int` key, added for you and given by the database when a row is created.
 - `unique` after a field's type makes the column unique.
 - `(index)` after it keeps an index on the column, for raw SQL; the queries the compiler reads get their [indexes](#indexes) without it.
+- A `Decimal` column holds at most 15 digits, which every database keeps exactly. Writing a value with more digits after the point than the column has is a `SqlError`: say how to round it with `.round(2)`. `sum`, and `+`, `-` and `*` by an `Int` in `update`, stay exact; `average` gives a `Float`.
 - A default value (`active: Bool = true`) becomes the column's SQL default when it is a literal, and makes the argument optional in `create`.
 - In SQL, a table's name is its class name in snake case (`OrderItem` is `order_item`), and a column's name is its field's name. Generated SQL always quotes names, so `user` and `order` are fine as table names.
 - An enum column compares and updates by value: `Task.filter(Task.status == Status.Done)`, `.update(status = Status.Open)`. Its default (`status: Status = Status.Open`) is given by `create`, not by SQL. Changing a `String` column to an enum is a change of type for `dst migrations make`.

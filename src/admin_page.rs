@@ -30,10 +30,11 @@ pub const TAILWIND: &str = "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4"
 const NAME: &str = "admin";
 
 /// The library modules (their full names start with one of these).
-const LIBRARY: [&str; 26] = [
+const LIBRARY: [&str; 27] = [
     "admin",
     "bignum",
     "browser",
+    "decimal",
     "device",
     "files",
     "hashing",
@@ -377,6 +378,8 @@ fn typed(full: &str, name: &mut impl FnMut(&str) -> String) -> String {
         // The page shows and edits a UUID as its text, which the server's
         // API reads with `Uuid.parse` (the `uuid` module is not in pages).
         "uuid.Uuid" => "String".to_string(),
+        // So is a decimal, exact in JSON as text.
+        "decimal.Decimal" => "String".to_string(),
         other if other.contains('.') || !matches!(other, "Int" | "Float" | "String" | "Bool") => {
             name(other)
         }

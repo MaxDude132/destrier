@@ -240,5 +240,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | A `for` loop that only creates rows inserts them together | 2026-12-23 | [item 352](spec-questions.md#item-352) |
 | `Table.create_or_update(...)` finds the row by the table's only unique column | 2026-12-23 | [item 353](spec-questions.md#item-353) |
 | Raw SQL takes window functions and `WITH RECURSIVE` | 2026-12-23 | [item 354](spec-questions.md#item-354) |
+| `Decimal` for exact amounts, text in JSON, and `price: Decimal(2)` in databases | 2026-12-23 | [item 355](spec-questions.md#item-355) |
+| `format_number`, `format_money` and `format_percent` write numbers as each language does | 2026-12-23 | [item 356](spec-questions.md#item-356) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

@@ -237,6 +237,7 @@ fn postgres() {
         "sql_vectors",
         "sql_totals",
         "sql_insert_loops",
+        "sql_decimals",
         "sql_windows",
     ] {
         let (source, expected) = case(name);
@@ -897,6 +898,7 @@ fn redis() {
         "sql_vector_index",
         "sql_totals",
         "sql_insert_loops",
+        "sql_decimals",
     ]
     .into_iter()
     .map(|name| {

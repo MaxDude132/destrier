@@ -228,6 +228,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 | "time.DateTime"
                 | "time.Instant"
                 | "uuid.Uuid"
+                | "decimal.Decimal"
         ) && info.fields.len() <= PLAN_FIELDS
             && info.fields.len() == self.instances[instance].fields.len()
             && info.fields.iter().all(|(field, _)| !field.contains('#'))

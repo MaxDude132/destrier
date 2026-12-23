@@ -2519,3 +2519,16 @@ Build step 5 (the thread pool) needed these.
     - **Types:** a total over a window without a frame of its own always has a row, so it is optional only when its value is. `lag` and `lead` are optional unless given a value for a missing row.
     - **A recursive query's columns** come from its first part, and are optional when a later part may leave them so.
     - **Tests:** `sql_windows.dst` in `tests/cases/run`, on SQLite and Postgres.
+
+355. **Exact decimals.** Built on 2026-12-23: the `decimal` module's `Decimal`, whole digits (an `Int`, so any number of them) and how many are after the point.
+    - **Methods rather than operators** (`price.plus(tax)`), as `Duration`, `Instant` and `BigFloat` have.
+    - **Nothing rounds on its own:** `times` keeps the digits of both sides, and `divided_by` and `round` are told how many to keep, half away from zero. `round_even` is there for statistics.
+    - **`decimal("19.99")`** stops the program on a text that is not a number, for numbers written in the program; `Decimal.parse` is for the others.
+    - **JSON** holds it as text, as it does a `Uuid`.
+    - **A column** is `price: Decimal(2)`. Postgres keeps a `NUMERIC`; SQLite and Redis have only Floats, which keep 15 digits exactly, so a column holds no more on any of them, and sums and updates are put back on the column's digits. A value with too many digits after the point fails rather than being rounded unseen.
+    - **Tests:** `decimal_module.dst` and `sql_decimals.dst` in `tests/cases/run`, the latter on SQLite, Postgres and Redis.
+
+356. **Numbers and money in each language.** Built on 2026-12-23 in `i18n`: `format_number`, `format_money` and `format_percent`, and the same on a catalog. They take an `Int`, a `Float` or a `Decimal`.
+    - **CLDR's styles** for some 25 languages, English for the others; a program gives its own with `with_numbers`.
+    - **The dollar** is `$` where it is the local one and `CA$` or `US$` elsewhere, as CLDR does.
+    - **Test:** `i18n_numbers.dst` in `tests/cases/run`.

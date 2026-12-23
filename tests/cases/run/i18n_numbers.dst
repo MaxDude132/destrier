@@ -1,0 +1,19 @@
+from decimal import Decimal, decimal
+from i18n import Catalog, format_money, format_number, format_percent
+
+for language in ["en", "fr", "fr-CA", "de", "de-CH", "es", "pl", "en-IN", "tr", "nl", "ja"] {
+    amount = decimal("-1234567.891")
+    print(
+        "{language}: {format_number(1234567, language)} | {format_number(1234.5, language)} | {format_money(amount, "EUR", language)} | {format_percent(0.256, language, places = 1)}",
+    )
+}
+print(format_money(12, "CHF"))
+print(format_money(1234.5, "JPY"))
+print(format_money(decimal("0.005"), "USD", "en-CA"))
+print(format_money(decimal("3"), "CAD", "fr-CA"))
+print(format_number(3.0))
+print(format_number(-0.4, places = 0))
+print(format_number(1.0 / 0.0))
+print(format_number(999))
+t = Catalog.empty("fr")
+print("{t.number(1500)} {t.money(9.9, "eur")} {t.percent(0.5)}")

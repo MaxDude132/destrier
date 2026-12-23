@@ -513,9 +513,50 @@ print("{1234567.0.to_short()} Ink, {999999.to_short()} lines, {4.71e15.to_short(
 1.23M Ink, 1M lines, 4.71Qa pages
 ```
 
+### `Decimal`
+
+A `Float` is a binary number: `0.1 + 0.2` gives `0.30000000000000004`. The `decimal` module's `Decimal` keeps the digits as they are written, as many as needed, so amounts of money add up:
+
+```destrier
+from decimal import Decimal, decimal, total
+from i18n import format_money
+
+price = decimal("19.99")
+tax = price.times_int(3).times(decimal("0.14975")).round(2)
+print("{price.times_int(3)} and {tax} of tax")
+fun shown(part: Decimal) -> String { format_money(part, "EUR", "fr") }
+shares = decimal("10.00").share(3)
+print(shares.map(shown).join(" + "))
+print(total(shares) == decimal("10"))
+```
+
+```text output
+59.97 and 8.98 of tax
+3,34 € + 3,33 € + 3,33 €
+true
+```
+
+| Function | Gives |
+| --- | --- |
+| `decimal("19.99")` | the number written; stops the program when it is not one, so keep it for numbers written in the program |
+| `Decimal.parse(text)` | `Decimal ! DecimalError`, for any other text: an optional sign, digits, and perhaps a point and digits |
+| `Decimal.from(n)`, `Decimal(1999, 2)` | an `Int`; an `Int` of cents (19.99) |
+| `Decimal.from_float(f, places)` | `Decimal ! DecimalError`: the nearest with that many digits after the point |
+| `plus`, `minus`, `times`, `times_int(count)` | exact arithmetic: nothing is rounded |
+| `divided_by(other, places)` | `Decimal ! DivisionByZero`, rounded to `places` digits after the point |
+| `share(parts)` | a list of that many amounts, as equal as can be, that add up to this one |
+| `round(places = 0)`, `round_even(places = 0)` | half away from zero, as on a bill; half to the even digit |
+| `floor(places = 0)`, `ceiling(places = 0)` | the nearest at or below, at or above |
+| `negated()`, `absolute()`, `is_zero()`, `is_negative()` | |
+| `compare`, `equals`, `is_less_than`, `is_more_than`, `minimum`, `maximum` | comparing; 2.5 equals 2.50, and `==` works |
+| `to_string()`, `to_float()`, `to_int()` | every digit it has (`2.50` stays `2.50`); the nearest `Float`; rounded toward zero |
+| `total(amounts)` | the sum of a list |
+
+A `Decimal` is text in JSON (`"19.99"`), since most readers would take a number for a float. In a database, `price: Decimal(2)` is a column with two digits after the point ([columns](sql.md#declaring-a-database)). To write numbers for people, with separators and currencies, see [numbers and money](i18n.md#numbers-and-money).
+
 ## Big numbers: `BigFloat`
 
-Idle and incremental games let numbers grow far past `1.8e308`, where a `Float` becomes `inf`. The `bignum` module's `BigFloat` keeps a number as a mantissa from 1 to under 10 and a power of ten that is an `Int`, the way break_infinity.js does. It has about the same 15 significant digits as a `Float` and a range that never runs out. It is not for money, where an `Int` of cents is exact.
+Idle and incremental games let numbers grow far past `1.8e308`, where a `Float` becomes `inf`. The `bignum` module's `BigFloat` keeps a number as a mantissa from 1 to under 10 and a power of ten that is an `Int`, the way break_infinity.js does. It has about the same 15 significant digits as a `Float` and a range that never runs out. It is not for money: that is [`Decimal`](#decimal).
 
 | Function | Gives |
 | --- | --- |

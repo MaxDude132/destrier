@@ -74,7 +74,7 @@ fn json(text: &str) -> String {
 fn bson_type(kind: Kind) -> &'static str {
     match kind {
         Kind::Int => "long",
-        Kind::Float => "double",
+        Kind::Float | Kind::Decimal(_) => "double",
         Kind::Bool => "bool",
         Kind::Vector(_) => "array",
         Kind::String | Kind::Date | Kind::Instant | Kind::Uuid => "string",
@@ -85,7 +85,7 @@ fn bson_type(kind: Kind) -> &'static str {
 fn kind_letter(kind: Kind) -> char {
     match kind {
         Kind::Int => 'i',
-        Kind::Float => 'r',
+        Kind::Float | Kind::Decimal(_) => 'r',
         Kind::String => 't',
         Kind::Bool => 'b',
         Kind::Date => 'd',

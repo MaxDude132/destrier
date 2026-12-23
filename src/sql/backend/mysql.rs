@@ -283,6 +283,7 @@ impl Backend for Mysql {
             // Lowercase text, as SQLite keeps it (spec item 147).
             Kind::Uuid => "CHAR(36)".to_string(),
             Kind::Vector(size) => format!("VECTOR({size})"),
+            Kind::Decimal(places) => format!("DECIMAL(18, {places})"),
         }
     }
 
@@ -811,6 +812,7 @@ impl Mysql {
                     (Kind::Instant, _) => "datetime(6)".to_string(),
                     (Kind::Uuid, _) => "char(36)".to_string(),
                     (Kind::Vector(size), _) => format!("vector({size})"),
+                    (Kind::Decimal(places), _) => format!("decimal(18,{places})"),
                 };
                 let not_null = if column.optional && column.name != "id" {
                     ""

@@ -86,6 +86,7 @@ impl Backend for Postgres {
             Kind::Instant => "TIMESTAMPTZ".to_string(),
             Kind::Uuid => "UUID".to_string(),
             Kind::Vector(size) => format!("vector({size})"),
+            Kind::Decimal(places) => format!("NUMERIC(18, {places})"),
         }
     }
 
@@ -499,6 +500,7 @@ impl Postgres {
                     Kind::Instant => "timestamp with time zone".to_string(),
                     Kind::Uuid => "uuid".to_string(),
                     Kind::Vector(size) => format!("vector({size})"),
+                    Kind::Decimal(places) => format!("numeric(18,{places})"),
                 };
                 let not_null = if column.optional { "" } else { " not null" };
                 lines.push(format!(

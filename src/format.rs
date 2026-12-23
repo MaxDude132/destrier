@@ -857,9 +857,17 @@ impl Formatter<'_> {
             Some((size, _)) => {
                 let field = &column.field;
                 let optional = matches!(field.type_expression.kind, TypeKind::Optional(_));
+                let base = match &field.type_expression.kind {
+                    TypeKind::Optional(inner) => &inner.kind,
+                    kind => kind,
+                };
+                let name = match base {
+                    TypeKind::Named { name, .. } => name.name.as_str(),
+                    _ => "Vector",
+                };
                 vec![
                     text(format!(
-                        "{}: Vector({size}){}",
+                        "{}: {name}({size}){}",
                         field.name.name,
                         if optional { "?" } else { "" }
                     )),

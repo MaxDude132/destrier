@@ -540,7 +540,8 @@ pub struct Column {
     /// `back projects`, for a many-to-many relation: the name the other
     /// table reads the relation by (`technology.projects`).
     pub back: Option<Identifier>,
-    /// `Vector(1536)`: a vector column's number of dimensions.
+    /// `Vector(1536)`: a vector column's number of dimensions. `Decimal(2)`:
+    /// a decimal column's digits after the point.
     pub dimensions: Option<(i64, Span)>,
     /// `(index)`: the database keeps an index on the column, for raw SQL
     /// the compiler cannot read (it derives the indexes of the queries it

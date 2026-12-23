@@ -1,0 +1,27 @@
+0.3
+59.97
+1.65
+-2.35
+2.34 2.36 2.35
+-2 -1 1.1
+1200 1300
+3.34 3.33 3.33
+-0.03 -0.02
+10.00
+true
+-1.5 2.99 3
+3.3333
+division by zero
+not a decimal number: "1,5"
+not a decimal number: ""
+not a decimal number: ".5"
+not a decimal number: "5."
+not a decimal number: "1.2.3"
+not a decimal number: "--1"
+4.0
+not a decimal number: "1e3"
+{"name":"Pen","price":"1.50"}
+12.345
+$.price: not a decimal number: "abc"
+1234567890123456789012345678901.20
+-3 0.5
