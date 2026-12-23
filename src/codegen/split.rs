@@ -379,12 +379,20 @@ impl Splitter<'_> {
                 right,
             } => {
                 self.find(left, false, exited, found);
-                // The right side of these runs only sometimes.
-                if !matches!(
-                    operator,
-                    BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Default
-                ) {
-                    self.find(right, false, exited, found);
+                match operator {
+                    // The right side of these runs only sometimes.
+                    BinaryOperator::And | BinaryOperator::Or | BinaryOperator::Default => {}
+                    // A divisor kept off zero (`parts.maximum(1)`) stays
+                    // where it is, as the division cannot fail because of
+                    // how it is written; what it is worked out from may go.
+                    BinaryOperator::Divide | BinaryOperator::Remainder => {
+                        let divisor = right
+                            .kept_off_zero()
+                            .filter(|value| self.type_of(value.span) == Some(Type::Int))
+                            .unwrap_or(right);
+                        self.find(divisor, false, exited, found);
+                    }
+                    _ => self.find(right, false, exited, found),
                 }
             }
             ExpressionKind::Call { callee, arguments } => {

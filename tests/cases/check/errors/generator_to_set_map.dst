@@ -1,0 +1,9 @@
+class Dog {
+    name: String
+}
+
+fun dog(number: Int) -> Dog { Dog("d{number}") }
+
+print((0..3).map(dog).to_set().length())
+print((0..3).to_map().length())
+print((0..3).to_set(1).length())

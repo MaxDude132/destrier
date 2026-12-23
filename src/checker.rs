@@ -304,6 +304,14 @@ pub fn never_zero(divisor: &Expression, types: &HashMap<Span, Type>) -> bool {
             .is_some_and(|value| types.get(&value.span) == Some(&Type::Int))
 }
 
+/// What messages call a list or a generator.
+fn sequence_kind(sequence: &Type) -> &'static str {
+    match sequence {
+        Type::Generator(_) => "generator",
+        _ => "list",
+    }
+}
+
 /// The type of any function called with `count` arguments, for the
 /// parameter of a method that checks the function itself.
 fn any_function(count: usize) -> Type {
@@ -7405,8 +7413,11 @@ impl Checker {
                 Type::List(element),
                 "contains" | "index_of" | "sorted" | "minimum" | "maximum" | "join" | "sum"
                 | "to_set",
-            ) => Some(self.list_item_method(element, field, arguments, span)),
-            (Type::List(element), "to_map") => {
+            )
+            | (Type::Generator(element), "to_set") => {
+                Some(self.list_item_method(object_type, element, field, arguments, span))
+            }
+            (Type::List(element) | Type::Generator(element), "to_map") => {
                 let element = (**element).clone();
                 let signature = Signature {
                     defaults: None,
@@ -7425,10 +7436,11 @@ impl Checker {
                         Some(Type::Map(Box::new(Type::Never), Box::new(Type::Never)))
                     }
                     None => {
+                        let kind = sequence_kind(object_type);
                         self.error(
                             Diagnostic::error(
                                 format!(
-                                    "`.to_map` needs a list of pairs, but the list holds `{}`",
+                                    "`.to_map` needs a {kind} of pairs, but the {kind} holds `{}`",
                                     self.display(&element)
                                 ),
                                 field.span,
@@ -7535,7 +7547,7 @@ impl Checker {
     ) -> Option<Signature> {
         let (parameters, return_type) = match (object_type, field.name.as_str()) {
             (Type::List(element), "contains" | "index_of" | "join") => {
-                let signature = self.list_item_signature(element, field);
+                let signature = self.list_item_signature(object_type, element, field);
                 (signature.parameters, signature.return_type)
             }
             (
@@ -7562,16 +7574,22 @@ impl Checker {
     /// order them, `join` needs strings and `sum` numbers.
     fn list_item_method(
         &mut self,
+        sequence: &Type,
         element: &Type,
         field: &Identifier,
         arguments: &[Argument],
         span: Span,
     ) -> Type {
-        let signature = self.list_item_signature(element, field);
+        let signature = self.list_item_signature(sequence, element, field);
         self.call_signature(&signature, arguments, span, &format!("`.{}`", field.name))
     }
 
-    fn list_item_signature(&mut self, element: &Type, field: &Identifier) -> Signature {
+    fn list_item_signature(
+        &mut self,
+        sequence: &Type,
+        element: &Type,
+        field: &Identifier,
+    ) -> Signature {
         let method = field.name.as_str();
         let item = element.clone();
         let list = Type::List(Box::new(item.clone()));
@@ -7636,7 +7654,8 @@ impl Checker {
             self.error(
                 Diagnostic::error(
                     format!(
-                        "`.{method}` needs {need}, but the list holds `{}`",
+                        "`.{method}` needs {need}, but the {} holds `{}`",
+                        sequence_kind(sequence),
                         self.display(&item)
                     ),
                     field.span,

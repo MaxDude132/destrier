@@ -2131,6 +2131,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_map_with"
             | "destrier_map_with_owned"
             | "destrier_map_from_list"
+            | "destrier_map_from_generator"
             | "destrier_map_from_lists" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer], false)
             }

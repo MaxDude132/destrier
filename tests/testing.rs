@@ -188,6 +188,75 @@ fn a_file_or_folder_sees_the_modules_of_the_whole_project() {
 }
 
 #[test]
+fn a_module_is_checked_as_its_program_sees_it() {
+    // Issue #417: `lib/midi.dst` is not the library's `midi` for the files
+    // next to it, and `lib.tune` is found from the project's folder.
+    let work = project(
+        "check",
+        &[
+            (
+                "lib/midi.dst",
+                "from midi import MidiFile\n\nfun tracks(file: MidiFile) -> Int { file.tracks.length() }\n",
+            ),
+            (
+                "lib/tune.dst",
+                "from midi import MidiFile\n\nfun two(files: List<MidiFile>) -> Int { files.length() + 2 }\n",
+            ),
+            (
+                "lib/more.dst",
+                "from lib.tune import two\nfrom .midi import tracks\n\nfun three() -> Int { two([]) + 1 }\n",
+            ),
+            (
+                "lib/wrong.dst",
+                "from lib.tune import two\nfrom lib.nowhere import four\n",
+            ),
+            // A program in a folder of its own, which `dst run` can run.
+            ("tools/lib/tune.dst", "fun five() -> Int { 5 }\n"),
+            (
+                "tools/main.dst",
+                "from lib.tune import five\n\nprint(five())\n",
+            ),
+        ],
+    );
+    let check = |folder: &Path, file: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_dst"))
+            .args(["check", file])
+            .current_dir(folder)
+            .output()
+            .expect("dst runs");
+        (
+            output.status.success(),
+            String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr),
+        )
+    };
+    for file in [
+        "lib/midi.dst",
+        "lib/tune.dst",
+        "lib/more.dst",
+        "tools/main.dst",
+    ] {
+        let (passed, text) = check(&work, file);
+        assert!(passed, "{file}: {text}");
+    }
+    // From the module's own folder, and from outside the project.
+    let (passed, text) = check(&work.join("lib"), "more.dst");
+    assert!(passed, "{text}");
+    let file = work.join("lib/more.dst");
+    let (passed, text) = check(&std::env::temp_dir(), file.to_str().unwrap());
+    assert!(passed, "{text}");
+    // Only what is missing from the project's folder too is reported.
+    let (passed, text) = check(&work, "lib/wrong.dst");
+    assert!(!passed);
+    assert!(
+        text.contains("cannot find the module `lib.nowhere`"),
+        "{text}"
+    );
+    assert!(text.contains("1 error found"), "{text}");
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
 fn runs_in_parallel_and_picks_tests_by_name() {
     let work = project("pick", &[("shop/prices.dst", PRICES), ("main.dst", MAIN)]);
     // Several at once: the same tests, in any order.

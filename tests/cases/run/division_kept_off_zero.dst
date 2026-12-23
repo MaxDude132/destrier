@@ -1,0 +1,32 @@
+// A divisor kept off zero, in divisions whose two sides are worth working
+// out at the same time (item 376).
+fun is_true(answer: Bool) -> Bool { answer }
+
+fun share(answers: List<Bool>) -> Int {
+    answers.count(is_true) / answers.length().maximum(1)
+}
+
+fun remainder(answers: List<Bool>) -> Int {
+    answers.count(is_true) % answers.count(is_true).maximum(3)
+}
+
+fun below(answers: List<Bool>) -> Int {
+    answers.count(is_true) / answers.count(is_true).minimum(-1)
+}
+
+fun three(answers: List<Bool>) -> Int {
+    (answers.count(is_true) + answers.count(is_true)) / answers.count(is_true).maximum(1) +
+        answers.count(is_true)
+}
+
+// This one can be zero.
+fun plain(answers: List<Bool>) -> Int ! DivisionByZero {
+    answers.count(is_true) / answers.count(is_true).maximum(0)
+}
+
+print("{share([true])} {share([])}")
+print(remainder([true, false, true]))
+print(below([true, true]))
+print(three([true, true]))
+print(plain([true]) ! "fine" : "zero")
+print(plain([false]) ! "fine" : "zero")

@@ -1,0 +1,17 @@
+3
+Set("n0", "n1", "n2")
+Set(4, 5)
+Set()
+3
+100000
+Map("n0" -> "v1", "n1" -> "v3", "n2" -> "v5")
+0
+before
+made 0
+made 1
+made 2
+made 3
+Set("s0", "s1")
+made 0
+made 1
+Map("s0" -> 1)

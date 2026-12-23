@@ -771,6 +771,11 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
     let started = std::time::Instant::now();
     let loaded = match &testing {
         Some(asked) => modules::load_tests(path, text, &asked.found.root),
+        // A module of a project is looked at as the program sees it.
+        None if matches!(command, "check" | "graph") => {
+            let root = destrier::testing::root_of(std::path::Path::new(path));
+            modules::load_with(path, text, &root, &|file| std::fs::read_to_string(file))
+        }
         None => modules::load(path, text),
     };
     let (mut program, mut source) = match loaded {

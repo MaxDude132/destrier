@@ -42,9 +42,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             (CType::String, _) => self.string_method(receiver, name, arguments, span)?,
             (CType::Bytes, _) => self.bytes_method(receiver, name, arguments, span)?,
-            (CType::List(element), "to_set" | "to_map") => {
+            (CType::List(element) | CType::Generator(element), "to_set" | "to_map") => {
                 let element = (**element).clone();
-                Some(self.list_to_collection(receiver.value, &element, name, span)?)
+                Some(self.collected(receiver, &element, name, span)?)
             }
             (CType::Generator(_), "zip") => Some(self.zip(receiver, arguments, span)?),
             (CType::List(element), _) => {
@@ -2788,9 +2788,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// `to_set` on a list of keys, and `to_map` on a list of pairs.
-    fn list_to_collection(
+    fn collected(
         &mut self,
-        list: BasicValueEnum<'ctx>,
+        items: &Value<'ctx>,
         element: &CType,
         name: &str,
         span: Span,
@@ -2802,6 +2802,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .ok_or_else(|| {
                 CodegenError::new(format!("code generation cannot type this `{name}`"), span)
             })?;
+        let add_all = match items.ty {
+            CType::Generator(_) => "destrier_map_from_generator",
+            _ => "destrier_map_from_list",
+        };
         let result = match (&ty, element) {
             (CType::Set(item), _) => {
                 let item = if matches!(**item, CType::Never) {
@@ -2810,19 +2814,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     (**item).clone()
                 };
                 let empty = self.new_map(&item, None, span)?;
-                self.call_runtime_value(
-                    "destrier_map_from_list",
-                    &[empty, list, self.null().into()],
-                )?
+                self.call_runtime_value(add_all, &[empty, items.value, self.null().into()])?
             }
             (CType::Map(key, value), CType::Class(instance)) => {
                 let empty = self.new_map(key, Some(value), span)?;
                 let splitter = self.pair_splitter(*instance, key, value)?;
                 self.call_runtime_value(
-                    "destrier_map_from_list",
+                    add_all,
                     &[
                         empty,
-                        list,
+                        items.value,
                         splitter.as_global_value().as_pointer_value().into(),
                     ],
                 )?
