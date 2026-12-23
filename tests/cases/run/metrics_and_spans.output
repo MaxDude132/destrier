@@ -1,0 +1,17 @@
+true
+in work true
+4
+true
+# HELP orders_total Orders placed.
+# TYPE orders_total counter
+orders_total 1
+orders_total{a="x\"y\nz",country="CA"} 2
+# TYPE queue gauge
+queue 1.5
+# TYPE size histogram
+size_bucket{le="1"} 0
+size_bucket{le="2.5"} 1
+size_bucket{le="+Inf"} 1
+size_sum 2
+size_count 1
+

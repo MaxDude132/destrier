@@ -1788,6 +1788,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 pointer_return.fn_type(&[self.context.i64_type().into()], false)
             }
             "destrier_limit_check" => void.fn_type(&[], false),
+            "destrier_trace_id" => pointer_return.fn_type(&[], false),
+            "destrier_server_route" => void.fn_type(&[pointer], false),
+            "destrier_trace_span" => pointer_return.fn_type(
+                &[
+                    pointer,
+                    pointer,
+                    pointer,
+                    pointer,
+                    pointer,
+                    self.context.i32_type().into(),
+                ],
+                false,
+            ),
             "destrier_first_finished" => pointer_return.fn_type(
                 &[pointer, self.context.i64_type().into(), pointer, pointer],
                 false,
@@ -1921,6 +1934,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_server_state"
             | "destrier_security_run"
             | "destrier_mail_run"
+            | "destrier_metrics_run"
             | "destrier_socket_run"
             | "destrier_log_run" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_socket_messages" => pointer_return.fn_type(&[pointer, pointer], false),

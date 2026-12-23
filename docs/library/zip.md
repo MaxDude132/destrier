@@ -1,6 +1,6 @@
 # ZIP archives
 
-`from zip import ZipFile, ZipError, zip_bytes, unzip, crc32`
+`from zip import ZipFile, ZipError, zip_bytes, unzip, gzip, gunzip, crc32`
 
 The `zip` module makes several files into one, and takes them out again. It works in programs, servers and apps, and in pages too, where a browser asks before it saves a second file: one archive is saved with a single `save_file`.
 
@@ -8,6 +8,8 @@ The `zip` module makes several files into one, and takes them out again. It work
 | --- | --- | --- |
 | `zip_bytes(files, compress = true)` | `Bytes` | The archive of `files`, a `List<ZipFile>`, in their order |
 | `unzip(archive, most = 1000000000)` | `List<ZipFile> ! ZipError` | The files of an archive, its folders left out |
+| `gzip(data)` | `Bytes` | A text or bytes compressed as `.gz` files are: one piece of data, no name |
+| `gunzip(bytes, most = 1000000000)` | `Bytes ! ZipError` | What gzip compressed; refused past `most` bytes |
 | `crc32(data)` | `Int` | The CRC-32 of a text or of bytes, from 0 to 4294967295 |
 
 A `ZipFile` has a `name`, with `/` between folders, and `bytes`.

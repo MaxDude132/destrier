@@ -1346,6 +1346,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             crate::expect::COMPARED => vec!["condition".into(), "left".into(), "right".into()],
             "pause" => vec!["nanoseconds".into()],
             "first_finished" => vec!["works".into(), "limit".into()],
+            "trace_span" => vec!["works".into(), "name".into(), "attributes".into()],
+            "server_route" => vec!["path".into()],
+            "trace_id" => Vec::new(),
             "server_run" => vec![
                 "host".into(),
                 "port".into(),
@@ -1428,7 +1431,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "hash_run" => vec!["algorithm".into(), "secret".into(), "data".into()],
             "image_run" => vec!["request".into(), "image".into()],
             "zip_run" => vec!["request".into(), "data".into()],
-            "server_state" | "security_run" | "mail_run" | "log_run" | "socket_run" => {
+            "server_state" | "security_run" | "mail_run" | "metrics_run" | "log_run"
+            | "socket_run" => {
                 vec!["operation".into(), "arguments".into()]
             }
             "socket_messages" => vec!["arguments".into()],
@@ -2320,13 +2324,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Generator(Rc::new(CType::String)),
                 }
             }
-            short @ ("server_state" | "security_run" | "mail_run" | "log_run" | "socket_run") => {
+            short @ ("server_state" | "security_run" | "mail_run" | "metrics_run" | "log_run"
+            | "socket_run") => {
                 let [operation, arguments] =
                     <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
                 let runtime = match short {
                     "server_state" => "destrier_server_state",
                     "security_run" => "destrier_security_run",
                     "log_run" => "destrier_log_run",
+                    "metrics_run" => "destrier_metrics_run",
                     "socket_run" => "destrier_socket_run",
                     _ => "destrier_mail_run",
                 };
@@ -2463,6 +2469,58 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.call_runtime("destrier_pause", &[nanoseconds.value])?;
                 self.release(nanoseconds.value, &CType::Int)?;
                 unit
+            }
+            "trace_id" => Value {
+                value: self.call_runtime_value("destrier_trace_id", &[])?,
+                ty: CType::String,
+            },
+            "server_route" => {
+                let [path] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                self.call_runtime("destrier_server_route", &[path.value])?;
+                self.release(path.value, &CType::String)?;
+                unit
+            }
+            "trace_span" => {
+                let [works, name, attributes] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let function_type = match &works.ty {
+                    CType::List(work) => match &**work {
+                        CType::Function(function_type) => Some(function_type.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(function_type) = function_type else {
+                    return Err(CodegenError::new(
+                        "internal error: `trace_span` takes a list of functions",
+                        span,
+                    ));
+                };
+                let result = function_type.return_type.clone();
+                let adapter = self.adapter(&function_type)?;
+                let info = self.type_info(&result)?;
+                let failing = matches!(result, CType::Fallible(..));
+                let made = self.call_runtime_value(
+                    "destrier_trace_span",
+                    &[
+                        works.value,
+                        name.value,
+                        attributes.value,
+                        adapter.as_global_value().as_pointer_value().into(),
+                        info.into(),
+                        self.context
+                            .i32_type()
+                            .const_int(u64::from(failing), false)
+                            .into(),
+                    ],
+                )?;
+                self.release(works.value, &works.ty)?;
+                self.release(name.value, &CType::String)?;
+                self.release(attributes.value, &CType::String)?;
+                Value {
+                    value: made,
+                    ty: CType::List(Rc::new(result)),
+                }
             }
             "first_finished" => {
                 let [works, limit] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");

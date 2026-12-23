@@ -2547,3 +2547,12 @@ Build step 5 (the thread pool) needed these.
     - **`csv`** is a module of functions on texts: `parse_rows`, `parse_records`, `to_csv`, `records_to_csv`. Cells are texts: what a column holds is for the program to say.
     - **`media_type(path)`** in `path` says a file's media type by its name, for both.
     - **Tests:** `attaches_files` in `tests/mail.rs` (read back by Python's `email`), `tests/uploads.rs`, `csv_module.dst` in `tests/cases/run`.
+
+359. **Metrics and traces.** Built on 2026-12-23.
+    - **`metrics`:** `Counter`, `Gauge` and `Histogram`, told apart by name only, in Prometheus's text format. A program answers them at a path it chooses; the server counts its requests once the module is imported.
+    - **`trace`:** spans go to an OpenTelemetry collector (OTLP as JSON over HTTP), turned on and set up by the standard `OTEL_` variables alone, so no code changes between a laptop and production. Requests, `http` calls and `sql` statements are spans on their own, and `traceparent` carries the trace between services.
+    - **A span follows the work**, not the thread: the parts of a block that run on other threads are in the span the block is in.
+    - **Not done:** spans for Redis commands, mail and background jobs, and metrics or logs sent over OTLP.
+    - **Tests:** `tests/observe.rs`, with a collector of its own, and `metrics_and_spans.dst` in `tests/cases/run`.
+
+360. **Compressed answers are middleware.** Built on 2026-12-23: `compress()` in `server`, on `gzip` and `gunzip`, new in `zip`. It is chosen by the program, not on by default, because the size of a compressed answer can tell a secret it holds (the BREACH attack).

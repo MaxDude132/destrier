@@ -119,6 +119,24 @@ fun unzip(archive: Bytes, most: Int = 1000000000) -> List<ZipFile> ! ZipError {
     unpacked(archive, found, files)!
 }
 
+// `data` (text as its UTF-8 bytes) compressed as gzip does: one piece of
+// data with no name, for `.gz` files and answers over HTTP.
+fun gzip(data: Data) -> Bytes {
+    zip_run("gzip", data.to_bytes())
+}
+
+// What `gzip`, here or elsewhere, compressed. Refused when it would be more
+// than `most` bytes (1 GB unless said otherwise).
+fun gunzip(data: Bytes, most: Int = 1000000000) -> Bytes ! ZipError {
+    length = data.length()
+    size = if length < 18 { 0 } else { data.slice(length - 4, length).to_int_little() }
+    // More than DEFLATE can hold is damage, which the runtime tells.
+    if size > most && size / 1032 <= length {
+        fail ZipError("the gzip data is {size} bytes, more than the {most} allowed")
+    }
+    answered(zip_run("gunzip", data))!
+}
+
 // The CRC-32 of `data` (text as its UTF-8 bytes), as ZIP, gzip and PNG
 // use it: a number from 0 to 4294967295 that tells whether bytes were
 // damaged. It is no protection against someone changing them on purpose:

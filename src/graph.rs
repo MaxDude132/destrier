@@ -1002,6 +1002,8 @@ pub fn acts_on_nothing(short: &str) -> bool {
         | "server_request_query"
         | "server_request_attributes"
         | "server_reply"
+        | "server_route"
+        | "trace_id"
         | "regex_run"
         | "regex_error"
         | "regex_names"
@@ -2204,7 +2206,7 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::Pause);
                     return value;
                 }
-                "first_finished" => {
+                "first_finished" | "trace_span" => {
                     // What each function of the list does, when called.
                     if let Some(works) = argument_values.first() {
                         value.effects.extend(
@@ -2374,6 +2376,22 @@ impl<'a> Analyzer<'a> {
                             FileUse::Write,
                         ));
                     }
+                    return value;
+                }
+                "metrics_run" => {
+                    // Adding needs no order with other adding; setting a
+                    // value and reading them all do.
+                    let operation = arguments
+                        .first()
+                        .and_then(|argument| self.literal(&argument.value));
+                    let metrics_use = match operation.as_deref() {
+                        Some("add" | "observe") => FileUse::Read,
+                        _ => FileUse::Write,
+                    };
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal("#metrics".to_string()),
+                        metrics_use,
+                    ));
                     return value;
                 }
                 "mail_run" => {

@@ -904,7 +904,67 @@ static String *zip_whole(const unsigned char *bytes, size_t length, int method, 
     return answer;
 }
 
-// The `zip` module's one call. `request` is "crc" (4 bytes, the most
+// `bytes` as gzip has them: a header, DEFLATE, the CRC-32 and the size.
+static String *zip_gzip(const unsigned char *bytes, size_t length) {
+    // What does not get smaller is stored, five bytes more for each 64 KB.
+    size_t room = length + length / 65535 * 5 + 64;
+    unsigned char *packed = malloc(room);
+    size_t size = packed == NULL ? 0 : zip_deflate(bytes, length, packed, room);
+    if (size == 0) {
+        free(packed);
+        raise_panic(copy_text("gzip: out of memory"));
+    }
+    String *made = zip_bytes(18 + size);
+    unsigned char *to = (unsigned char *)made->bytes;
+    memcpy(to, "\x1f\x8b\x08\0\0\0\0\0\0\xff", 10);
+    memcpy(to + 10, packed, size);
+    zip_little(to + 10 + size, zip_crc(bytes, length), 4);
+    zip_little(to + 14 + size, (uint32_t)length, 4);
+    free(packed);
+    return made;
+}
+
+// What gzip packed: "o" and the bytes, or "e" and why not.
+static String *zip_gunzip(const unsigned char *bytes, size_t length) {
+    static const char damaged[] = "the gzip data is damaged";
+    if (length < 18 || bytes[0] != 0x1f || bytes[1] != 0x8b) {
+        return zip_failure("this is not gzip data");
+    }
+    int flags = bytes[3];
+    size_t at = 10;
+    if (flags & 4) {
+        at += 2 + zip_number(bytes + 10, 2);
+    }
+    // The file's name, then a comment.
+    for (int flag = 8; flag <= 16; flag *= 2) {
+        if (flags & flag) {
+            while (at < length && bytes[at] != 0) {
+                at++;
+            }
+            at++;
+        }
+    }
+    at += flags & 2 ? 2 : 0;
+    if (bytes[2] != 8 || at + 8 > length) {
+        return zip_failure(damaged);
+    }
+    size_t packed = length - 8 - at;
+    size_t size = zip_number(bytes + length - 4, 4);
+    if (size / 1032 > packed) {
+        return zip_failure(damaged);
+    }
+    String *answer = zip_bytes(size + 1);
+    unsigned char *to = (unsigned char *)answer->bytes + 1;
+    answer->bytes[0] = 'o';
+    if (!zip_inflate(bytes + at, packed, to, size) ||
+        zip_crc(to, size) != zip_number(bytes + length - 8, 4)) {
+        destrier_release(answer);
+        return zip_failure(damaged);
+    }
+    return answer;
+}
+
+// The `zip` module's one call. `request` is "gzip", "gunzip", "crc" (4 bytes, the most
 // significant first), "store <name>" or "deflate <name>" (a file's entry),
 // "list" (an archive's files) or "whole <method> <size> <crc>".
 String *destrier_zip_run(String *request, String *data) {
@@ -917,6 +977,12 @@ String *destrier_zip_run(String *request, String *data) {
             answer->bytes[i] = (char)(crc >> (24 - 8 * i));
         }
         return answer;
+    }
+    if (strcmp(request->bytes, "gzip") == 0) {
+        return zip_gzip(bytes, length);
+    }
+    if (strcmp(request->bytes, "gunzip") == 0) {
+        return zip_gunzip(bytes, length);
     }
     if (strcmp(request->bytes, "list") == 0) {
         return zip_list(bytes, length);

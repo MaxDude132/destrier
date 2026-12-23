@@ -1,0 +1,120 @@
+// Metrics: numbers a running program keeps about itself, for Prometheus and
+// the many systems that read its format.
+//
+//     from metrics import Counter, metrics_response
+//
+//     fun orders() -> Counter {
+//         Counter("orders_total", "Orders placed.")
+//     }
+//
+//     @app.get("/metrics")
+//     fun metrics() -> Response {
+//         metrics_response()
+//     }
+//
+//     orders().add(labels = Map("country" -> "CA"))
+//
+// A metric is its name: two `Counter("orders_total")` count together. In a
+// program that imports this module, the server counts its own requests too.
+//
+// What an atomic block changes (a server's handler is one) counts once the
+// block succeeds.
+
+from http import Response
+
+// A number that only goes up: requests, orders, bytes sent. By custom its
+// name ends in `_total`.
+class Counter {
+    name: String
+    // What it counts, shown beside it.
+    help: String = ""
+
+    // Adds to the count of these labels.
+    fun add(amount: Float = 1.0, labels: Map<String, String> = Map()) -> Unit {
+        if amount < 0.0 {
+            panic("metrics: a counter only goes up; use a Gauge")
+        }
+        metrics_run("add", change("counter", self.name, self.help, [], labels, amount))
+        ()
+    }
+}
+
+// A number that goes up and down: connections open, messages waiting.
+class Gauge {
+    name: String
+    help: String = ""
+
+    fun set(value: Float, labels: Map<String, String> = Map()) -> Unit {
+        metrics_run("set", change("gauge", self.name, self.help, [], labels, value))
+        ()
+    }
+
+    // Adds to the value; a negative amount takes away.
+    fun add(amount: Float = 1.0, labels: Map<String, String> = Map()) -> Unit {
+        metrics_run("add", change("gauge", self.name, self.help, [], labels, amount))
+        ()
+    }
+}
+
+// How a number is spread, such as times or sizes: how many observations were
+// at most each of `limits`, and their count and sum.
+class Histogram {
+    name: String
+    help: String = ""
+    // From the smallest. These suit times in seconds.
+    limits: List<Float> = [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0]
+
+    fun observe(value: Float, labels: Map<String, String> = Map()) -> Unit {
+        metrics_run(
+            "observe",
+            change("histogram", self.name, self.help, self.limits, labels, value),
+        )
+        ()
+    }
+}
+
+// Every metric, in the format Prometheus reads.
+fun metrics_text() -> String {
+    metrics_run("text", "")
+}
+
+// The answer to give Prometheus, usually at `/metrics`. It says how busy the
+// program is: keep the path from the public when that matters.
+fun metrics_response() -> Response {
+    headers = Map("content-type" -> "text/plain; version=0.0.4; charset=utf-8")
+    Response.of(200, "OK", headers, metrics_text())
+}
+
+private fun change(
+    kind: String,
+    name: String,
+    help: String,
+    limits: List<Float>,
+    labels: Map<String, String>,
+    amount: Float,
+) -> String {
+    fun label(key: String) -> String {
+        value = labels.get(key) ?? ""
+        quoted = value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+        "{label_name(key)}=\"{quoted}\""
+    }
+    fun number(value: Float) -> String {
+        "{value}"
+    }
+    written = labels.keys().map(label).join(",")
+    "{kind}\n{name}\n{help.replace("\n", " ")}\n{limits.map(number).join(" ")}\n{written}\n{amount}"
+}
+
+private fun label_name(name: String) -> String {
+    letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+    fun known(letter: String) -> Bool {
+        letters.contains(letter) || "0123456789".contains(letter)
+    }
+    starts = letters.contains(name.slice(0, 1))
+    if name.is_empty() || !starts || !name.split("").all(known) {
+        panic(
+            "metrics: \"{name}\" is not a label's name: letters, digits and _ only, a digit not first",
+        )
+    }
+    name
+}

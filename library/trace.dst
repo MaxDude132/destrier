@@ -1,0 +1,41 @@
+// Traces: what one request made happen, and how long each part took, here
+// and in the services it called.
+//
+//     from trace import span
+//
+//     fun price() -> Int {
+//         slow_sum()
+//     }
+//     total = span("compute the price", price)
+//
+// A trace is made of spans inside one another. A server's requests, the
+// requests sent with `http` and the statements of `sql` are spans on their
+// own; `span` adds the program's. They are sent to an OpenTelemetry
+// collector once the environment names one, with the variables every such
+// program reads:
+//
+//     OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+//     OTEL_SERVICE_NAME=shop
+//
+// Without them nothing is recorded, and `span` only runs its work.
+
+// Runs `work` in a span with this name and gives its result. `attributes`
+// say more about it. The span is marked as failed when `work` fails or
+// panics.
+fun span<T>(name: String, work: () -> T, attributes: Map<String, String> = Map()) -> T {
+    fun line(key: String) -> String {
+        "{key.replace("\n", " ")}\n{(attributes.get(key) ?? "").replace("\n", " ")}\n"
+    }
+    match trace_span([work], name, attributes.keys().map(line).join("")) {
+        [result, ..] => result
+        _ => panic("no work finished")
+    }
+}
+
+// The trace this code runs in, as 32 hexadecimal digits: to show in an
+// error page or to a support team. Log lines carry it as `trace_id`. `none`
+// outside a trace, or when traces are not sent anywhere.
+fun current_trace() -> String? {
+    id = trace_id()
+    if id.is_empty() { none } else { id }
+}

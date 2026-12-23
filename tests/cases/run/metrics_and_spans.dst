@@ -1,0 +1,25 @@
+// Metrics of a program without a server, and spans that are not sent.
+from metrics import Counter, Gauge, Histogram, metrics_text
+from trace import span, current_trace
+fun orders() -> Counter { Counter("orders_total", "Orders placed.") }
+orders().add()
+orders().add(2.0, Map("country" -> "CA", "a" -> "x\"y\nz"))
+Gauge("queue").set(3.0)
+Gauge("queue").add(-1.5)
+Histogram("size", limits = [1.0, 2.5]).observe(2.0)
+class Bad { why: String }
+fun failing() -> Int ! Bad {
+    atomic {
+        orders().add(100.0)
+        fail Bad("x")
+    }
+}
+print(failing() is Failure(_))
+fun work() -> Int {
+    print("in work {current_trace() is none}")
+    fun inner() -> Int { 4 }
+    span("inner", inner, Map("k" -> "v"))
+}
+print(span("outer", work))
+print(span("bad", failing) is Failure(_))
+print(metrics_text().split("# HELP process_").first() ?? "")

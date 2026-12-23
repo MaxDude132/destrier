@@ -6393,6 +6393,23 @@ impl Checker {
                 _ => Type::Error,
             });
         }
+        if short == "trace_span" {
+            // `trace_span(works, name, attributes)`: a list of the result of
+            // the one function of `works`.
+            let parameters = [
+                ("works".to_string(), Type::Error),
+                ("name".to_string(), Type::String),
+                ("attributes".to_string(), Type::String),
+            ];
+            let matched = self.match_arguments(&parameters, arguments, span, "`trace_span`");
+            return Some(match matched.first() {
+                Some(Some((Type::List(work), _))) => match &**work {
+                    Type::Function(function) => Type::List(Box::new(function.return_type.clone())),
+                    _ => Type::Error,
+                },
+                _ => Type::Error,
+            });
+        }
         if short == "first_finished" {
             // `first_finished(works, limit)`: a list of the result of the
             // first of `works` to finish, or an empty one past the limit.
@@ -6654,6 +6671,8 @@ impl Checker {
                 vec![("text".to_string(), Type::String)],
                 Type::List(Box::new(Type::String)),
             ),
+            "trace_id" => (Vec::new(), Type::String),
+            "server_route" => (vec![("path".to_string(), Type::String)], Type::Unit),
             "server_request_text" => (
                 vec![
                     ("request".to_string(), Type::Int),
@@ -6781,7 +6800,8 @@ impl Checker {
                 vec![("arguments".to_string(), Type::String)],
                 Type::Generator(Box::new(Type::String)),
             ),
-            "server_state" | "security_run" | "mail_run" | "log_run" | "socket_run" => (
+            "server_state" | "security_run" | "mail_run" | "metrics_run" | "log_run"
+            | "socket_run" => (
                 vec![
                     ("operation".to_string(), Type::String),
                     ("arguments".to_string(), Type::String),

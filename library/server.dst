@@ -24,6 +24,7 @@ from i18n import best_language, language_code, Translations, Catalog
 from storage import Bucket, Folder, Media
 from uuid import Uuid
 from log import Logger, use_for_requests
+from zip import gzip
 
 // The settings of a whole server: `app = Server(title = "Shop")`. Besides
 // these, `routers = [users, orders]` adds the routes of routers declared
@@ -644,6 +645,7 @@ class App {
         chosen = search(0)
         chosen? {
             found = chosen.first
+            server_route(found.path)
             values = chosen.second
             answer = found.handle(context.with(parameters = values))
             match answer {
@@ -2305,6 +2307,69 @@ private fun cookies_of(request: Request) -> Map<String, String> {
 }
 
 // ----- Paths and queries ----------------------------------------------------
+
+// Middleware that compresses answers for clients that take gzip, as every
+// browser does: `Server(middleware = [compress()])`. Only text, JSON and the like,
+// of at least `minimum` bytes; pictures, sounds and archives already are.
+// Files the server serves itself, from folders or built into the program,
+// are not concerned. Not for answers holding a secret beside what a stranger
+// can choose, whose size could then tell the secret (the BREACH attack).
+fun compress(minimum: Int = 1024) -> (Request, (Request) -> Response) -> Response {
+    fun layer(request: Request, next: (Request) -> Response) -> Response {
+        response = next(request)
+        headers = response.headers
+        kind = headers.get("content-type") ?? ""
+        if response.body.length() < minimum ||
+            headers.contains_key("content-encoding") ||
+            !is_compressible(kind) {
+            return response
+        }
+        vary = headers.get("vary") ?? ""
+        varied = headers.with(
+            "vary",
+            if vary.is_empty() { "accept-encoding" } else { "{vary}, accept-encoding" },
+        )
+        if !takes_gzip(request.headers.get("accept-encoding") ?? "") {
+            return response.with(headers = varied)
+        }
+        // The compressed bytes are others: a strong tag names them no more.
+        tag = headers.get("etag") ?? ""
+        tagged = if tag.starts_with("\"") { varied.with("etag", "W/{tag}") } else { varied }
+        response.with(headers = tagged.with("content-encoding", "gzip"), body = gzip(response.body))
+    }
+    layer
+}
+
+private fun is_compressible(content_type: String) -> Bool {
+    kind = (content_type.split(";").first() ?? "").trim().lowercase()
+    known = [
+        "application/json",
+        "application/javascript",
+        "application/xml",
+        "application/wasm",
+        "application/manifest+json",
+        "image/svg+xml",
+    ]
+    kind.starts_with("text/") && kind != "text/event-stream" ||
+        known.contains(kind) ||
+        kind.ends_with("+json") ||
+        kind.ends_with("+xml")
+}
+
+// Whether an `accept-encoding` header allows gzip: `gzip;q=0` does not.
+private fun takes_gzip(header: String) -> Bool {
+    fun allows(part: String) -> Bool {
+        words = part.lowercase().split(";").map(trimmed)
+        name = words.first() ?? ""
+        weight = (words.get(1) ?? "q=1").replace("q=", "").to_float() ?? 1.0
+        (name == "gzip" || name == "x-gzip") && weight > 0.0
+    }
+    header.split(",").any(allows)
+}
+
+private fun trimmed(text: String) -> String {
+    text.trim()
+}
 
 // The values of a route's `{name}` parts, when the path fits the route.
 private fun path_values(route: List<String>, path: List<String>) -> Map<String, String>? {

@@ -43,7 +43,7 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 34] = [
+const LIBRARY: [(&str, &str); 36] = [
     ("admin", include_str!("../library/admin.dst")),
     ("bignum", include_str!("../library/bignum.dst")),
     ("browser", include_str!("../library/browser.dst")),
@@ -60,6 +60,7 @@ const LIBRARY: [(&str, &str); 34] = [
     ("json", include_str!("../library/json.dst")),
     ("log", include_str!("../library/log.dst")),
     ("mail", include_str!("../library/mail.dst")),
+    ("metrics", include_str!("../library/metrics.dst")),
     ("midi", include_str!("../library/midi.dst")),
     ("oauth", include_str!("../library/oauth.dst")),
     ("path", include_str!("../library/path.dst")),
@@ -74,6 +75,7 @@ const LIBRARY: [(&str, &str); 34] = [
     ("storage", include_str!("../library/storage.dst")),
     ("system", include_str!("../library/system.dst")),
     ("time", include_str!("../library/time.dst")),
+    ("trace", include_str!("../library/trace.dst")),
     ("ui", include_str!("../library/ui.dst")),
     ("uuid", include_str!("../library/uuid.dst")),
     ("validation", include_str!("../library/validation.dst")),
@@ -83,7 +85,7 @@ const LIBRARY: [(&str, &str); 34] = [
 /// Functions of library modules that the compiler provides itself, by
 /// module, and whether they are private to the module (used by its Destrier
 /// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 32] = [
+const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 34] = [
     (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
     (crate::redis::MODULE, &crate::redis::FUNCTIONS, true),
     (
@@ -168,6 +170,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 32] = [
             "server_request_query",
             "server_request_attributes",
             "server_reply",
+            "server_route",
             "server_state",
             "bytes_text",
         ],
@@ -221,6 +224,8 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 32] = [
     ("zip", &["zip_run"], true),
     ("uuid", &["security_run"], true),
     ("mail", &["mail_run"], true),
+    ("metrics", &["metrics_run"], true),
+    ("trace", &["trace_span", "trace_id"], true),
     ("log", &["log_run"], true),
     ("time", &["now"], false),
     (

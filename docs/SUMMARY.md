@@ -33,6 +33,7 @@
   - [System](library/system.md)
   - [Command-line options](library/cli.md)
   - [Logging](library/log.md)
+  - [Metrics and traces](library/metrics-and-traces.md)
   - [Translations and dates in other languages](library/i18n.md)
 
 # Building applications

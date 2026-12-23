@@ -4794,8 +4794,11 @@ static bool web_http_serve(WebConnection *connection, unsigned wanted) {
                 return open;
             }
         }
+        ServedRequest served;
+        served_begin(&served, request.method, request.path, web_header(&request, "traceparent"));
         int status = web_answer_request(connection, &request, &keep_alive);
         web_log(connection, request.method, request.path, status, started);
+        served_end(&served, status);
         web_flush_output();
         web_request_free(&request);
         if (!keep_alive) {

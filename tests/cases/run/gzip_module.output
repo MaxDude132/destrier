@@ -1,0 +1,8 @@
+20 true
+21 true
+28 true
+1026
+true
+this is not gzip data
+the gzip data is damaged
+the gzip data is 400000 bytes, more than the 1000 allowed

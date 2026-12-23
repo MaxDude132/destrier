@@ -646,6 +646,19 @@ typedef struct Limit {
 } Limit;
 
 static _Thread_local Limit *current_limit;
+// Where a thread is in the trace of a request (observe.c), or NULL. The
+// nodes of a block take it over from the thread that reached the block.
+#ifdef DESTRIER_OBSERVE
+typedef struct TraceContext {
+    unsigned char trace[16];
+    unsigned char span[8];
+    bool kept;
+    // Where the server is told the route of the request it answers.
+    char *route;
+} TraceContext;
+static bool trace_on;
+static _Thread_local TraceContext *trace_current;
+#endif
 static int64_t now(void);
 
 static bool is_limit(const char *message) {
@@ -2903,6 +2916,16 @@ static void mail_group_done(Group *group, Group *parent, bool committed) {
     (void)committed;
 }
 #endif
+// Metrics changed inside a group count once it commits (observe.c).
+#ifdef DESTRIER_OBSERVE
+static void metric_group_done(Group *group, Group *parent, bool committed);
+#else
+static void metric_group_done(Group *group, Group *parent, bool committed) {
+    (void)group;
+    (void)parent;
+    (void)committed;
+}
+#endif
 // Programs that reach Redis are built with redis.c, where writes to Redis
 // keys inside a group are held and sent when the outermost group commits.
 #ifdef DESTRIER_REDIS
@@ -3638,6 +3661,7 @@ static void atomic_put_in_place(Group *group) {
     store_group_done(group, parent);
     server_group_done(group, parent, true);
     mail_group_done(group, parent, true);
+    metric_group_done(group, parent, true);
     redis_group_done(group, parent, true);
     if (parent == NULL) {
         server_turn_done();
@@ -3656,6 +3680,7 @@ void destrier_atomic_abort(void) {
     current_group = group->parent;
     server_group_done(group, group->parent, false);
     mail_group_done(group, group->parent, false);
+    metric_group_done(group, group->parent, false);
     redis_group_done(group, group->parent, false);
     if (group->parent == NULL) {
         server_turn_done();
@@ -4026,6 +4051,14 @@ static void log_line(int output, const char *path, const char *format, int level
                 (strcmp(format, "text") != 0 && !terminal);
     // Colors only on a terminal, and not when NO_COLOR is set.
     bool color = terminal && !log_colors_off();
+    char trace[33] = "";
+#ifdef DESTRIER_OBSERVE
+    if (trace_on && trace_current != NULL) {
+        for (int index = 0; index < 16; index++) {
+            snprintf(trace + index * 2, 3, "%02x", trace_current->trace[index]);
+        }
+    }
+#endif
     LogText text;
     log_text_start(&text);
     if (json) {
@@ -4049,6 +4082,11 @@ static void log_line(int output, const char *path, const char *format, int level
             } else {
                 log_add_json(&text, fields[index].value);
             }
+        }
+        if (trace[0] != '\0') {
+            log_add_text(&text, ",\"trace_id\":\"");
+            log_add_text(&text, trace);
+            log_add(&text, "\"", 1);
         }
         log_add(&text, "}\n", 2);
     } else {
@@ -4080,6 +4118,10 @@ static void log_line(int output, const char *path, const char *format, int level
             log_add_text(&text, fields[index].name);
             log_add_text(&text, color ? "=\033[0m" : "=");
             log_add_value(&text, fields[index].value);
+        }
+        if (trace[0] != '\0') {
+            log_add_text(&text, color ? " \033[2mtrace_id=\033[0m" : " trace_id=");
+            log_add_text(&text, trace);
         }
         log_add(&text, "\n", 1);
     }
@@ -8926,6 +8968,14 @@ static size_t http_header(char *bytes, size_t size, size_t count, void *data) {
 // the reason in `error`.
 static String *http_exchange(Curl *handle, String *method, String *url, String *headers,
                              String *body, int64_t timeout_word, String **error);
+// The request itself; `http_exchange` is this, or puts it in a span of the
+// trace first (observe.c).
+#ifdef DESTRIER_OBSERVE
+static String *http_exchange_plain(Curl *handle, String *method, String *url, String *headers,
+                                   String *body, int64_t timeout_word, String **error);
+#else
+#define http_exchange_plain http_exchange
+#endif
 
 // The headers a page rendered for a request passes on to its own server:
 // DESTRIER_PAGE_HEADERS for one render, or the request's when the page
@@ -9161,8 +9211,8 @@ static CurlList *http_setup(Curl *handle, String *method, String *url, String *h
     return list;
 }
 
-static String *http_exchange(Curl *handle, String *method, String *url, String *headers,
-                             String *body, int64_t timeout_word, String **error) {
+static String *http_exchange_plain(Curl *handle, String *method, String *url, String *headers,
+                                   String *body, int64_t timeout_word, String **error) {
     char problem[256] = "";
     Buffer received = {0}, head = {0};
     CurlList *list = http_setup(handle, method, url, headers, body, problem);
@@ -12760,6 +12810,9 @@ struct Block {
     bool parallel;
     int64_t depth;               // `stack_depth` where the block was run
     Limit *limit;                // the limit its nodes run under, or NULL
+#ifdef DESTRIER_OBSERVE
+    TraceContext *trace;  // the span they are in, or NULL
+#endif
     int32_t owner;               // the thread waiting for the block
     _Atomic int32_t remaining;   // nodes not finished yet (see `finish_node`)
     _Atomic int32_t exit_index;  // the earliest node that left, or INT32_MAX
@@ -13097,6 +13150,10 @@ static void run_node(Block *block, int32_t node) {
     } else {
         Limit *outer_limit = current_limit;
         current_limit = block->limit;
+#ifdef DESTRIER_OBSERVE
+        TraceContext *outer_trace = trace_current;
+        trace_current = block->trace;
+#endif
         if (node_depth++ == 0 && statistics) {
             become_busy();
         }
@@ -13136,6 +13193,9 @@ static void run_node(Block *block, int32_t node) {
             atomic_fetch_sub(&busy_threads, 1);
         }
         current_limit = outer_limit;
+#ifdef DESTRIER_OBSERVE
+        trace_current = outer_trace;
+#endif
         if (status != NODE_DONE) {
             leave_node(block, node);
         }
@@ -13725,6 +13785,9 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
     block.depth = stack_depth();
     block.owner = thread_index;
     block.limit = current_limit;
+#ifdef DESTRIER_OBSERVE
+    block.trace = trace_current;
+#endif
     atomic_init(&block.exit_index, INT32_MAX);
     atomic_init(&block.remaining, count);
     atomic_init(&block.work, 0);
@@ -13834,6 +13897,11 @@ typedef struct Racer {
     Limit *limit;
     int slot;     // of the pool, or 0
     bool serial;  // its blocks run in order
+#ifdef DESTRIER_OBSERVE
+    // A copy: the work may outlive the span it was started in.
+    TraceContext trace;
+    bool traced;
+#endif
 } Racer;
 
 static pthread_mutex_t guest_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -13967,6 +14035,9 @@ static void *racer_main(void *argument) {
     Race *race = racer->race;
     thread_index = racer->slot;
     serial_thread = racer->serial || racer->slot == 0;
+#ifdef DESTRIER_OBSERVE
+    trace_current = racer->traced ? &racer->trace : NULL;
+#endif
     prepare_thread_stack();
     if (!serial_thread) {
         atomic_fetch_add(&running_threads, 1);
@@ -14067,6 +14138,13 @@ List *destrier_first_finished(List *works, int64_t limit_word, Adapter0 adapter,
         destrier_retain(racer->work);
         racer->adapter = adapter;
         racer->limit = limit;
+#ifdef DESTRIER_OBSERVE
+        racer->traced = trace_current != NULL;
+        if (racer->traced) {
+            racer->trace = *trace_current;
+            racer->trace.route = NULL;
+        }
+#endif
         atomic_fetch_add(&limit->holders, 1);
         racer->serial = serial_thread || stays_here > 0;
         racer->slot = racer->serial ? 0 : guest_enter();

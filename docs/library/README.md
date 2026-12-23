@@ -37,6 +37,7 @@ Destrier's standard library comes in two parts.
 - [System](system.md): the `system` module (the program's command-line arguments and environment variables).
 - [Command-line options](cli.md): the `cli` module (`parse_arguments<Options>(arguments())`: a class filled from the command line, with its `--help`).
 - [Logging](log.md): the `log` module (named loggers with levels and fields, text on a terminal and JSON lines elsewhere, to standard output, standard error or a file, held by atomic blocks like `print`; the server's line per request).
+- [Metrics and traces](metrics-and-traces.md): the `metrics` module (counters, gauges and histograms in Prometheus's format; the server's requests) and the `trace` module (spans sent to an OpenTelemetry collector).
 - [Translations](i18n.md): the `i18n` module (gettext `.po` catalogs, plural rules, choosing a language from `Accept-Language`, dates and month and day names in English, French and Norwegian, and in any language a program brings; with the server's `languages()` middleware, each request's language).
 
 A file of your project with the same name as a library module (`json.dst`, `path.dst`) makes the import an error until one of them is renamed.

@@ -244,5 +244,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `format_number`, `format_money` and `format_percent` write numbers as each language does | 2026-12-23 | [item 356](spec-questions.md#item-356) |
 | `within(limit, work)` and `first_of(works)` put a time limit on any work | 2026-12-23 | [item 357](spec-questions.md#item-357) |
 | Mail attachments, `post_form` for forms with files, and the `csv` module | 2026-12-23 | [item 358](spec-questions.md#item-358) |
+| The server counts its requests once `metrics` is imported; traces are turned on by the standard `OTEL_` variables | 2026-12-23 | [item 359](spec-questions.md#item-359) |
+| Route answers are compressed by `compress()`, middleware the program chooses | 2026-12-23 | [item 360](spec-questions.md#item-360) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

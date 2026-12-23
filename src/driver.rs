@@ -58,6 +58,8 @@ const SERVER_RUNTIME: &str = include_str!("../runtime/server.c");
 /// The runtime's security part: password hashes and sealed tokens.
 const SECURITY_RUNTIME: &str = include_str!("../runtime/security.c");
 
+/// The runtime's metrics and traces.
+const OBSERVE_RUNTIME: &str = include_str!("../runtime/observe.c");
 /// The runtime's mail part: an SMTP client.
 const MAIL_RUNTIME: &str = include_str!("../runtime/mail.c");
 const WEBSOCKET_RUNTIME: &str = include_str!("../runtime/websocket.c");
@@ -902,6 +904,10 @@ struct Uses {
     server: bool,
     security: bool,
     mail: bool,
+    /// Metrics and traces: observe.c, in every server.
+    observe: bool,
+    /// The `metrics` module: servers count their requests.
+    metrics: bool,
     redis: bool,
     /// Images resized (`images` module): images.c with stb.
     images: bool,
@@ -953,6 +959,16 @@ impl Uses {
                 .iter()
                 .any(|name| module.get_function(name).is_some()),
             mail: module.get_function("destrier_mail_run").is_some(),
+            observe: [
+                "destrier_server_run",
+                "destrier_server_route",
+                "destrier_metrics_run",
+                "destrier_trace_span",
+                "destrier_trace_id",
+            ]
+            .iter()
+            .any(|name| module.get_function(name).is_some()),
+            metrics: module.get_function("destrier_metrics_run").is_some(),
             images: module.get_function("destrier_image_run").is_some(),
             zip: module.get_function("destrier_zip_run").is_some(),
             redis: [
@@ -992,6 +1008,8 @@ impl Uses {
             (self.server, 's'),
             (self.security, 'c'),
             (self.mail, 'm'),
+            (self.observe, 'o'),
+            (self.metrics, 'n'),
             (self.redis, 'r'),
             (self.images, 'i'),
             (self.zip, 'z'),
@@ -1012,6 +1030,8 @@ impl Uses {
             server: text.contains('s'),
             security: text.contains('c'),
             mail: text.contains('m'),
+            observe: text.contains('o'),
+            metrics: text.contains('n'),
             redis: text.contains('r'),
             images: text.contains('i'),
             zip: text.contains('z'),
@@ -1344,6 +1364,15 @@ impl RuntimeSource {
             }
         } else {
             flags.push("-DDESTRIER_MIMALLOC".into());
+        }
+        // First: the server and the `sql` module report to it.
+        if uses.observe || uses.server {
+            source.push_str("\n#include \"observe.c\"\n");
+            parts.push(("observe.c", OBSERVE_RUNTIME));
+            flags.push("-DDESTRIER_OBSERVE".into());
+        }
+        if uses.metrics {
+            flags.push("-DDESTRIER_METRICS".into());
         }
         if uses.sql {
             source.push_str("\n#include \"sql.c\"\n");
@@ -1878,6 +1907,7 @@ fn compiled_runtime(
         SERVER_RUNTIME,
         SECURITY_RUNTIME,
         MAIL_RUNTIME,
+        OBSERVE_RUNTIME,
         WEBSOCKET_RUNTIME,
         REDIS_RUNTIME,
         REDIS_TABLES_RUNTIME,
@@ -2361,9 +2391,9 @@ pub fn page_script() -> &'static str {
 
 /// The modules a page cannot use: they need files, a network server or the
 /// process (spec item: what runs in the browser).
-pub const NOT_IN_BROWSER: [&str; 13] = [
-    "files", "system", "sql", "server", "http", "security", "mail", "storage", "oauth", "log",
-    "hashing", "images", "push",
+pub const NOT_IN_BROWSER: [&str; 15] = [
+    "files", "system", "sql", "server", "http", "security", "metrics", "trace", "mail", "storage",
+    "oauth", "log", "hashing", "images", "push",
 ];
 
 /// What a page's renderer gives for one path: the head's HTML (its title,
