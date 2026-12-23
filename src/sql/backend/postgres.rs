@@ -38,7 +38,7 @@ impl Backend for Postgres {
     /// `NULL`s go, so that the index gives rows in the order's own order,
     /// read forwards or backwards, with no sort after it (spec item 162).
     fn index_key(&self, table: &Table, key: &Key) -> String {
-        let column = self.index_column(table, &key.name);
+        let column = quote(&key.name);
         let optional = table
             .columns
             .iter()

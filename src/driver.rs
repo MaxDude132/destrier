@@ -45,11 +45,9 @@ const WEPOLL_HEADER: &str = include_str!("../runtime/wepoll/wepoll.h");
 /// The runtime's part for SQL databases, added to programs that use them.
 const SQL_RUNTIME: &str = include_str!("../runtime/sql.c");
 
-/// Its MySQL and MariaDB driver, included by `sql.c`.
-const MYSQL_RUNTIME: &str = include_str!("../runtime/mysql.c");
+/// Its reader of statements, for tables kept in Redis, included by `sql.c`.
+const STATEMENTS_RUNTIME: &str = include_str!("../runtime/statements.c");
 
-/// Its MongoDB driver, included by `sql.c`.
-const MONGO_RUNTIME: &str = include_str!("../runtime/mongo.c");
 const VECTORS_RUNTIME: &str = include_str!("../runtime/vectors.c");
 
 /// The runtime's part for web servers, added to programs that serve.
@@ -1391,8 +1389,7 @@ impl RuntimeSource {
             source.push_str("\n#include \"sql.c\"\n");
             parts.extend([
                 ("sql.c", SQL_RUNTIME),
-                ("mysql.c", MYSQL_RUNTIME),
-                ("mongo.c", MONGO_RUNTIME),
+                ("statements.c", STATEMENTS_RUNTIME),
                 ("vectors.c", VECTORS_RUNTIME),
             ]);
             flags.push("-DDESTRIER_SQL".into());
@@ -1690,8 +1687,7 @@ pub fn link_program(
         // a bundled app opens no console (DESTRIER_WINDOWS_GUI).
         link.arg("-static");
         // Winsock, and the system's random numbers (Mbed TLS).
-        // DNS records for `mongodb+srv://` addresses.
-        link.args(["-lws2_32", "-lbcrypt", "-lcrypt32", "-ldnsapi"]);
+        link.args(["-lws2_32", "-lbcrypt", "-lcrypt32"]);
         if std::env::var_os("DESTRIER_WINDOWS_GUI").is_some() {
             link.arg("-mwindows");
         }
@@ -1710,7 +1706,6 @@ pub fn link_program(
         // The system checks servers' certificates (tls.c).
         link.args([
             "-ldl",
-            "-lresolv",
             "-framework",
             "Security",
             "-framework",
@@ -1741,8 +1736,7 @@ pub fn link_program(
             link.arg(section);
         }
     } else {
-        // `-lresolv`: DNS records for `mongodb+srv://` addresses.
-        link.args(["-ldl", "-lresolv"]);
+        link.arg("-ldl");
         // The system draws the characters the fonts lack (text.c).
         if cfg!(target_os = "macos") && uses.graphics {
             link.args(["-framework", "CoreFoundation"]);
@@ -1927,8 +1921,7 @@ fn compiled_runtime(
         WEPOLL_SOURCE,
         WEPOLL_HEADER,
         SQL_RUNTIME,
-        MYSQL_RUNTIME,
-        MONGO_RUNTIME,
+        STATEMENTS_RUNTIME,
         VECTORS_RUNTIME,
         SERVER_RUNTIME,
         SECURITY_RUNTIME,

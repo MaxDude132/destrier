@@ -36,7 +36,6 @@
 #include "mbedtls/pk.h"
 #include "mbedtls/pkcs5.h"
 #include "mbedtls/platform_util.h"
-#include "mbedtls/rsa.h"
 #include "mbedtls/sha1.h"
 #include "mbedtls/sha256.h"
 #include "mbedtls/ssl.h"
@@ -213,33 +212,6 @@ void destrier_md5(const unsigned char *input, size_t length, unsigned char out[1
 
 void destrier_sha1(const unsigned char *input, size_t length, unsigned char out[20]) {
     mbedtls_sha1(input, length, out);
-}
-
-// Encrypts `input` with the RSA public key in `pem` (PEM text, NUL-ended),
-// with OAEP padding and SHA-1, as MySQL's caching_sha2_password asks when
-// the password is sent with no TLS. Gives the length written into `out`
-// (room for `room` bytes), or -1.
-long destrier_rsa_oaep_encrypt(const char *pem, const unsigned char *input, size_t length,
-                               unsigned char *out, size_t room) {
-    pthread_once(&random_once, random_start);
-    if (random_ready != 0) {
-        return -1;
-    }
-    mbedtls_pk_context key;
-    mbedtls_pk_init(&key);
-    long written = -1;
-    if (mbedtls_pk_parse_public_key(&key, (const unsigned char *)pem, strlen(pem) + 1) == 0 &&
-        mbedtls_pk_get_type(&key) == MBEDTLS_PK_RSA) {
-        mbedtls_rsa_context *rsa = mbedtls_pk_rsa(key);
-        size_t size = mbedtls_rsa_get_len(rsa);
-        if (size <= room && mbedtls_rsa_set_padding(rsa, MBEDTLS_RSA_PKCS_V21, MBEDTLS_MD_SHA1) == 0 &&
-            mbedtls_rsa_rsaes_oaep_encrypt(rsa, random_bytes, NULL, NULL, 0, length, input, out) ==
-                0) {
-            written = (long)size;
-        }
-    }
-    mbedtls_pk_free(&key);
-    return written;
 }
 
 // The signature of `length` bytes of `input` with the private key `pem`

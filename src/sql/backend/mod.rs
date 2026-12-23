@@ -1,21 +1,16 @@
 //! The kinds of database, each a [`Backend`] writing its own text for the
 //! database-neutral statements of [`super::query`], for the schemas of
 //! [`super::schema`] and for the migrations of [`super::migrate`]: SQLite
-//! ([`Sqlite`]), Postgres ([`Postgres`]), MySQL and MariaDB ([`Mysql`]),
-//! MongoDB ([`Mongo`]) and Redis ([`Redis`]). A new kind of database is one
-//! more backend here, listed in [`BACKENDS`], with its driver in the runtime
-//! (`runtime/sql.c`).
+//! ([`Sqlite`]), Postgres ([`Postgres`]) and Redis ([`Redis`]). A new kind of
+//! database is one more backend here, listed in [`BACKENDS`], with its driver
+//! in the runtime (`runtime/sql.c`).
 
-mod mongo;
-mod mysql;
 mod postgres;
 mod redis;
 mod sqlite;
 
-pub use mongo::{Mongo, excluded, unsupported};
-pub use mysql::{EACH, MARIADB, MYSQL, Mysql, THEN};
 pub use postgres::Postgres;
-pub use redis::Redis;
+pub use redis::{Redis, excluded, unsupported};
 pub use sqlite::Sqlite;
 
 use super::analyze::{Kind, Operation};
@@ -34,8 +29,8 @@ pub trait Backend: Sync {
     fn driver(&self) -> &'static str;
 
     /// Whether the database runs SQL of its own: raw SQL, views and
-    /// triggers. MongoDB and Redis do not (their drivers run the
-    /// statements' SQL themselves).
+    /// triggers. Redis does not (its driver runs the statements' SQL
+    /// itself).
     fn runs_sql(&self) -> bool {
         true
     }
@@ -236,12 +231,6 @@ pub trait Backend: Sync {
                 self.value(pattern)
             )
         }
-    }
-
-    /// A vector column read as text, `[1,2.5,3]`: as SQLite keeps it and
-    /// Postgres gives it.
-    fn vector_text(&self, column: &Value) -> String {
-        self.value(column)
     }
 
     /// The distance between a vector column and a bound vector (text
@@ -472,18 +461,13 @@ pub trait Backend: Sync {
     /// first going up and last going down, as [`Backend::order`] asks for
     /// columns that may be none, the direction alone says it.
     fn index_key(&self, table: &Table, key: &Key) -> String {
-        let column = self.index_column(table, &key.name);
+        let _ = table;
+        let column = quote(&key.name);
         if key.descending {
             format!("{column} DESC")
         } else {
             column
         }
-    }
-
-    /// A column of an index, as `CREATE INDEX` names it.
-    fn index_column(&self, table: &Table, name: &str) -> String {
-        let _ = table;
-        quote(name)
     }
 
     /// A query giving the name and table of each index of these tables
@@ -548,7 +532,6 @@ pub fn value_text<B: Backend + ?Sized>(backend: &B, value: &Value) -> String {
         Value::Select(select) => format!("({})", backend.select(select)),
         Value::Excluded(name) => format!("excluded.{}", quote(name)),
         Value::Splice(index) => format!("{SPLICE_START}{index}{SPLICE_END}"),
-        Value::VectorText(column) => backend.vector_text(column),
         Value::Round(value, places) => format!("ROUND({}, {places})", backend.value(value)),
         Value::Distance {
             column,
@@ -576,34 +559,6 @@ pub fn has_vectors(schema: &Schema) -> bool {
             .iter()
             .any(|column| matches!(column.kind, Kind::Vector(_)))
     })
-}
-
-/// The distance as plain SQL over the vectors' numbers, read from their
-/// text with `JSON_TABLE`: for MySQL, whose `DISTANCE` comes only with
-/// HeatWave, and MariaDB's inner product. `column` and `vector` are JSON
-/// arrays as text.
-pub fn json_distance(column: &str, distance: Distance, vector: &str) -> String {
-    let numbers = |text: &str, alias: &str| {
-        format!(
-            "JSON_TABLE({text}, '$[*]' COLUMNS (\"destrier_v\" DOUBLE PATH '$', \"destrier_i\" FOR ORDINALITY)) AS \"{alias}\""
-        )
-    };
-    let (a, b) = (
-        "\"destrier_a\".\"destrier_v\"",
-        "\"destrier_b\".\"destrier_v\"",
-    );
-    let value = match distance {
-        Distance::Cosine => {
-            format!("1 - SUM({a} * {b}) / (SQRT(SUM({a} * {a})) * SQRT(SUM({b} * {b})))")
-        }
-        Distance::L2 => format!("SQRT(SUM(({a} - {b}) * ({a} - {b})))"),
-        Distance::InnerProduct => format!("-SUM({a} * {b})"),
-    };
-    format!(
-        "(SELECT {value} FROM {} JOIN {} ON \"destrier_a\".\"destrier_i\" = \"destrier_b\".\"destrier_i\")",
-        numbers(column, "destrier_a"),
-        numbers(vector, "destrier_b")
-    )
 }
 
 /// The spelling of a condition the backends share, as [`value_text`].
@@ -719,7 +674,7 @@ fn trigger_timing(schema: &Schema, trigger: usize) -> (&'static str, &'static st
 /// Every backend, in the order of the runtime's sections for them (the
 /// creation statements, the statements of a migration) and the order the
 /// generated code tries them.
-pub static BACKENDS: [&dyn Backend; 6] = [&Sqlite, &Postgres, &MYSQL, &MARIADB, &Mongo, &Redis];
+pub static BACKENDS: [&dyn Backend; 3] = [&Sqlite, &Postgres, &Redis];
 
 /// The backend of a driver.
 pub fn backend(driver: &str) -> Option<&'static dyn Backend> {
@@ -728,6 +683,20 @@ pub fn backend(driver: &str) -> Option<&'static dyn Backend> {
         .copied()
         .find(|backend| backend.driver() == driver)
 }
+
+/// The databases Destrier ran on once (up to 1.2), by the word that named
+/// them: the function of the `sql` module, or the start of a URL.
+pub fn removed(word: &str) -> Option<&'static str> {
+    match word {
+        "mysql" => Some("MySQL"),
+        "mariadb" => Some("MariaDB"),
+        "mongo" | "mongodb" | "mongodb+srv" => Some("MongoDB"),
+        _ => None,
+    }
+}
+
+/// What to do about a database Destrier no longer runs on.
+pub const INSTEAD: &str = "keep the database on Postgres (`postgres(url)`), SQLite (`sqlite(path)`) or Redis (`redis(url)`)";
 
 /// The names of `tables` as SQL text literals, joined by commas.
 pub fn text_list(tables: &[String]) -> String {

@@ -1228,6 +1228,19 @@ fn load_options(
                     },
                 };
                 let Some(declared) = declared else {
+                    if target.name == "sql"
+                        && let Some(title) = crate::sql::backend::removed(&name.name)
+                    {
+                        diagnostics.push(
+                            Diagnostic::error(
+                                format!("Destrier no longer runs on {title}"),
+                                name.span,
+                            )
+                            .with_label(format!("`{}` was removed", name.name))
+                            .with_help(crate::sql::backend::INSTEAD),
+                        );
+                        continue;
+                    }
                     let mut diagnostic = Diagnostic::error(
                         format!("`{}` has no `{}`", target.name, name.name),
                         name.span,

@@ -129,7 +129,7 @@ pub fn library_effects(module: &str, name: &str) -> &'static [Effect] {
         ("mail", "Mailer" | "MailSession") => &[Effect::Mail],
         ("server", "Server") => &[Effect::Network],
         ("admin", "Admin") => &[Effect::Network, Effect::Database],
-        ("sql", "connect" | "sqlite" | "postgres" | "mysql" | "mariadb") => &[Effect::Database],
+        ("sql", "connect" | "sqlite" | "postgres") => &[Effect::Database],
         ("storage", "Folder") => &[Effect::Files],
         ("storage", "Bucket") => &[Effect::Network],
         ("system", _) => &[Effect::Environment],

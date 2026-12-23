@@ -1235,7 +1235,7 @@ Build step 5 (the thread pool) needed these.
     - `src/modules.rs` resolves an import from the importing file's unit: a relative import stays in the unit's folder, an absolute one names one of the unit's packages, the library, or a file of the unit. A package file importing an effectful library declaration (`get` of `http`), or using `print` or `read_line`, is an error unless its package is allowed that effect; a package may do what each package using it allows it, within what that package may do itself. The check is on names, which is sound because every effect goes through the library or a `foreign` block (item 142, merged meanwhile), and a package with a `foreign` block needs `allow = ["foreign"]` (my reading: C code can do anything, so it is one more thing the project must allow); a connection, mailer or function handed to a package by the project is the project's to give.
     - `dst add` (git URL with optional version, or `--path`; `--name`, `--allow`), `dst remove` and `dst update` (newest version with the same first number) in `src/package_commands.rs`; each edits `destrier.toml` with its comments kept, then resolves and writes `destrier.lock`, and puts the manifest back if that fails. The language server loads programs with downloads off, reporting a package that is not downloaded yet.
     - Documented in [Packages](tools/packages.md). Tested by `tests/packages.rs`: git repositories made on the fly with version tags, adding, importing, updating and removing, minimal version selection across a package's own package, incompatible first numbers, a moved tag refused, allowed effects (direct and through a package), folder packages, name clashes, manifest errors, and no download from the language server.
-152. **MySQL and MariaDB.** SQLite and Postgres were the only databases. Asked by Maxime on 2026-12-16 to add more backends on top of item 136, in this order: MySQL/MariaDB, Redis, a vector store (pgvector), MongoDB, each built natively (no client library at run time) with its design decided one question at a time. For MySQL/MariaDB, decided by Maxime on 2026-12-16:
+152. **MySQL and MariaDB.** *(Removed on 2026-12-23, [item 347](#item-347).)* SQLite and Postgres were the only databases. Asked by Maxime on 2026-12-16 to add more backends on top of item 136, in this order: MySQL/MariaDB, Redis, a vector store (pgvector), MongoDB, each built natively (no client library at run time) with its design decided one question at a time. For MySQL/MariaDB, decided by Maxime on 2026-12-16:
     - **Two backends, `mysql` and `mariadb`**, each writing its own SQL (rejected: one backend for both that reads rows back after every insert, my pick; MariaDB only). `mysql(url)`, `mariadb(url)`, and `connect` with `mysql://` or `mariadb://`; a URL of one kind on a server of the other fails, naming the server.
     - **Text compares exactly**, as on SQLite and Postgres: tables are `utf8mb4_bin` (rejected: the servers' default collation, which ignores case and accents; a choice per column).
     - **A unique `String` column is `VARCHAR(255)`**, others `TEXT`; a longer value fails there (rejected: `TEXT` with a hidden hash key, my pick; a length limit in the language).
@@ -1278,7 +1278,7 @@ Build step 5 (the thread pool) needed these.
     - The admin edits a vector as its JSON list.
     - Tested on SQLite, Postgres 16 with pgvector 0.6, MySQL 9.7 and MariaDB 11.8 (`run/sql_vectors` with 1 and 4 threads, `DESTRIER_MYSQL_VECTOR_URL`, `DESTRIER_MARIADB_VECTOR_URL`; also in CI), migrations adding vector columns and an index on all four, and the checks in `check/sql_vector_errors` and `check/sql_distance_errors`.
 
-156. **MongoDB.** The last of the backends Maxime asked for on 2026-12-16 (item 152). Decided by Maxime on 2026-12-16, one question at a time:
+156. **MongoDB.** *(Removed on 2026-12-23, [item 347](#item-347).)* The last of the backends Maxime asked for on 2026-12-16 (item 152). Decided by Maxime on 2026-12-16, one question at a time:
     - **One more database backend**: `mongo(url)`, and `connect` with `mongodb://`, under `database` blocks with the same table functions; collections are flat (rejected: a `mongo` block of its own with typed documents, my pick; both).
     - **What a database offers depends on its backends**: the table functions everywhere; raw SQL, views and triggers only where every backend has them; `Shop.command(json)` only on a database fixed to `mongo(...)`. A `connect` database whose schema uses raw SQL, views or triggers leaves MongoDB out (its programs are unchanged; a `mongodb://` URL fails at first use, naming why); a database fixed to `mongo(...)` that uses them does not compile.
     - **`Int` ids, as on the SQL databases**: `_id` counted per collection (rejected: ObjectId as text).
@@ -2067,7 +2067,7 @@ Build step 5 (the thread pool) needed these.
     - **Left out:** the `ui` module's `App` has no gamepads (widgets are for pointers, keys and screen readers); gyroscopes, touchpads and lights on pads.
     - **Tests:** `tests/cases/run/graphics_gamepads.dst` (AppTest), `tests/graphics.rs` `a_window_hears_its_gamepads` (capture), `tests/browser.rs` `a_graphics_app_in_a_page_hears_gamepads` (fake `getGamepads`, rumble).
 
-265. **MongoDB: `mongodb+srv://` addresses and blocks that read on secondaries.** Asked by Maxime on 2026-12-21 (library holes). Reading from secondaries decided by Maxime on 2026-12-21, on a card: **read-only atomic blocks, opt-in by the URL's `readPreference`** (rejected: a per-block or per-query choice in the language). Built on 2026-12-21:
+265. **MongoDB: `mongodb+srv://` addresses and blocks that read on secondaries.** *(Removed on 2026-12-23, [item 347](#item-347).)* Asked by Maxime on 2026-12-21 (library holes). Reading from secondaries decided by Maxime on 2026-12-21, on a card: **read-only atomic blocks, opt-in by the URL's `readPreference`** (rejected: a per-block or per-query choice in the language). Built on 2026-12-21:
     - **`mongodb+srv://name/db`:** the runtime asks DNS for `_mongodb._tcp.name` (SRV: the members) and `name` (TXT: `authSource`, `replicaSet`), `res_query` on Linux and macOS (`-lresolv`), `DnsQuery_A` on Windows (`-ldnsapi`); Android and pages fail, saying so. Each member must be in the name's domain (after its first dot), so a DNS answer cannot send the program elsewhere. TLS is on unless the URL says `tls=false`; the URL's own options win over the TXT record's. The answer is kept a minute. The name takes no port and no list.
     - **`readPreference=secondary` (`secondaryPreferred`, `nearest`):** a block the compiler found only reads the database (as Postgres's `READ ONLY DEFERRABLE`, item 145) begins with `BEGIN READ ONLY`; on MongoDB it then runs on a connection to a secondary, made when first needed and kept with the primary's. MongoDB runs transactions on the primary only, so the block's reads are snapshot reads (`readConcern: snapshot`), the first at the secondary's latest time and the others `atClusterTime` that same time: one moment, as a transaction would see. Writing blocks and statements outside blocks stay on the primary. `secondary` fails a reading block when no secondary answers; the others run it on the primary and look again 30 seconds later.
     - **My readings, not asked:** `nearest` is read as `secondaryPreferred` (no latency measuring); a block on a secondary may miss what was just written on the primary (documented); vector searches stay on the primary.
@@ -2481,46 +2481,53 @@ Build step 5 (the thread pool) needed these.
 346. **`dst graph` on code the compiler writes (issue #412).** Fixed on 2026-12-23. A list with a `for` or an `if` among its items becomes code with positions of its own, past the end of every file, which the graph looked up in the file. It now shows the code they stand for.
     - **Test:** `written_spans.dst` in `tests/cases/graph`.
 
-347. **Files are copied, moved, looked at and read line by line.** Built on 2026-12-23, in `files`: `copy_file(from, to)`, `move_file(from, to)`, `file_info(path)` (its size, when it was modified, whether it is a folder), `is_folder(path)` and `read_lines(path)`.
+347. **MySQL, MariaDB and MongoDB are removed.** Asked by Maxime on 2026-12-23: he never uses them, and testing them made up much of the database tests' time. A database is on SQLite, Postgres or Redis. This undoes items [152](#item-152), [156](#item-156) and [265](#item-265), and what other items (155, 158, 160, 165, 166, 174, 179 and 180 among them) say of these three; the items stay as the record of what was decided.
+    - **Older programs are told** (my reading, not asked). Importing `mysql`, `mariadb` or `mongo` from `sql` is a compile error (`Destrier no longer runs on MySQL`) naming the databases there are, and so is an address written in the program, `connect("mysql://...")`, also after a `??`. An address known only when the program runs fails its first statement with a `SqlError` saying the same.
+    - **Gone with them:** `Shop.command(json)`, `readPreference`, `mongodb+srv://` addresses, and the DNS library programs using `sql` were linked with (`-lresolv`, `-ldnsapi`).
+    - **Redis had used MongoDB's code** to read SQL, a schema's description and the steps of a migration. The first two are now `runtime/statements.c`; a migration's steps are commands of its own (`FIELD ADD user age null`, `TABLE RENAME order purchase`), which `dst migrate` shows when a migration fails after one. What a Redis database holds is written as before, so databases made by an earlier version open unchanged.
+    - **An indexed vector column still cannot be optional**, a rule that came from MariaDB (item 155).
+    - **Tests:** `sql_removed_databases.dst` and `sql_removed_addresses.dst` in `tests/cases/check`, `removed_databases_are_named_at_run_time` in `tests/sql.rs`, and a migration failing after a change of the schema now tested on Redis in `tests/migrations.rs`.
+
+348. **Files are copied, moved, looked at and read line by line.** Built on 2026-12-23, in `files`: `copy_file(from, to)`, `move_file(from, to)`, `file_info(path)` (its size, when it was modified, whether it is a folder), `is_folder(path)` and `read_lines(path)`.
     - **Order:** a copy reads one path and writes another, a move writes both, so each keeps its place among the other effects on those files.
     - **Test:** `files_moved.dst` in `tests/cases/run`.
 
-348. **A generic class's method may have type parameters of its own.** Fixed on 2026-12-23: `Box(3).map(double)` with `fun map<R>(change: (T) -> R) -> Box<R>` said that `Never` is needed. Types given to a method's call (`box.map<String>(name)`) are still not read.
+349. **A generic class's method may have type parameters of its own.** Fixed on 2026-12-23: `Box(3).map(double)` with `fun map<R>(change: (T) -> R) -> Box<R>` said that `Never` is needed. Types given to a method's call (`box.map<String>(name)`) are still not read.
     - **Test:** `generic_methods.dst` in `tests/cases/run`.
 
-349. **List patterns, and taking a value apart.** Chosen by Maxime on 2026-12-23 ("Same patterns as match"). `[]`, `[only]`, `[first, ..rest]` and `[first, .., last]` are patterns; `Point { x, y } = point` and `[first, ..rest] = parts` bind names with them.
+350. **List patterns, and taking a value apart.** Chosen by Maxime on 2026-12-23 ("Same patterns as match"). `[]`, `[only]`, `[first, ..rest]` and `[first, .., last]` are patterns; `Point { x, y } = point` and `[first, ..rest] = parts` bind names with them.
     - **What always matches** may stand alone: a class's pattern, or `[..all]`. Another one (a list of a given length, an enum's variant) is an error saying to use `match`, since nothing would happen when it does not match.
     - **A `match` on a list** must cover every length: `[]` with `[first, ..rest]` does.
     - **Tests:** `list_patterns.dst` in `tests/cases/run` and `tests/cases/check/errors`.
 
-350. **`private` fields and methods.** Built on 2026-12-23. In a class, `private name: Type` and `private fun` mean what `private` means on a declaration: only the file that holds it sees them.
+351. **`private` fields and methods.** Built on 2026-12-23. In a class, `private name: Type` and `private fun` mean what `private` means on a declaration: only the file that holds it sees them.
     - **Creating an object** with a private field without a default is then for that file only; a private field with a default is left out elsewhere.
     - **A private member does not fit a shape**: a shape would let any file read it.
     - **Enums** have no private methods.
     - **Tests:** `private_members.dst` in `tests/cases/run` and `tests/cases/check/errors`.
 
-351. **Totals of queries, grouped without being asked.** Decided by Maxime on 2026-12-23: "Groupings should be handled automatically. We don't write low level queries in Destrier". So there is no `group_by`. Queries have `sum`, `average`, `minimum`, `maximum` and `values` (the different values of a column), and a total asked for in a loop is read for every turn at once: the per-row rewrite of [item 160](#item-160) makes one statement with `GROUP BY`.
+352. **Totals of queries, grouped without being asked.** Decided by Maxime on 2026-12-23: "Groupings should be handled automatically. We don't write low level queries in Destrier". So there is no `group_by`. Queries have `sum`, `average`, `minimum`, `maximum` and `values` (the different values of a column), and a total asked for in a loop is read for every turn at once: the per-row rewrite of [item 160](#item-160) makes one statement with `GROUP BY`.
     - **The loop** goes over rows, or over a list of Ints or Strings (`for country in Sale.values(Sale.country)! { ... }`). `count()` in such a loop no longer reads the rows it counts.
     - **Not at once:** a total after `limit` or `skip`, which is an error in a loop over rows as other queries per row are. Totals of an enum's column are refused.
     - **Without rows,** `sum` gives 0 and the others `none`.
     - **Tests:** `sql_totals.dst` in `tests/cases/run`, on SQLite, Postgres and Redis; `totals_and_inserts_of_a_loop_are_one_statement` in `tests/sql.rs`.
 
-352. **Loops that only add rows send them together.** Built on 2026-12-23 in the same spirit, instead of a function for adding many rows (`src/sql/bulk.rs`). `for name in names { User.create(name)! }` is one insert per 1000 rows.
+353. **Loops that only add rows send them together.** Built on 2026-12-23 in the same spirit, instead of a function for adding many rows (`src/sql/bulk.rs`). `for name in names { User.create(name)! }` is one insert per 1000 rows.
     - **The outcome does not change:** when a statement of many rows fails, its rows are added one by one, so the failure is the row's own and those before it stay.
     - **Only when nothing can tell:** the body works out values without effects, then adds the row; the loop goes over a list, a set, a map or a range. A generator may never end, so its rows are added as they come.
     - **Not on Redis**, nor for tables with translated columns.
     - **Tests:** `sql_insert_loops.dst` in `tests/cases/run`, on SQLite, Postgres and Redis.
 
-353. **`create_or_update`.** Built on 2026-12-23: `User.create_or_update(email, name)` takes what `create` does; the row with the same unique value gets all these values instead, those left out included (their defaults).
+354. **`create_or_update`.** Built on 2026-12-23: `User.create_or_update(email, name)` takes what `create` does; the row with the same unique value gets all these values instead, those left out included (their defaults).
     - **The unique column tells the row**, so the table must have exactly one, which is not optional. With none or several it is a compile error.
     - **Tests:** `sql_insert_loops.dst` in `tests/cases/run`, `sql_create_or_update.dst` in `tests/cases/check/errors`.
 
-354. **Raw SQL reads window functions and `WITH RECURSIVE`.** Built on 2026-12-23: `rank() OVER (...)`, `lag`, `sum(...) OVER w` with a `WINDOW` clause, `FILTER (WHERE ...)`, and `WITH RECURSIVE team(id, name) AS (...)`.
+355. **Raw SQL reads window functions and `WITH RECURSIVE`.** Built on 2026-12-23: `rank() OVER (...)`, `lag`, `sum(...) OVER w` with a `WINDOW` clause, `FILTER (WHERE ...)`, and `WITH RECURSIVE team(id, name) AS (...)`.
     - **Types:** a total over a window without a frame of its own always has a row, so it is optional only when its value is. `lag` and `lead` are optional unless given a value for a missing row.
     - **A recursive query's columns** come from its first part, and are optional when a later part may leave them so.
     - **Tests:** `sql_windows.dst` in `tests/cases/run`, on SQLite and Postgres.
 
-355. **Exact decimals.** Built on 2026-12-23: the `decimal` module's `Decimal`, whole digits (an `Int`, so any number of them) and how many are after the point.
+356. **Exact decimals.** Built on 2026-12-23: the `decimal` module's `Decimal`, whole digits (an `Int`, so any number of them) and how many are after the point.
     - **Methods rather than operators** (`price.plus(tax)`), as `Duration`, `Instant` and `BigFloat` have.
     - **Nothing rounds on its own:** `times` keeps the digits of both sides, and `divided_by` and `round` are told how many to keep, half away from zero. `round_even` is there for statistics.
     - **`decimal("19.99")`** stops the program on a text that is not a number, for numbers written in the program; `Decimal.parse` is for the others.
@@ -2528,12 +2535,12 @@ Build step 5 (the thread pool) needed these.
     - **A column** is `price: Decimal(2)`. Postgres keeps a `NUMERIC`; SQLite and Redis have only Floats, which keep 15 digits exactly, so a column holds no more on any of them, and sums and updates are put back on the column's digits. A value with too many digits after the point fails rather than being rounded unseen.
     - **Tests:** `decimal_module.dst` and `sql_decimals.dst` in `tests/cases/run`, the latter on SQLite, Postgres and Redis.
 
-356. **Numbers and money in each language.** Built on 2026-12-23 in `i18n`: `format_number`, `format_money` and `format_percent`, and the same on a catalog. They take an `Int`, a `Float` or a `Decimal`.
+357. **Numbers and money in each language.** Built on 2026-12-23 in `i18n`: `format_number`, `format_money` and `format_percent`, and the same on a catalog. They take an `Int`, a `Float` or a `Decimal`.
     - **CLDR's styles** for some 25 languages, English for the others; a program gives its own with `with_numbers`.
     - **The dollar** is `$` where it is the local one and `CA$` or `US$` elsewhere, as CLDR does.
     - **Test:** `i18n_numbers.dst` in `tests/cases/run`.
 
-357. **Time limits on any work, as library functions.** Decided by Maxime on 2026-12-23, over a new keyword: `within(Duration.of_seconds(5), work)` gives `T ! TimedOut`, and `first_of([a, b])` the result of the first to finish. Both are in the `time` module.
+358. **Time limits on any work, as library functions.** Decided by Maxime on 2026-12-23, over a new keyword: `within(Duration.of_seconds(5), work)` gives `T ! TimedOut`, and `first_of([a, b])` the result of the first to finish. Both are in the `time` module.
     - **Past the limit** no effect of the work starts any more, and one that is running finishes behind the program. The caller goes on at once.
     - **Each work runs on a thread of its own**, which takes part in the pool, so its statements overlap as they would anywhere. Effects are checked one by one (`destrier_limit_check`), only in programs that use these functions.
     - **Computing is not interrupted**, and what abandoned work held is not freed, as after a panic.
@@ -2541,30 +2548,30 @@ Build step 5 (the thread pool) needed these.
     - **A failure as a result:** `T` may itself be able to fail (`within(limit, fetch)` with `fetch: () -> Page ! HttpError`), so the two failures are apart, one `!` each.
     - **Test:** `within.dst` in `tests/cases/run`.
 
-358. **Files with a message, forms sent by programs, and CSV.** Built on 2026-12-23 after the ranked list of what was missing.
+359. **Files with a message, forms sent by programs, and CSV.** Built on 2026-12-23 after the ranked list of what was missing.
     - **Mail:** `Message.attachments`, a list of `Attachment(name, content)`; `inline = true` for a picture the HTML shows as `cid:<its name>`, so there is no second name to keep in step.
     - **HTTP:** `post_form(url, fields, files)` and `Request.form(...)`. The encoding follows from whether there are files, as in a browser.
     - **`csv`** is a module of functions on texts: `parse_rows`, `parse_records`, `to_csv`, `records_to_csv`. Cells are texts: what a column holds is for the program to say.
     - **`media_type(path)`** in `path` says a file's media type by its name, for both.
     - **Tests:** `attaches_files` in `tests/mail.rs` (read back by Python's `email`), `tests/uploads.rs`, `csv_module.dst` in `tests/cases/run`.
 
-359. **Metrics and traces.** Built on 2026-12-23.
+360. **Metrics and traces.** Built on 2026-12-23.
     - **`metrics`:** `Counter`, `Gauge` and `Histogram`, told apart by name only, in Prometheus's text format. A program answers them at a path it chooses; the server counts its requests once the module is imported.
     - **`trace`:** spans go to an OpenTelemetry collector (OTLP as JSON over HTTP), turned on and set up by the standard `OTEL_` variables alone, so no code changes between a laptop and production. Requests, `http` calls and `sql` statements are spans on their own, and `traceparent` carries the trace between services.
     - **A span follows the work**, not the thread: the parts of a block that run on other threads are in the span the block is in.
     - **Not done:** spans for Redis commands, mail and background jobs, and metrics or logs sent over OTLP.
     - **Tests:** `tests/observe.rs`, with a collector of its own, and `metrics_and_spans.dst` in `tests/cases/run`.
 
-360. **Compressed answers are middleware.** Built on 2026-12-23: `compress()` in `server`, on `gzip` and `gunzip`, new in `zip`. It is chosen by the program, not on by default, because the size of a compressed answer can tell a secret it holds (the BREACH attack).
+361. **Compressed answers are middleware.** Built on 2026-12-23: `compress()` in `server`, on `gzip` and `gunzip`, new in `zip`. It is chosen by the program, not on by default, because the size of a compressed answer can tell a secret it holds (the BREACH attack).
 
-361. **Dates, tabs, progress and charts as widgets.** Built on 2026-12-23.
+362. **Dates, tabs, progress and charts as widgets.** Built on 2026-12-23.
     - **`date_field`** is the browser's own field in a page, with its calendar and its keys; a window draws a calendar, with names and first day of the week from the app's language.
     - **`tabs`** and **`progress`** are made of the widgets there were. The app keeps which tab is shown, as for a `choice`, and to a screen reader tabs are one.
     - **`charts`** is a module of its own: columns, lines and rings made of widgets, so that text, tooltips and themes work as elsewhere. One axis, colors in a fixed order, values readable as a table.
     - **A drawing without a background** now shows the page behind it on the web, as it did in a window, and `max_width` holds for a row's growing widgets in a window, as in a page.
     - **Tests:** `ui_dates_tabs.dst` and `ui_charts.dst` in `tests/cases/run`.
 
-362. **Emoji and every script in drawn text.** Built on 2026-12-23 in `runtime/text.c`, after the ranked list of what was missing.
+363. **Emoji and every script in drawn text.** Built on 2026-12-23 in `runtime/text.c`, after the ranked list of what was missing.
     - **Written for the runtime** rather than taken from HarfBuzz, which is C++ and larger than the rest of the runtime: the bidirectional algorithm without explicit marks, GSUB, the anchors of marks in GPOS, and color glyphs (CBDT and COLR version 0).
     - **Characters the font lacks** come from the system: its font files on Linux, Windows and Android, CoreText on macOS and iOS, the browser in a page. The app carries no larger font.
     - **Plain text keeps its quick way**: only a text with such characters, or a font with ligatures, is shaped.
@@ -2572,32 +2579,32 @@ Build step 5 (the thread pool) needed these.
     - **Not done:** Indic and Southeast Asian reordering where the runtime draws them, color glyphs as gradients (COLR version 1), and text cut in styled parts (`rich_text`) mixing directions across its parts.
     - **Tests:** `graphics_text_ways.dst` in `tests/cases/run`, `emoji_and_arabic_come_from_the_system` in `tests/graphics.rs`.
 
-363. **Models move, and surfaces have normal maps.** Built on 2026-12-23 after the ranked list of what was missing.
+364. **Models move, and surfaces have normal maps.** Built on 2026-12-23 after the ranked list of what was missing.
     - **`model(..., seconds, animation, loops)`:** the app says how long the model has been in an animation, from its own state; the runtime keeps no clock, so a scene is still a value and a test can ask for any moment. Without `seconds` a model is at rest, as before.
     - **`model_animations(file)`** lists names and lengths.
     - **What moves:** nodes, skins (four joints a vertex) and morph targets, with steps, straight and cubic keys. Two animations are not blended.
     - **`Material(normal_map = ...)`**, and a glTF material's own: the map is packed under the texture in the atlas, and the shader finds which way the image runs from how it changes between pixels, so no vertex grew.
     - **Tests:** `graphics_moving_models.dst` in `tests/cases/run`, `models_move_and_have_bumps` in `tests/graphics.rs`.
 
-364. **The debugger opens values and breakpoints take conditions** Built on 2026-12-23 after the ranked list of what was missing.
+365. **The debugger opens values and breakpoints take conditions** Built on 2026-12-23 after the ranked list of what was missing.
     - **What a stop sends** is a tree of values, not one text each: 8 levels, 100 items of a collection, 5,000 values at most.
     - **Conditions, hit counts, log messages and watches** are small expressions, written as Destrier writes them and worked out by the debugger from that tree. They never call the program's code, so watching cannot change what the program does.
     - **Not done:** the bindings of outer frames, setting values, attaching.
     - **Tests:** `breakpoints_take_conditions_and_values_open` in `tests/probes.rs`.
 
-365. **Benchmarks are functions marked `@benchmark`** Built on 2026-12-23.
+366. **Benchmarks are functions marked `@benchmark`** Built on 2026-12-23.
     - **Found and run as tests are**, by `dst bench`: each in its own process, one at a time, optimized as by `dst build`.
     - **Setup:** a benchmark that gives a function measures that function; what comes before it runs once.
     - **`--save` and `--compare`** keep results in a JSON file and say what changed beyond what the samples vary by.
     - **Tests:** `benchmarks_are_measured_and_compared` in `tests/tooling.rs`.
 
-366. **`dst new`, `dst docs` and `dst repl`** Built on 2026-12-23.
+367. **`dst new`, `dst docs` and `dst repl`** Built on 2026-12-23.
     - **`dst new`** makes a folder from one of three templates (`program`, `server`, `app`), each with a test, and never writes in a folder that is there.
     - **`dst docs`** reads the comments right above public declarations; there is no comment syntax of its own. It writes plain pages that need no other file.
     - **`dst repl`** compiles the whole session at each entry, with the same compiler, so that it behaves as a file does. The bindings kept run again; other statements run once. Naming something again replaces it, and an unhandled failure is shown rather than refused: only there.
     - **Tests:** `tests/tooling.rs`.
 
-367. **Connections and packets: the `network` module** Built on 2026-12-23 after the ranked list of what was missing.
+368. **Connections and packets: the `network` module** Built on 2026-12-23 after the ranked list of what was missing.
     - **`Connection`, `Listener`, `PacketSocket`** on the systems' own sockets, with the bundled TLS for connecting. A listener does not speak TLS.
     - **`serve(answer)`** gives each connection a thread and closes it after; a panic ends that connection only.
     - **One target for all of it**, so everything happens in the order written: the compiler cannot tell which send a receive answers. Unlike a running HTTP request, what waits here does stop when a `within` around it is over.
@@ -2605,7 +2612,7 @@ Build step 5 (the thread pool) needed these.
     - **Not done:** Unix sockets, multicast, and TLS on a listener.
     - **Tests:** `network_sockets.dst` in `tests/cases/run`.
 
-368. **Pages without a network, and notifications to pages** Built on 2026-12-23 after the ranked list of what was missing.
+369. **Pages without a network, and notifications to pages** Built on 2026-12-23 after the ranked list of what was missing.
     - **`[web] offline = true`** in destrier.toml rather than an argument of `App`: it is about how the page is served, and the same program may be an app elsewhere. It keeps the page's files and the pages seen, and makes the page installable.
     - **What `fetch` got is not kept:** the program knows what may be old, the worker does not.
     - **Web push** is in `push` beside Apple's and Google's, with the same `Notification`, `ask_push` and `on_push`. The page passes the server's public key itself (`web_key`).
@@ -2613,21 +2620,21 @@ Build step 5 (the thread pool) needed these.
     - **Not tested:** a subscription with a real push service, which needs a browser signed in to one.
     - **Tests:** `a_page_is_kept_for_offline` in `tests/browser.rs`, `notifications_go_to_browsers` in `tests/push.rs`.
 
-369. **The microphone** Built on 2026-12-23 after the ranked list of what was missing.
+370. **The microphone** Built on 2026-12-23 after the ranked list of what was missing.
     - **`record(done)` until `stop_recording()`** for apps and pages, answered once with the whole recording; `sound.record(length)` for programs, which wait.
     - **Always a WAV file** (one channel, 16 bits, 44,100 a second), as `play` reads it on every platform; browsers' own formats differ and are decoded first.
     - **`microphone_reason` in `[bundle]`** gives the sentence iOS and macOS show and Android's permission; without it the app does not ask.
     - **Left out:** the level while recording, choosing the microphone, hearing it piece by piece.
     - **Tests:** `an_app_and_a_program_record_the_microphone` in `tests/graphics.rs`, `a_widgets_page_hears_the_microphone` in `tests/browser.rs`, `tests/cases/run/graphics_device.dst`. Recording with SDL3's own test devices and with Chromium's was checked by hand; a phone's microphone was not.
 
-370. **An app's menu bar** Built on 2026-12-23 after the ranked list of what was missing.
+371. **An app's menu bar** Built on 2026-12-23 after the ranked list of what was missing.
     - **`App.menus` is a function giving the `menu` widgets there already were**, rather than a second kind of menu: what is learned for one holds for the other, and the bar can be drawn wherever the system has none.
     - **The system's own bar on a Mac only.** On Windows and Linux the bar is drawn in the window, in the app's theme, as most apps there do now.
     - **`menu_item(shortcut = Key.Letter("s"), shift = true)`** works while its menu is closed, in any menu; `checked` ticks an item.
     - **Left out:** a menu under an icon beside the system's clock (tray), and changing the app's own menu on a Mac (About, Hide, Quit).
     - **Tests:** `tests/cases/run/ui_menus.dst`, `an_apps_menus_are_in_the_systems_menu_bar` in `tests/graphics.rs`, `a_pages_menu_shortcuts_click_their_items` in `tests/browser.rs`. The Mac's own bar was not looked at: no test here runs on one with a screen.
 
-371. **Apps that update themselves (`updates`)** The last of the missing platform features (my calls, easily changed):
+372. **Apps that update themselves (`updates`)** The last of the missing platform features (my calls, easily changed):
     - **`[update]` in destrier.toml** holds `url`, a folder of files on the developer's site, and `key`, the public key updates are signed for. `dst bundle` writes them into the app with its version and platform, as `update.json` (beside the program, or in `Contents/Resources` on macOS). A program outside such a bundle has no updates.
     - **In the app:** `check() -> Update? ! UpdateError`, `install(update)` and `restart()`, plain functions an app gives to `work`. No window of ours: the app says it in its own words. Nothing is checked unless the app asks. `quit()`, which only `graphics` had, is now a command of `ui` too, so that a widgets app can end and start again.
     - **Trust is the signature, not the site:** `<platform>.json` holds the newest version, its archive's name and SHA-256 as one text, signed with ES256 (the keys web push uses, so no new dependency). A version that is not newer is never offered, so a site cannot hand out an old signed one. Names that lead outside the app (`..`, absolute, `\\`, `:`) are refused.

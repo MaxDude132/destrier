@@ -2,7 +2,7 @@
 //! case, as on Postgres, and give `lower` the runtime's Unicode lowercase,
 //! so the shared spelling of statements holds.
 
-use super::{Backend, THEN, trigger_body, trigger_timing};
+use super::{Backend, trigger_body, trigger_timing};
 use crate::sql::analyze::Kind;
 use crate::sql::migrate::{Change, Followed, Link, schema_table, sql_column};
 use crate::sql::query::{Conflict, Rows, Value};
@@ -10,6 +10,10 @@ use crate::sql::schema::{self, Schema, quote};
 use std::fmt::Write;
 
 pub struct Sqlite;
+
+/// Separates an insert from the select the runtime runs after it, whose
+/// row is the result (`RETURNING`).
+const THEN: char = '\u{1d}';
 
 impl Backend for Sqlite {
     fn indexes_query(&self, tables: &[String]) -> String {

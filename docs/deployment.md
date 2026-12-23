@@ -233,7 +233,7 @@ So the program must receive the signal, and be given more than 10 seconds before
 
 A deploy that changes a database's schema brings [migrations](library/sql.md#migrations) with it, and they must run before the new code uses the database. Migrations are compiled into the program, so the image needs no migration files. There are two ways to run them.
 
-**`migrate on open`** in the `database` block makes the program apply its pending migrations itself, before its first statement runs, so a new version migrates as it starts. Nothing else is needed, which suits a single instance and SQLite. With several instances on Postgres, MySQL or MariaDB, a lock makes the instances that start together take turns, and each later one finds nothing left to do. While a migration runs, the new instance is not yet listening, so its health check fails until it is done; give a long migration a long `start-period`.
+**`migrate on open`** in the `database` block makes the program apply its pending migrations itself, before its first statement runs, so a new version migrates as it starts. Nothing else is needed, which suits a single instance and SQLite. With several instances on Postgres, a lock makes the instances that start together take turns, and each later one finds nothing left to do. While a migration runs, the new instance is not yet listening, so its health check fails until it is done; give a long migration a long `start-period`.
 
 **`dst migrate`** as a step of the deploy, before the new version starts, keeps migrations out of the app's start, so a failed migration stops the deploy instead of an instance. It needs `dst` and a C compiler, which the build stage of the Dockerfile has:
 

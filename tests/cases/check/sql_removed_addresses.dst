@@ -1,0 +1,21 @@
+// A `connect` address of a database Destrier no longer runs on.
+from sql import connect
+from system import environment
+
+database Shop on connect("mongodb://localhost/shop") {
+    table Item {
+        name: String
+    }
+}
+
+database Stock on connect(environment("STOCK") ?? "mariadb://localhost/stock") {
+    table Shelf {
+        name: String
+    }
+}
+
+database Kept on connect(environment("KEPT") ?? "sqlite::memory:") {
+    table Thing {
+        name: String
+    }
+}

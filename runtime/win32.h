@@ -75,7 +75,7 @@ static inline char *dlerror(void) {
 typedef void *sigjmp_buf[5];
 #define sigsetjmp(buffer, save) __builtin_setjmp(buffer)
 #define siglongjmp(buffer, value) __builtin_longjmp(buffer, 1)
-// The same for the parsers' failures (Mongo, Redis tables): MinGW's
+// The same for the parsers' failures (statements.c, redis_tables.c): MinGW's
 // setjmp/longjmp unwind the frames between through Windows' unwinder, which
 // fails (0xC00000FF) on the stacks Destrier runs code on. Names of their
 // own, as a later <setjmp.h> may define `setjmp` again.

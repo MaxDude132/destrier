@@ -837,7 +837,7 @@ fn vector_column(
                 Diagnostic::error("an indexed vector column cannot be optional", *span)
                     .with_label("an index")
                     .with_help(
-                        "MariaDB indexes only vectors every row has: drop the `?` or the index",
+                        "an index holds only the rows that have a vector: drop the `?` or the index",
                     ),
             );
             None
@@ -1512,7 +1512,7 @@ pub mod sections {
     }
 
     /// The vector columns with an index, for the backends whose index the
-    /// running program keeps (SQLite, MongoDB, Redis).
+    /// running program keeps (SQLite, Redis).
     pub fn vectors() -> usize {
         6 * BACKENDS.len() + 2
     }

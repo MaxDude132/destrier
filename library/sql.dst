@@ -1,5 +1,5 @@
-// SQL databases: SQLite, Postgres, MySQL and MariaDB, all built into the
-// runtime.
+// SQL databases: SQLite and Postgres, both built into the runtime, and
+// tables kept in Redis.
 //
 // A database is declared with its schema and where it lives:
 //
@@ -19,8 +19,7 @@
 from decimal import Decimal
 from json import parse, to_json
 // Date and Instant columns are stored as text in SQLite, as DATE and
-// TIMESTAMPTZ in Postgres, as DATE and DATETIME(6) (in UTC) in MySQL and
-// MariaDB.
+// TIMESTAMPTZ in Postgres.
 from time import Date, DateTime, Instant, TimeError, Zone
 from uuid import Uuid
 
@@ -34,8 +33,7 @@ class SqlError {
     }
 }
 
-// Where a database lives: made by `sqlite`, `postgres`, `mysql`, `mariadb`
-// or `connect`.
+// Where a database lives: made by `sqlite`, `postgres` or `connect`.
 class Location {
     driver: String
     address: String
@@ -53,48 +51,18 @@ fun postgres(url: String) -> Location {
     Location("postgres", url)
 }
 
-// A MySQL database (8.0 or later), by its URL:
-// `mysql://user:password@host:3306/name?ssl-mode=REQUIRED`.
-fun mysql(url: String) -> Location {
-    Location("mysql", url)
-}
-
-// A MariaDB database (10.6 or later), by its URL:
-// `mariadb://user:password@host:3306/name?ssl-mode=REQUIRED`.
-fun mariadb(url: String) -> Location {
-    Location("mariadb", url)
-}
-
-// A MongoDB database (6.0 or later, run as a replica set so writes can be
-// grouped in transactions), by its URL:
-// `mongodb://user:password@host:27017/name?tls=true`. Tables are
-// collections; raw SQL, views and triggers are not available on it.
-fun mongo(url: String) -> Location {
-    Location("mongo", url)
-}
-
 // A database of any kind, by a URL whose start chooses it, so one program
 // can use SQLite in one place and Postgres in another:
 //
 //     database Shop on connect(environment("SHOP_DATABASE") ?? "sqlite:shop.db") { ... }
 //
 // `sqlite:path` (also `sqlite:///absolute/path`, and `sqlite::memory:`),
-// `postgres://...` (also `postgresql://...`), `mysql://...`,
-// `mariadb://...`, `mongodb://...` or `redis://...` (also `rediss://...`;
-// MongoDB and Redis are left out when the schema uses raw SQL, views or
+// `postgres://...` (also `postgresql://...`) or `redis://...` (also
+// `rediss://...`; Redis is left out when the schema uses raw SQL, views or
 // triggers). Any other URL fails every statement with a `SqlError`.
 fun connect(url: String) -> Location {
     if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         return Location("postgres", url)
-    }
-    if url.starts_with("mysql://") {
-        return Location("mysql", url)
-    }
-    if url.starts_with("mariadb://") {
-        return Location("mariadb", url)
-    }
-    if url.starts_with("mongodb://") {
-        return Location("mongo", url)
     }
     if url.starts_with("redis://") || url.starts_with("rediss://") {
         return Location("redis", url)
@@ -393,7 +361,7 @@ class Rows {
         self.optional_vector(row, column)! ?? fail self.failure(row, column, "a vector")
     }
 
-    // A vector as its text, `[1,2.5,3]` (MySQL writes `1.00000e+00`).
+    // A vector as its text, `[1,2.5,3]`.
     fun optional_vector(row: Int, column: Int) -> List<Float>? ! SqlError {
         text = self.optional_string(row, column)!
         text? {
@@ -502,8 +470,7 @@ fun encode_optional_uuid(value: Uuid?) -> String {
     value ? encode_uuid(value) : "n"
 }
 
-// A vector as its text, `[1,2.5,3]`, tagged `v`: MySQL and MariaDB are
-// given it as their binary form by the runtime.
+// A vector as its text, `[1,2.5,3]`, tagged `v`.
 fun encode_vector(value: List<Float>) -> String {
     "v[" + value.map(number_text).join(",") + "]"
 }

@@ -53,9 +53,6 @@ pub enum Value {
     /// Text the running program puts here, given as Destrier where the
     /// statement is written (see `Generator::statement`).
     Splice(usize),
-    /// A vector column read as text, `[1,2.5,3]`, whatever the database
-    /// keeps it as.
-    VectorText(Box<Value>),
     /// A number rounded to that many digits after the point.
     Round(Box<Value>, u32),
     /// The distance between a vector column and a bound vector.
@@ -193,8 +190,7 @@ pub enum Condition {
         negated: bool,
     },
     /// The value is one of the rows of a select given as text (a splice),
-    /// in the statement that changes the table it reads (MySQL reads it
-    /// into a table of its own first).
+    /// in the statement that changes the table it reads.
     InRows {
         value: Value,
         rows: Value,

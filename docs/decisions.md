@@ -140,10 +140,10 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Tests: `@test` on a function, a soft built-in `expect(condition)` showing both sides of a comparison, `dst test` finding tests in every `.dst` file and running each in its own process, in parallel, with fresh databases of the declared kind; no fixture system | 2026-12-16 | [item 148](spec-questions.md#item-148) |
 | Logging: named `Logger` objects (`name`, `fields`, `level`, `format`, `output`) with `debug`/`info`/`warning`/`error`; text on a terminal, JSON lines otherwise; standard output by default (standard error or a file by parameter); held like `print` in atomic blocks; `DESTRIER_LOG_LEVEL`/`DESTRIER_LOG_FORMAT` as defaults the code overrides; the server's request lines through `Server(logger = ...)`, on by default | 2026-12-16 | [item 149](spec-questions.md#item-149) |
 | Background jobs `@app.job(retries = 3)` queued with `job.later(...)`/`job.after(delay, ...)` once the handler succeeds; kept in memory or in `Server(jobs = Shop)`'s tables; schedules as typed values `@app.schedule(Every(minutes = 5))`, `Daily`, `Weekly`, `Monthly`; failed runs undone and retried with backoff, then kept as failed | 2026-12-16 | [item 150](spec-questions.md#item-150) |
-| MySQL and MariaDB: `mysql(url)` and `mariadb(url)` backends (or `connect` with `mysql://`, `mariadb://`), each writing its own SQL, spoken natively; tables `utf8mb4_bin` so text compares exactly; blocks `SERIALIZABLE`, a deadlock running them again | 2026-12-16 | [item 152](spec-questions.md#item-152) |
+| (Removed on 2026-12-23, [item 347](spec-questions.md#item-347)) MySQL and MariaDB: `mysql(url)` and `mariadb(url)` backends (or `connect` with `mysql://`, `mariadb://`), each writing its own SQL, spoken natively; tables `utf8mb4_bin` so text compares exactly; blocks `SERIALIZABLE`, a deadlock running them again | 2026-12-16 | [item 152](spec-questions.md#item-152) |
 | Effects wait for every earlier statement of their block holding a `return` or `fail` written out (a guard clause), whatever their target; `!` and `?` keep item 44's rule (issue #143) | 2026-12-16 | [item 153](spec-questions.md#item-153) |
-| Vector columns: `embedding: Vector(1536) (index)` with each database's own vectors (pgvector, MariaDB 11.7 and MySQL 9 `VECTOR`, exact on SQLite; newer servers only for a schema with vectors); `order_by(Doc.embedding.distance(v))`, `l2_distance`, `inner_product`, distances compared in conditions; MySQL measures in plain SQL; approximate indexes only when asked (on SQLite, MongoDB and Redis an HNSW graph the program keeps, [item 179](spec-questions.md#item-179)) | 2026-12-16 | [item 155](spec-questions.md#item-155) |
-| MongoDB: one more backend (`mongo(url)`, `connect` with `mongodb://`) with the same table functions; raw SQL, views and triggers only where every backend has them, `Shop.command(json)` only on `mongo(...)`; `Int` ids; real transactions on a replica set; `$jsonSchema` validators and unique indexes, with migrations | 2026-12-16 | [item 156](spec-questions.md#item-156) |
+| Vector columns: `embedding: Vector(1536) (index)` with each database's own vectors (pgvector on Postgres, exact on SQLite and Redis); `order_by(Doc.embedding.distance(v))`, `l2_distance`, `inner_product`, distances compared in conditions; approximate indexes only when asked (on SQLite and Redis an HNSW graph the program keeps, [item 179](spec-questions.md#item-179)) | 2026-12-16 | [item 155](spec-questions.md#item-155) |
+| (Removed on 2026-12-23, [item 347](spec-questions.md#item-347)) MongoDB: one more backend (`mongo(url)`, `connect` with `mongodb://`) with the same table functions; raw SQL, views and triggers only where every backend has them, `Shop.command(json)` only on `mongo(...)`; `Int` ids; real transactions on a replica set; `$jsonSchema` validators and unique indexes, with migrations | 2026-12-16 | [item 156](spec-questions.md#item-156) |
 | Redis: `database Cache on redis(url) { table Visit {...}  list Inbox(user: Int): Message }` holds tables (the functions of every backend; filters narrowed by a set of ids per column value) and typed keys (value, counter, list, set, hash, channel; parameters make families, `Inbox(5)` is `Inbox:5`), values as JSON, `run(words)` for any command; channel handlers `@Cache.on(News)` and `listen()` loops; writes held until an atomic group commits (`MULTI`/`EXEC`, read keys watched, a clash reruns); `store X: T on redis(url)` keeps a store in Redis | 2026-12-16 | [item 157](spec-questions.md#item-157) |
 | Graphics: `App(state, draw, update, on_frame = ...)` in the Elm style of pages; `draw` gives a scene of 2D shapes with 3D views among them (`scene3d { cube() }`); WebGPU everywhere (wgpu-native and SDL3 loaded at start on the desktop, `navigator.gpu` in a page), WebGL2 fallback later; scenes now, widgets later; `sound` a module of its own | 2026-12-18 | [item 178](spec-questions.md#item-178) |
 | Graphics stage 2: outlines, rounded corners, concave polygons, lines, sprites and sprite sheets from `asset("x.png")` (read at build time, embedded on desktop and web), an image atlas; planes, meshes, materials (specular, emissive, textures), suns and lamps lit per pixel on the GPU; `scene_text` for tests | 2026-12-19 | [item 183](spec-questions.md#item-183) |
@@ -232,30 +232,31 @@ Every design decision, newest areas last, with the date it was made and a link t
 | A list, map or set in a field that is not read again is added to in place | 2026-12-23 | [item 344](spec-questions.md#item-344) |
 | Type arguments and type parameters may end with a comma | 2026-12-23 | [item 345](spec-questions.md#item-345) |
 | `dst graph` shows the code that compiler-written code stands for | 2026-12-23 | [item 346](spec-questions.md#item-346) |
-| `files` copies, moves, describes and reads files line by line | 2026-12-23 | [item 347](spec-questions.md#item-347) |
-| Methods of generic classes have type parameters of their own | 2026-12-23 | [item 348](spec-questions.md#item-348) |
-| List patterns (`[first, ..rest]`), and `Point { x, y } = point` with the patterns of `match` | 2026-12-23 | [item 349](spec-questions.md#item-349) |
-| `private` on a class's fields and methods keeps them to their file | 2026-12-23 | [item 350](spec-questions.md#item-350) |
-| Queries have `sum`, `average`, `minimum`, `maximum` and `values`; the compiler groups them, there is no `group_by` | 2026-12-23 | [item 351](spec-questions.md#item-351) |
-| A `for` loop that only creates rows inserts them together | 2026-12-23 | [item 352](spec-questions.md#item-352) |
-| `Table.create_or_update(...)` finds the row by the table's only unique column | 2026-12-23 | [item 353](spec-questions.md#item-353) |
-| Raw SQL takes window functions and `WITH RECURSIVE` | 2026-12-23 | [item 354](spec-questions.md#item-354) |
-| `Decimal` for exact amounts, text in JSON, and `price: Decimal(2)` in databases | 2026-12-23 | [item 355](spec-questions.md#item-355) |
-| `format_number`, `format_money` and `format_percent` write numbers as each language does | 2026-12-23 | [item 356](spec-questions.md#item-356) |
-| `within(limit, work)` and `first_of(works)` put a time limit on any work | 2026-12-23 | [item 357](spec-questions.md#item-357) |
-| Mail attachments, `post_form` for forms with files, and the `csv` module | 2026-12-23 | [item 358](spec-questions.md#item-358) |
-| The server counts its requests once `metrics` is imported; traces are turned on by the standard `OTEL_` variables | 2026-12-23 | [item 359](spec-questions.md#item-359) |
-| Route answers are compressed by `compress()`, middleware the program chooses | 2026-12-23 | [item 360](spec-questions.md#item-360) |
-| Dates, tabs and progress bars are widgets of `ui`; charts are a module of widgets, `charts` | 2026-12-23 | [item 361](spec-questions.md#item-361) |
-| Drawn text has emoji and right-to-left scripts, with characters its font lacks from the system | 2026-12-23 | [item 362](spec-questions.md#item-362) |
-| 3D models are drawn at a moment of their animations, given by the app; `Material(normal_map = ...)` | 2026-12-23 | [item 363](spec-questions.md#item-363) |
-| The debugger works out conditions and watches itself, from the values the program sends, and never calls the program's code | 2026-12-23 | [item 364](spec-questions.md#item-364) |
-| A `@benchmark` function is measured by `dst bench`; when it gives a function, that one is measured and the rest is its setup | 2026-12-23 | [item 365](spec-questions.md#item-365) |
-| The REPL compiles the session as one program at each entry: bindings run again, other statements once | 2026-12-23 | [item 366](spec-questions.md#item-366) |
-| `network` listens on this machine's own address unless told otherwise, and all its operations keep the order written | 2026-12-23 | [item 367](spec-questions.md#item-367) |
-| `[web] offline = true` keeps a page's own files and the pages seen, never what `fetch` got | 2026-12-23 | [item 368](spec-questions.md#item-368) |
-| `record(done)` hears the microphone until `stop_recording()`; `sound.record(length)` waits, for programs | 2026-12-23 | [item 369](spec-questions.md#item-369) |
-| `App(menus = ...)` is a function to `menu` widgets: the system's bar on a Mac, drawn elsewhere; items take a `shortcut` | 2026-12-23 | [item 370](spec-questions.md#item-370) |
-| `updates`: an app checks, installs and restarts its newer version, signed with ES256; `[update]` in destrier.toml, `pack` for the site | 2026-12-23 | [item 371](spec-questions.md#item-371) |
+| MySQL, MariaDB and MongoDB are gone from the language: databases are SQLite, Postgres and Redis; importing `mysql`, `mariadb` or `mongo`, or a `mysql://`, `mariadb://` or `mongodb://` address, is a compile error saying so | 2026-12-23 | [item 347](spec-questions.md#item-347) |
+| `files` copies, moves, describes and reads files line by line | 2026-12-23 | [item 348](spec-questions.md#item-348) |
+| Methods of generic classes have type parameters of their own | 2026-12-23 | [item 349](spec-questions.md#item-349) |
+| List patterns (`[first, ..rest]`), and `Point { x, y } = point` with the patterns of `match` | 2026-12-23 | [item 350](spec-questions.md#item-350) |
+| `private` on a class's fields and methods keeps them to their file | 2026-12-23 | [item 351](spec-questions.md#item-351) |
+| Queries have `sum`, `average`, `minimum`, `maximum` and `values`; the compiler groups them, there is no `group_by` | 2026-12-23 | [item 352](spec-questions.md#item-352) |
+| A `for` loop that only creates rows inserts them together | 2026-12-23 | [item 353](spec-questions.md#item-353) |
+| `Table.create_or_update(...)` finds the row by the table's only unique column | 2026-12-23 | [item 354](spec-questions.md#item-354) |
+| Raw SQL takes window functions and `WITH RECURSIVE` | 2026-12-23 | [item 355](spec-questions.md#item-355) |
+| `Decimal` for exact amounts, text in JSON, and `price: Decimal(2)` in databases | 2026-12-23 | [item 356](spec-questions.md#item-356) |
+| `format_number`, `format_money` and `format_percent` write numbers as each language does | 2026-12-23 | [item 357](spec-questions.md#item-357) |
+| `within(limit, work)` and `first_of(works)` put a time limit on any work | 2026-12-23 | [item 358](spec-questions.md#item-358) |
+| Mail attachments, `post_form` for forms with files, and the `csv` module | 2026-12-23 | [item 359](spec-questions.md#item-359) |
+| The server counts its requests once `metrics` is imported; traces are turned on by the standard `OTEL_` variables | 2026-12-23 | [item 360](spec-questions.md#item-360) |
+| Route answers are compressed by `compress()`, middleware the program chooses | 2026-12-23 | [item 361](spec-questions.md#item-361) |
+| Dates, tabs and progress bars are widgets of `ui`; charts are a module of widgets, `charts` | 2026-12-23 | [item 362](spec-questions.md#item-362) |
+| Drawn text has emoji and right-to-left scripts, with characters its font lacks from the system | 2026-12-23 | [item 363](spec-questions.md#item-363) |
+| 3D models are drawn at a moment of their animations, given by the app; `Material(normal_map = ...)` | 2026-12-23 | [item 364](spec-questions.md#item-364) |
+| The debugger works out conditions and watches itself, from the values the program sends, and never calls the program's code | 2026-12-23 | [item 365](spec-questions.md#item-365) |
+| A `@benchmark` function is measured by `dst bench`; when it gives a function, that one is measured and the rest is its setup | 2026-12-23 | [item 366](spec-questions.md#item-366) |
+| The REPL compiles the session as one program at each entry: bindings run again, other statements once | 2026-12-23 | [item 367](spec-questions.md#item-367) |
+| `network` listens on this machine's own address unless told otherwise, and all its operations keep the order written | 2026-12-23 | [item 368](spec-questions.md#item-368) |
+| `[web] offline = true` keeps a page's own files and the pages seen, never what `fetch` got | 2026-12-23 | [item 369](spec-questions.md#item-369) |
+| `record(done)` hears the microphone until `stop_recording()`; `sound.record(length)` waits, for programs | 2026-12-23 | [item 370](spec-questions.md#item-370) |
+| `App(menus = ...)` is a function to `menu` widgets: the system's bar on a Mac, drawn elsewhere; items take a `shortcut` | 2026-12-23 | [item 371](spec-questions.md#item-371) |
+| `updates`: an app checks, installs and restarts its newer version, signed with ES256; `[update]` in destrier.toml, `pack` for the site | 2026-12-23 | [item 372](spec-questions.md#item-372) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

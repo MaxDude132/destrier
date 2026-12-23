@@ -268,35 +268,15 @@ fn search_ignores_case() {
         "djan 1\nDjan 1\nDJANGO 1\néco 1\nÉCO 1\nélan 1\n0% 1\n5_ 0\nx 0\njump 1\nchoices 1\n";
     let work = work("search-case");
     // Each server's run starts from an empty database (Postgres: what the
-    // user owns dropped; MySQL, MariaDB: the database made again; MongoDB:
-    // the database dropped; Redis: emptied).
+    // user owns dropped; Redis: emptied).
     let mut runs = vec![("sqlite", blog(":memory:", SEARCH), None)];
     for (variable, kind) in [
         ("DESTRIER_POSTGRES_URL", "postgres"),
-        ("DESTRIER_MYSQL_URL", "mysql"),
-        ("DESTRIER_MARIADB_URL", "mariadb"),
-        ("DESTRIER_MONGO_URL", "mongo"),
         ("DESTRIER_REDIS_URL", "redis"),
     ] {
         let Ok(url) = std::env::var(variable) else {
             eprintln!("skipped {kind}: set {variable} to test it");
             continue;
-        };
-        let emptying = if kind == "postgres" {
-            "Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n".to_string()
-        } else if kind == "mongo" {
-            "Reset.command(\"\\{\\\"dropDatabase\\\": 1}\")!\n".to_string()
-        } else {
-            let name = url
-                .rsplit('/')
-                .next()
-                .and_then(|last| last.split('?').next())
-                .unwrap()
-                .to_string();
-            format!(
-                "Reset.execute(\"DROP DATABASE IF EXISTS `{name}`\", tables = [])!\n\
-                 Reset.execute(\"CREATE DATABASE `{name}`\", tables = [])!\n"
-            )
         };
         let import = if kind == "redis" {
             "from redis import redis\nfrom sql import".to_string()
@@ -310,7 +290,8 @@ fn search_ignores_case() {
             )
         } else {
             format!(
-                "from sql import {kind}, SqlError\n\ndatabase Reset on {kind}({url:?}) {{\n}}\n\n{emptying}"
+                "from sql import {kind}, SqlError\n\ndatabase Reset on {kind}({url:?}) {{\n}}\n\n\
+                 Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n"
             )
         };
         let source = blog(":memory:", SEARCH)
