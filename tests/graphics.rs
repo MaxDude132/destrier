@@ -819,7 +819,7 @@ App(0, view, update, menus = menus).start()
 
 #[test]
 fn a_widgets_app_ends_when_it_quits() {
-    // It would draw for hours: `quit` is what ends it.
+    // It would draw for hours, and stop with a panic: `quit` ends it first.
     let work = work("quits");
     std::fs::write(
         work.join("quits.dst"),
@@ -827,6 +827,7 @@ fn a_widgets_app_ends_when_it_quits() {
 
 enum Msg {
     Done
+    StillHere
 }
 
 fun view(count: Int) -> Ui<Msg> {
@@ -834,18 +835,18 @@ fun view(count: Int) -> Ui<Msg> {
 }
 
 fun update(count: Int, message: Msg) -> Step<Int, Msg> {
-    Step(count, [quit()])
+    match message {
+        Msg.Done => Step(count, [quit()])
+        Msg.StillHere => panic("the app did not quit")
+    }
 }
 
-App(0, view, update, run = [after(50, Msg.Done)]).start()
+App(0, view, update, run = [after(50, Msg.Done), after(20000, Msg.StillHere)]).start()
 print("ended")
 "##,
     )
     .unwrap();
-    let start = std::time::Instant::now();
-    if capture_with(&work, "quits.dst", 1_000_000, &[]).is_some() {
-        assert!(start.elapsed().as_secs() < 60);
-    }
+    capture_with(&work, "quits.dst", 1_000_000, &[]);
 }
 
 #[test]
