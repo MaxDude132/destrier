@@ -3391,6 +3391,15 @@ int64_t destrier_atomic_end(int64_t succeeded, int64_t tries) {
         atomic_retrying = true;
         return 1;
     }
+    // A write or a statement of the group met a conflict, and the group let
+    // that failure go: what it did is not whole, so it runs again as well.
+    if (outermost && atomic_conflict && again_allowed) {
+        destrier_atomic_abort();
+        atomic_conflict = false;
+        atomic_pause(tries);
+        atomic_retrying = true;
+        return 1;
+    }
     // Something the group read from a store changed since (or another
     // group runs alone): it runs again, alone (see "Running alone").
     if (outermost && store_group_prepare(group)) {
@@ -3426,16 +3435,17 @@ int64_t destrier_atomic_end(int64_t succeeded, int64_t tries) {
         atomic_retrying = true;
         return 1;
     }
-    // A conflict at the commit: the transaction is rolled back already.
-    if (sql_group_commit(group) && outermost) {
+    // A conflict at the commit: the transaction is rolled back already. Or
+    // one the group let go on its last try: it must not pass for done.
+    if ((sql_group_commit(group) || atomic_conflict) && outermost) {
         if (redis_group_applied()) {
-            raise_panic(copy_text("an atomic group's database transaction conflicted with "
-                                  "another after its Redis writes were made"));
+            raise_panic(copy_text("an atomic group conflicted with another after its Redis "
+                                  "writes were made"));
         }
         if (!again_allowed) {
             char message[128];
             snprintf(message, sizeof message,
-                     "an atomic group's transaction conflicted with others %d times in a row",
+                     "an atomic group conflicted with others %d times in a row",
                      ATOMIC_TRIES);
             raise_panic(copy_text(message));
         }

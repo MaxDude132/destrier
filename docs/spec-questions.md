@@ -2428,3 +2428,9 @@ Build step 5 (the thread pool) needed these.
 
 335. **Tests of `ui` and `browser` apps have a storage (issue #397).** Built on 2026-12-22, as those of `graphics` do: `app.test(storage = Map("notes" -> "..."), storage_full = false)` answers `load`, and keeps what `save` and `remove` do in `storage`, in the window's test too. The app's own `run` is answered at the start. `run` still lists these commands, so tests reading them there do not change. A test that sent the message of a `load` by hand gets it twice, the first from the storage.
     - **Test:** `ui_stored.dst` in `tests/cases/run`.
+
+336. **A conflict the block lets go still runs it again.** Built on 2026-12-22, after a CI run in which 29 of 40 requests answered 201 without their line in the file. A request that waits more than two seconds for a file another request holds gets a failure from its write, and its handler runs again ([item 83](#item-83) has the same rule for database transactions). When the handler let that failure go (`Failure(_) => ()`), it counted as done, and the write was lost without a word.
+    - **The outermost atomic block now looks at the conflict itself** when it ends (`destrier_atomic_end` in `runtime/runtime.c`), whatever the block did with the failure. After five tries it panics, so a request answers 500 rather than claim a write it did not make.
+    - **Other failures are the block's own business**, as before: a full disk or a refused folder, let go, does not run it again.
+    - **Test:** `a_write_that_waited_too_long_is_not_lost` in `tests/server.rs`.
+    - **On Windows, a file that another program has open is replaced once it is closed**, waiting up to a second (`destrier_win_rename` in `runtime/win32.h`). Windows refuses the replacement meanwhile, and the request or the job panicked: something reading a log at the wrong moment made the write fail. Test: `a_file_read_by_another_program_is_replaced`.

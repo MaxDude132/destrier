@@ -582,11 +582,12 @@ fn jobs_and_schedules_run_while_serving() {
         waited += 1;
     }
     let log = read("jobs.log");
-    assert!(log.starts_with("first\n"), "{log}");
-    assert!(log.contains("first later\n"), "{log}");
-    assert!(!log.contains("undone"), "{log}");
-    assert!(read("beats.log").starts_with("beat\n"));
+    let beats = read("beats.log");
     let (code, printed) = served.stop();
+    assert!(log.starts_with("first\n"), "{log}{printed}");
+    assert!(log.contains("first later\n"), "{log}{printed}");
+    assert!(!log.contains("undone"), "{log}{printed}");
+    assert!(beats.starts_with("beat\n"), "{beats}{printed}");
     assert_eq!(code, 0, "{printed}");
     assert!(
         printed.contains("server: job note failed, run 1 of 1, kept as failed: refused on purpose"),
@@ -675,6 +676,81 @@ fn concurrent_writes_to_one_file_are_all_kept() {
     names.sort();
     names.dedup();
     assert_eq!(names.len(), 40, "{log}");
+}
+
+/// The second request waits for the file longer than a claim waits, and its
+/// handler lets the failure of its write go: it runs again all the same, and
+/// does not answer that it wrote what it did not.
+#[test]
+fn a_write_that_waited_too_long_is_not_lost() {
+    let program = r#"
+from server import Server
+from files import append_file
+from time import sleep, Duration
+
+app = Server(title = "Waits")
+
+@app.post("/add/{name}")
+fun add(name: String, ms: Int = 0) -> String {
+    match append_file("names.log", "{name}\n") {
+        Failure(_) => ()
+        _ => ()
+    }
+    sleep(Duration.of_milliseconds(ms))
+    name
+}
+
+app.serve(port = 0)!
+"#;
+    let served = Served::start_program("waited", program, &[]);
+    let post = |path: &str| {
+        let mut stream = served.connect();
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        stream
+    };
+    let status = |mut stream: TcpStream| {
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        Answer::parse(&answer.replace("\r\n", "\n")).status
+    };
+    let first = post("/add/first?ms=3000");
+    // Time for the first to be the one that holds the file.
+    std::thread::sleep(Duration::from_millis(500));
+    let second = post("/add/second");
+    assert_eq!(status(second), 201);
+    assert_eq!(status(first), 201);
+    let log = std::fs::read_to_string(served.work.join("names.log")).unwrap();
+    assert_eq!(log, "first\nsecond\n");
+}
+
+/// Windows refuses to replace a file that another program has open: the
+/// server waits for it to be closed.
+#[test]
+fn a_file_read_by_another_program_is_replaced() {
+    let served = Served::start("read-elsewhere", false);
+    let path = served.work.join("users.log");
+    std::fs::write(&path, "before\n").unwrap();
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Others may read and write it, not replace it, as C's `fopen` does.
+        options.share_mode(3);
+    }
+    let reader = options.open(&path).unwrap();
+    let closing = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        drop(reader);
+    });
+    let answer = served.post("/users", "{\"name\":\"Ada\",\"age\":36}");
+    closing.join().unwrap();
+    assert_eq!(answer.status, 201);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "before\nAda\n");
 }
 
 #[test]
