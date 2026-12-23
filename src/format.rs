@@ -97,7 +97,12 @@ pub fn format_program(program: &Program, text: &str) -> String {
             })
             .collect(),
         types_on_one_line: Cell::new(false),
-        private: program.private.iter().map(|name| name.span).collect(),
+        private: program
+            .private
+            .iter()
+            .map(|name| name.span)
+            .chain(program.private_members.iter().map(|member| member.name))
+            .collect(),
     };
     let doc = formatter.program(program);
     let mut out = align_comments(&render(&doc));
@@ -345,7 +350,7 @@ struct Comment {
 struct Formatter<'a> {
     text: &'a str,
     comments: Vec<Comment>,
-    /// The name spans of declarations written `private`.
+    /// The name spans of declarations and members written `private`.
     private: HashSet<Span>,
     /// Set in a type that stays on one line: what a function returns (its
     /// parameters are laid over several lines instead) and the type
@@ -1163,7 +1168,10 @@ impl Formatter<'_> {
             Member::span,
             |member| match member {
                 Member::Field(field) => self.field(field),
-                Member::Method(method) => self.function(method, skip_type_parameters),
+                Member::Method(method) => concat(vec![
+                    self.private(&method.name),
+                    self.function(method, skip_type_parameters),
+                ]),
             },
             span.end,
         );
@@ -1178,6 +1186,7 @@ impl Formatter<'_> {
 
     fn field(&self, field: &Field) -> Doc {
         concat(vec![
+            self.private(&field.name),
             text(if field.exposed { "expose " } else { "" }),
             text(format!("{}: ", field.name.name)),
             self.type_expression(&field.type_expression),
@@ -1420,6 +1429,13 @@ impl Formatter<'_> {
     }
 
     fn statement(&self, statement: &Statement) -> Doc {
+        if let Some((pattern, value)) = crate::apart::written(statement) {
+            return concat(vec![
+                self.pattern(pattern),
+                text(" = "),
+                self.expression(value),
+            ]);
+        }
         match statement {
             Statement::Binding {
                 name,
@@ -1973,6 +1989,33 @@ impl Formatter<'_> {
             PatternKind::None => text("none"),
             PatternKind::Failure(inner) => {
                 concat(vec![text("Failure("), self.pattern(inner), text(")")])
+            }
+            PatternKind::List {
+                before,
+                rest,
+                after,
+            } => {
+                let mut items: Vec<Doc> = before.iter().map(|item| self.pattern(item)).collect();
+                if let Some(rest) = rest {
+                    items.push(match &rest.name {
+                        Some(name) => text(format!("..{}", name.name)),
+                        None => text(".."),
+                    });
+                }
+                items.extend(after.iter().map(|item| self.pattern(item)));
+                if items.is_empty() {
+                    return text("[]");
+                }
+                group(concat(vec![
+                    text("["),
+                    nest(concat(vec![
+                        Doc::SoftLine,
+                        join(items, vec![text(","), Doc::Line]),
+                        Doc::IfBreak(",", ""),
+                    ])),
+                    Doc::SoftLine,
+                    text("]"),
+                ]))
             }
             PatternKind::Destructure {
                 class,

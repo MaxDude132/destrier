@@ -19,6 +19,21 @@ pub fn print_program(program: &Program) -> String {
             .collect();
         printer.line(format!("Private {}", names.join(", ")));
     }
+    if !program.private_members.is_empty() {
+        let mut names = Vec::new();
+        for item in &program.items {
+            let Item::Class(class) = item else {
+                continue;
+            };
+            let members = class.fields.iter().map(|field| &field.name);
+            for member in members.chain(class.methods.iter().map(|method| &method.name)) {
+                if (program.private_members.iter()).any(|private| private.name == member.span) {
+                    names.push(format!("{}.{}", class.name.name, member.name));
+                }
+            }
+        }
+        printer.line(format!("Private members {}", names.join(", ")));
+    }
     printer.out
 }
 
@@ -766,6 +781,19 @@ pub fn pattern_text(pattern: &Pattern) -> String {
             format!("{start}{}{end}", if *inclusive { "..=" } else { ".." })
         }
         PatternKind::Failure(inner) => format!("Failure({})", pattern_text(inner)),
+        PatternKind::List {
+            before,
+            rest,
+            after,
+        } => {
+            let mut parts: Vec<String> = before.iter().map(pattern_text).collect();
+            if let Some(rest) = rest {
+                let name = rest.name.as_ref().map_or("", |name| name.name.as_str());
+                parts.push(format!("..{name}"));
+            }
+            parts.extend(after.iter().map(pattern_text));
+            format!("[{}]", parts.join(", "))
+        }
         PatternKind::Destructure {
             class,
             fields,

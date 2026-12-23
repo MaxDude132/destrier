@@ -1,0 +1,5 @@
+from modules.accounts import Account, open_account, peek
+
+account = open_account("Ana")
+print(account.total())
+print(peek(account))

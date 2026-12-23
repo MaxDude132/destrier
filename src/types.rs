@@ -6,6 +6,8 @@
 //! `class Node { next: Node? }` can be described, but a class name used as a
 //! type still means "anything with this class's shape".
 
+use crate::stable::HashMap;
+use crate::syntax::PrivateMember;
 use std::cell::RefCell;
 use std::fmt::Write;
 use std::sync::Arc;
@@ -381,9 +383,36 @@ pub struct Types {
     templates_ready: bool,
     /// The same for enums, whose methods are known after the classes.
     enums_ready: bool,
+    /// The members of classes declared `private`, by the class's name (that
+    /// of its declaration, for a generic class filled in) and theirs.
+    pub private_members: HashMap<(String, String), PrivateMember>,
 }
 
 impl Types {
+    /// Where `name`, a member of `class` or of a field it exposes, is
+    /// declared `private`, with the name of the class declaring it.
+    pub fn private_member(&self, class: ClassId, name: &str) -> Option<(&str, PrivateMember)> {
+        if self.private_members.is_empty() {
+            return None;
+        }
+        if let Some(index) = self.exposed_via(class, name) {
+            return match self.classes[class].fields[index].1 {
+                Type::Class(next) => self.private_member(next, name),
+                _ => None,
+            };
+        }
+        let owner = &self.classes[self.template(class)].name;
+        self.private_members
+            .get(&(owner.clone(), name.to_string()))
+            .map(|&member| (owner.as_str(), member))
+    }
+
+    /// Whether a value of `ty` keeps its member `name` to its own file, so
+    /// that it does not count for shapes.
+    fn keeps(&self, ty: &Type, name: &str) -> bool {
+        matches!(ty, Type::Class(class) if self.private_member(*class, name).is_some())
+    }
+
     /// Whether a value of this type can be shown inside a list, map, set or
     /// pair that is printed: it has `to_string`, or it is an optional of
     /// such a type (an absent item shows as `none`).
@@ -968,6 +997,7 @@ impl Types {
             offered
                 .field(name)
                 .is_some_and(|offered_type| self.fits(offered_type, required_type))
+                && !self.keeps(actual, name)
         }) && required.methods.iter().all(|required_method| {
             self.equals_built_in(actual, required_method)
                 || offered
@@ -975,6 +1005,7 @@ impl Types {
                     .is_some_and(|offered_method| {
                         self.signature_fits(offered_method, required_method)
                     })
+                    && !self.keeps(actual, &required_method.name)
         })
     }
 
@@ -1003,6 +1034,12 @@ impl Types {
             ));
         };
         let actual_name = self.display(actual);
+        let names = required.fields.iter().map(|(name, _)| name);
+        for name in names.chain(required.methods.iter().map(|method| &method.name)) {
+            if self.keeps(actual, name) {
+                return Some(format!("`{name}` of `{actual_name}` is private"));
+            }
+        }
         for (name, required_type) in &required.fields {
             match offered.field(name) {
                 None => return Some(format!("`{actual_name}` has no field `{name}`")),

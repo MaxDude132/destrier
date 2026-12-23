@@ -50,6 +50,24 @@ pub fn walk_pattern<V: Visitor + ?Sized>(visitor: &mut V, pattern: &mut Pattern)
     visitor.span(&mut pattern.span);
     match &mut pattern.kind {
         PatternKind::Failure(inner) => visitor.pattern(inner),
+        PatternKind::List {
+            before,
+            rest,
+            after,
+        } => {
+            for item in before {
+                visitor.pattern(item);
+            }
+            if let Some(rest) = rest {
+                visitor.span(&mut rest.span);
+                if let Some(name) = &mut rest.name {
+                    visitor.identifier(name);
+                }
+            }
+            for item in after {
+                visitor.pattern(item);
+            }
+        }
         PatternKind::Destructure { class, fields, .. } => {
             visitor.identifier(class);
             for field in fields {

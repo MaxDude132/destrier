@@ -2943,9 +2943,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.builder.position_at_end(then_start);
             start_ownership = self.ownership();
             self.push_scope();
-            for (binding, value) in bindings {
-                self.bind(&binding, value.value, value.ty, false);
-            }
+            self.bind_matched(bindings)?;
         } else {
             match self.condition(condition)? {
                 Some(test) => {

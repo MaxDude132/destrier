@@ -77,6 +77,29 @@ print((names + ["Ada"]).join(", "))
 Ada
 ```
 
+## Methods with type parameters of their own
+
+A method may take type parameters besides its class's. They are worked out from the arguments of each call:
+
+```destrier
+class Box<T> {
+    value: T
+
+    fun map<R>(change: (T) -> R) -> Box<R> {
+        Box(change(self.value))
+    }
+}
+
+fun double(value: Int) -> Int { value * 2 }
+fun tagged(value: Int) -> String { "<{value}>" }
+
+print(Box(21).map(double).map(tagged).value)
+```
+
+```text output
+<42>
+```
+
 ## Bounds are shapes
 
 Inside a generic function, an unbounded `T` has no members: it cannot be printed, compared or have its fields read, since it could be anything. A bound, written as a shape, gives it the bound's members, and every type argument must fit it.
@@ -201,4 +224,4 @@ print(nothing.total_size())
 
 Generic code costs nothing at run time: the compiler makes one copy of a generic function for each set of concrete types it is called with, and one copy of a generic class for each set of type arguments (monomorphization). `Box<Int>` and `Box<String>` are different classes once compiled, and both still fit any shape their members fit.
 
-Not available yet: a method with type parameters of its own inferring them from a function argument (`box.map(double)` with `fun map<R>(transform: (T) -> R)`: write a generic function instead, as above), and a bound meaning "can be compared with `==`" that basic types also fit. The reasons behind explicit type parameters are in [the rationale](../rationale/shapes.md#generics).
+Not available yet: writing the type arguments of a method's own parameters at the call (`box.map<String>(name)`: they are worked out from the arguments), and a bound meaning "can be compared with `==`" that basic types also fit. The reasons behind explicit type parameters are in [the rationale](../rationale/shapes.md#generics).

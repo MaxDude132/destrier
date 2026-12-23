@@ -9,6 +9,25 @@ use inkwell::basic_block::BasicBlock;
 use inkwell::values::{BasicValueEnum, IntValue};
 use inkwell::{FloatPredicate, IntPredicate};
 
+/// A name a pattern binds, once all of the pattern matches.
+pub(super) struct Bound<'ctx> {
+    name: String,
+    value: Value<'ctx>,
+    /// For `..rest`: which items of the list it is, from one position to
+    /// before another. The list of them is made when the name is bound.
+    items: Option<(IntValue<'ctx>, IntValue<'ctx>)>,
+}
+
+impl<'ctx> Bound<'ctx> {
+    fn value(name: &str, value: Value<'ctx>) -> Bound<'ctx> {
+        Bound {
+            name: name.to_string(),
+            value,
+            items: None,
+        }
+    }
+}
+
 impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// Emits the tests of a pattern against a value. On a mismatch, jumps to
     /// `fail`; otherwise continues in the current block. `covered` says
@@ -21,13 +40,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         pattern: &Pattern,
         covered: (bool, bool),
         fail: BasicBlock<'ctx>,
-        bindings: &mut Vec<(String, Value<'ctx>)>,
+        bindings: &mut Vec<Bound<'ctx>>,
     ) -> Result<()> {
         match &pattern.kind {
             PatternKind::Wildcard => Ok(()),
             PatternKind::Binding(name) => {
                 let narrowed = self.strip(value, ty, covered.0, covered.1)?;
-                bindings.push((name.clone(), narrowed));
+                bindings.push(Bound::value(name, narrowed));
                 Ok(())
             }
             PatternKind::None => match ty {
@@ -105,7 +124,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         value: Value<'ctx>,
         pattern: &Pattern,
         fail: BasicBlock<'ctx>,
-        bindings: &mut Vec<(String, Value<'ctx>)>,
+        bindings: &mut Vec<Bound<'ctx>>,
     ) -> Result<()> {
         match &pattern.kind {
             PatternKind::Integer(expected) => {
@@ -162,6 +181,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let both = self.builder.build_and(low, high, "")?;
                 self.require(both, fail)
             }
+            PatternKind::List {
+                before,
+                rest,
+                after,
+            } => self.test_list_pattern(value, (before, rest.as_ref(), after), fail, bindings),
             PatternKind::Destructure { class, .. } if matches!(value.ty, CType::Dynamic(_)) => {
                 let CType::Dynamic(shape) = value.ty else {
                     unreachable!("a shape value")
@@ -223,8 +247,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     }
                     let field_value = object;
                     match &field.pattern {
-                        None => bindings.push((
-                            field.name.name.clone(),
+                        None => bindings.push(Bound::value(
+                            &field.name.name,
                             Value {
                                 value: field_value,
                                 ty: field_type,
@@ -254,6 +278,78 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 bindings,
             ),
         }
+    }
+
+    /// Tests a list pattern: the length of the list, then its items, the
+    /// ones after `..` counted from the end.
+    fn test_list_pattern(
+        &mut self,
+        value: Value<'ctx>,
+        (before, rest, after): (&[Pattern], Option<&ListRest>, &[Pattern]),
+        fail: BasicBlock<'ctx>,
+        bindings: &mut Vec<Bound<'ctx>>,
+    ) -> Result<()> {
+        let CType::List(element) = &value.ty else {
+            self.builder.build_unconditional_branch(fail)?;
+            self.start_dead_block();
+            return Ok(());
+        };
+        let i64_type = self.context.i64_type();
+        let list = value.value.into_pointer_value();
+        let length = self.list_length(list)?;
+        let least = i64_type.const_int((before.len() + after.len()) as u64, false);
+        if rest.is_none() || !(before.is_empty() && after.is_empty()) {
+            let predicate = match rest {
+                Some(_) => IntPredicate::SGE,
+                None => IntPredicate::EQ,
+            };
+            let test = self
+                .builder
+                .build_int_compare(predicate, length, least, "")?;
+            self.require(test, fail)?;
+        }
+        for (position, item) in before.iter().enumerate() {
+            let index = i64_type.const_int(position as u64, false);
+            let loaded = self.load_element(list, element, index)?;
+            self.test_pattern(loaded, element, item, (false, false), fail, bindings)?;
+        }
+        for (position, item) in after.iter().enumerate() {
+            let from_end = i64_type.const_int((after.len() - position) as u64, false);
+            let index = self.builder.build_int_sub(length, from_end, "")?;
+            let loaded = self.load_element(list, element, index)?;
+            self.test_pattern(loaded, element, item, (false, false), fail, bindings)?;
+        }
+        if let Some(name) = rest.and_then(|rest| rest.name.as_ref()) {
+            let start = i64_type.const_int(before.len() as u64, false);
+            let last = i64_type.const_int(after.len() as u64, false);
+            let end = self.builder.build_int_sub(length, last, "")?;
+            bindings.push(Bound {
+                name: name.name.clone(),
+                value,
+                items: Some((start, end)),
+            });
+        }
+        Ok(())
+    }
+
+    /// Binds the names of a pattern that matched, in the current scope. The
+    /// values belong to the matched one, except the lists of `..rest`, which
+    /// are made here and belong to the scope; their names are returned.
+    pub(super) fn bind_matched(&mut self, bindings: Vec<Bound<'ctx>>) -> Result<Vec<String>> {
+        let mut made = Vec::new();
+        for bound in bindings {
+            let Some((start, end)) = bound.items else {
+                self.bind(&bound.name, bound.value.value, bound.value.ty, false);
+                continue;
+            };
+            let items = self.call_runtime_value(
+                "destrier_list_slice",
+                &[bound.value.value, start.into(), end.into()],
+            )?;
+            self.bind(&bound.name, items, bound.value.ty, true);
+            made.push(bound.name);
+        }
+        Ok(made)
     }
 
     /// Continues when `test` holds, jumps to `fail` otherwise.
@@ -287,6 +383,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             {
                 continue;
             }
+            // Nor one for the items of a list that never has any (`[]`).
+            if let (CType::List(element), PatternKind::List { before, after, .. }) =
+                (&value.ty, &arm.pattern.kind)
+                && **element == CType::Never
+                && !(before.is_empty() && after.is_empty())
+            {
+                continue;
+            }
             // Nor one for a variant that nothing makes.
             if super::unmade::variant_of(&arm.pattern)
                 .is_some_and(|variant| self.unmade.contains(variant))
@@ -309,19 +413,36 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 next,
                 &mut bindings,
             )?;
-            for (name, bound) in bindings {
-                self.bind(&name, bound.value, bound.ty, false);
-            }
+            let made = self.bind_matched(bindings)?;
             if let Some(guard) = &arm.guard {
                 let test = self.lower(guard)?;
                 match test.ty {
                     CType::Bool => {
                         let body = self.append_block("match.body");
+                        let otherwise = if made.is_empty() {
+                            next
+                        } else {
+                            self.append_block("match.guard.no")
+                        };
                         self.builder.build_conditional_branch(
                             test.value.into_int_value(),
                             body,
-                            next,
+                            otherwise,
                         )?;
+                        if !made.is_empty() {
+                            // The lists made for `..rest` end with the arm.
+                            self.builder.position_at_end(otherwise);
+                            let scope = self.state().scopes.last().expect("the arm's scope");
+                            let lists: Vec<_> = scope
+                                .iter()
+                                .filter(|local| local.owned && made.contains(&local.name))
+                                .map(|local| (local.value, local.ty.clone()))
+                                .collect();
+                            for (list, ty) in lists {
+                                self.release(list, &ty)?;
+                            }
+                            self.builder.build_unconditional_branch(next)?;
+                        }
                         self.builder.position_at_end(body);
                         // The arm runs only when its guard is true.
                         let mut narrowed = Vec::new();

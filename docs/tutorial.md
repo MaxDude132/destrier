@@ -476,6 +476,46 @@ Ada
 
 Classes, functions and enums can be generic, with their type parameters declared: `class Box<T> { value: T }`, `fun first<T>(items: List<T>) -> T?`. Calls never write type arguments; the compiler works them out.
 
+### Private fields and methods
+
+`private` before a field or a method keeps it to the file that declares the class, as it does for a declaration (see [Modules](#modules)). Other files cannot read it, call it, name it in a pattern or give it a value.
+
+```destrier file=bank.dst
+class Account {
+    owner: String
+    private cents: Int
+
+    fun deposit(amount: Int) -> Account {
+        self.with(cents = self.cents + self.checked(amount))
+    }
+
+    fun to_string() -> String {
+        "{self.owner} has {self.cents} cents"
+    }
+
+    private fun checked(amount: Int) -> Int {
+        amount.maximum(0)
+    }
+}
+
+fun open_account(owner: String) -> Account {
+    Account(owner, 0)
+}
+```
+
+```destrier
+from bank import open_account
+
+account = open_account("Ada").deposit(250).deposit(-10)
+print(account)
+```
+
+```text output
+Ada has 250 cents
+```
+
+Here `account.cents` in the second file is an error, and so is `Account("Ada", 100)`: only `bank.dst` can give `cents` a value, so every account starts from `open_account`. A private field with a default value can be left out by other files. A private member does not make its class fit a shape.
+
 ## Enums
 
 An enum is a closed set of variants, and each variant is a class of its own, with its own fields. Variant names belong to the enum: `Shape.Circle`. A `fun` in the enum body works on any of its variants.
@@ -571,6 +611,75 @@ Bo is a minor
 ```
 
 Patterns are literals (`0`, `"yes"`, `true`), ranges of whole numbers (`1..=9`), names that bind the value (`n`), the wildcard `_`, classes with their fields (`User { name, .. }`, where `..` ignores the other fields), enum variants, `none`, and `Failure(...)` (next sections). `pattern if condition` adds a guard. `value is Pattern` tests one pattern and gives a `Bool`.
+
+### Lists
+
+A list is matched by its items: `[]` is the empty list, `[only]` a list of one item, `[first, second]` one of two. `..` stands for any number of items, and `..rest` binds them to a list. Each item is a pattern of its own.
+
+```destrier
+fun sum(numbers: List<Int>) -> Int {
+    match numbers {
+        [] => 0
+        [first, ..rest] => first + sum(rest)
+    }
+}
+
+fun run(command: String) -> String {
+    match command.split(" ") {
+        ["go", place] => "going to {place}"
+        ["say", ..words] => words.join(" ")
+        [first, .., last] => "from {first} to {last}?"
+        _ => "what?"
+    }
+}
+
+print(sum([1, 2, 3]))
+print(run("go home"))
+print(run("say good morning"))
+print(run("one two three"))
+print(run("hm"))
+```
+
+```text output
+6
+going to home
+good morning
+from one to three?
+what?
+```
+
+The compiler counts the lengths the arms cover: `[]` and `[first, ..rest]` together cover every list, so `sum` needs no `_`.
+
+### Taking a value apart
+
+The same patterns take a value apart outside `match`, on the left of `=`:
+
+```destrier
+class Point {
+    x: Int
+    y: Int
+}
+
+class Line {
+    start: Point
+    end: Point
+    name: String
+}
+
+Point { x, y } = Point(3, 4)
+print(x + y)
+
+line = Line(Point(1, 1), Point(9, 1), "base")
+Line { start: Point { x: left, .. }, end: Point { x: right, .. }, .. } = line
+print(right - left)
+```
+
+```text output
+7
+8
+```
+
+Only a pattern that matches every value can stand there: `[first, ..rest] = numbers` is an error, since `numbers` may be empty. Use `match`, which says what happens then.
 
 ## Missing values: `T?`
 

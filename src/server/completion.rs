@@ -204,15 +204,28 @@ impl Server {
         let Some(ty) = checked.expression_types.get(object) else {
             return items;
         };
+        // The private members of another file's class are not offered.
+        let hidden = |name: &str| {
+            let Type::Class(class) = ty else {
+                return false;
+            };
+            let private = types.private_member(*class, name);
+            private.is_some_and(|(_, member)| {
+                object.start < member.file.start || object.end > member.file.end
+            })
+        };
         if let Some(Members { fields, methods }) = types.members(ty) {
             for (name, ty) in fields {
+                if hidden(&name) {
+                    continue;
+                }
                 items.push(item(
                     &name,
                     FIELD,
                     Some(format!("{name}: {}", types.display(&ty))),
                 ));
             }
-            for signature in methods {
+            for signature in methods.into_iter().filter(|method| !hidden(&method.name)) {
                 items.push(signature_item(types, &signature, METHOD));
             }
         }

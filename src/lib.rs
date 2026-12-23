@@ -12,6 +12,7 @@
 pub mod admin_page;
 pub mod android;
 pub mod android_bundle;
+pub mod apart;
 pub mod arguments;
 pub mod assets;
 pub mod checker;

@@ -1358,6 +1358,7 @@ fn load_options(
     // stay the program's.
     let mut items = Vec::new();
     let mut private = Vec::new();
+    let mut private_members = Vec::new();
     // The top-level functions of every file that take nothing, by their
     // full names, and the calls of them: one that is a plain value is
     // written as that value (see `constants`).
@@ -1395,6 +1396,7 @@ fn load_options(
             items.push(item);
         }
         private.extend(module.program.private);
+        private_members.extend(module.program.private_members);
         let unit = packages.unit_of(&module.name).0;
         if unit != 0 {
             for (name, span) in std::mem::take(&mut renamer.free) {
@@ -1421,7 +1423,8 @@ fn load_options(
     crate::constants::settle(&mut items, &plain_calls.borrow());
     let listed_tables = move_listed_tables(&mut items);
     // The built-in declarations written in Destrier, after the program's own.
-    let base = sources.end() + 1;
+    let sources_end = sources.end();
+    let base = sources_end + 1;
     let (built_in, errors) = parser::parse_program_at(BUILT_IN, base);
     debug_assert!(errors.is_empty(), "the built-in declarations parse");
     sources
@@ -1432,6 +1435,8 @@ fn load_options(
     let mut program = Program {
         items,
         private,
+        private_members,
+        sources_end,
         migrations,
         openapi: Vec::new(),
         page_paths: Vec::new(),
@@ -2672,6 +2677,17 @@ impl Renamer {
                 self.bind(&name);
             }
             PatternKind::Failure(inner) => self.pattern(inner),
+            PatternKind::List {
+                before,
+                rest,
+                after,
+            } => {
+                before.iter_mut().for_each(|item| self.pattern(item));
+                if let Some(name) = rest.as_ref().and_then(|rest| rest.name.as_ref()) {
+                    self.bind(&name.name);
+                }
+                after.iter_mut().for_each(|item| self.pattern(item));
+            }
             PatternKind::Destructure { class, fields, .. } => {
                 self.rename(class);
                 for field in fields {

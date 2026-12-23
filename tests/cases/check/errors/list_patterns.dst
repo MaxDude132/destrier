@@ -1,0 +1,33 @@
+class Point {
+    x: Int
+    y: Int
+}
+
+[first] = [1, 2]
+Point { x } = Point(1, 2)
+Point { x: 3, y } = Point(1, 2)
+maybe: Point? = none
+Point { x: q, y: z } = maybe
+print(match [1] {
+    [] => 1
+})
+print(match [1] {
+    [] => 1
+    [_, ..] => 2
+    [_, _] => 3
+})
+print(match [1] {
+    [] => 1
+    [_, _, ..] => 2
+})
+print(match [1] {
+    [] => 1
+    [_] => 1
+    [_, _] => 2
+})
+print(match "a" {
+    [] => 1
+    _ => 2
+})
+Pint { x: w, y: r } = Point(1, 2)
+[..all, last] = 3

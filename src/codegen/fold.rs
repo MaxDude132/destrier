@@ -462,6 +462,17 @@ fn binds(pattern: &Pattern, name: &str) -> bool {
     match &pattern.kind {
         PatternKind::Binding(bound) => bound == name,
         PatternKind::Failure(inner) => binds(inner, name),
+        PatternKind::List {
+            before,
+            rest,
+            after,
+        } => {
+            before.iter().chain(after).any(|item| binds(item, name))
+                || rest
+                    .as_ref()
+                    .and_then(|rest| rest.name.as_ref())
+                    .is_some_and(|bound| bound.name == name)
+        }
         PatternKind::Destructure { fields, .. } => {
             fields.iter().any(|field| match &field.pattern {
                 Some(inner) => binds(inner, name),

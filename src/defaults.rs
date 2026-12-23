@@ -60,6 +60,8 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
         let empty = Program {
             items: Vec::new(),
             private: Vec::new(),
+            private_members: Vec::new(),
+            sources_end: 0,
             migrations: Vec::new(),
             openapi: Vec::new(),
             page_paths: Vec::new(),

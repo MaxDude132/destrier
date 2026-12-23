@@ -1953,6 +1953,19 @@ impl<'a> Analyzer<'a> {
             }
             // The error of a failure: not tracked.
             PatternKind::Failure(inner) => self.declare_pattern(inner, &Abstract::any()),
+            PatternKind::List {
+                before,
+                rest,
+                after,
+            } => {
+                let element = matched.element();
+                for item in before.iter().chain(after) {
+                    self.declare_pattern(item, &element);
+                }
+                if let Some(name) = rest.as_ref().and_then(|rest| rest.name.as_ref()) {
+                    self.declare(&name.name, matched.clone());
+                }
+            }
             PatternKind::Destructure { fields, .. } => {
                 for field in fields {
                     let value = self

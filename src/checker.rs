@@ -179,6 +179,10 @@ pub struct JsonRequest {
 pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
     let mut checker = Checker {
         entry_end: program.entry_end,
+        sources_end: program.sources_end,
+        private_spans: (program.private_members.iter())
+            .map(|member| (member.name, *member))
+            .collect(),
         ..Checker::default()
     };
     checker.declare(program);
@@ -450,7 +454,13 @@ struct Cover {
     variants: u128,
     /// For a failure carrying an enum: the variants covered, by position.
     failure_variants: u128,
+    /// For a list: the lengths covered, one bit each; the last bit is for
+    /// every length from [`LAST_LENGTH`] on.
+    lengths: u64,
 }
+
+/// The longest length of a list a [`Cover`] tells from longer ones, less one.
+const LAST_LENGTH: usize = 63;
 
 impl Cover {
     fn everything() -> Cover {
@@ -462,6 +472,7 @@ impl Cover {
             bool_false: true,
             variants: 0,
             failure_variants: 0,
+            lengths: 0,
         }
     }
 
@@ -473,7 +484,8 @@ impl Cover {
         self.bool_false |= other.bool_false;
         self.variants |= other.variants;
         self.failure_variants |= other.failure_variants;
-        if self.bool_true && self.bool_false {
+        self.lengths |= other.lengths;
+        if (self.bool_true && self.bool_false) || self.lengths == u64::MAX {
             self.success = true;
         }
     }
@@ -538,6 +550,11 @@ struct Checker {
     /// declarations, so it does not hide them: the built-in `Pair<A, B>` and
     /// `json`'s `parse<T>` stay valid when the program has a class `A` or `T`.
     entry_end: usize,
+    /// Where the source files end (`Program::sources_end`): code past it is
+    /// the compiler's, which may use private members.
+    sources_end: usize,
+    /// The members declared `private`, by their name's span.
+    private_spans: HashMap<Span, PrivateMember>,
     diagnostics: Vec<Diagnostic>,
     declarations: HashMap<String, Declaration>,
     /// Indexed like the program's type declarations.
@@ -652,6 +669,28 @@ impl Checker {
 
     fn error(&mut self, diagnostic: Diagnostic) {
         self.diagnostics.push(diagnostic);
+    }
+
+    /// Reports the use at `span` of a member of `class` that is private to
+    /// another file.
+    fn check_private(&mut self, class: ClassId, name: &str, span: Span) {
+        let Some((owner, member)) = self.types.private_member(class, name) else {
+            return;
+        };
+        let written = crate::items::source_of(span);
+        if written.start >= self.sources_end
+            || (member.file.start <= written.start && written.end <= member.file.end)
+        {
+            return;
+        }
+        let diagnostic = Diagnostic::error(format!("`{name}` is private to `{owner}`"), span)
+            .with_label("cannot be used here")
+            .with_related(member.name, "declared `private` here")
+            .with_help(format!(
+                "only the file declaring `{owner}` can use it; remove `private`, or give the \
+                 class a method for what you need"
+            ));
+        self.error(diagnostic);
     }
 
     fn display(&self, ty: &Type) -> String {
@@ -1506,6 +1545,13 @@ impl Checker {
                 required,
             })
         });
+        for (name, &span) in &names {
+            if let Some(member) = self.private_spans.get(&span) {
+                self.types
+                    .private_members
+                    .insert((class.name.name.clone(), name.clone()), *member);
+            }
+        }
         let info = &mut self.types.classes[id];
         info.defaults = defaults;
         info.fields = fields;
@@ -5019,6 +5065,7 @@ impl Checker {
                 .find(|method| method.name == field.name)
                 .cloned()
             {
+                self.check_private(class, &field.name, field.span);
                 return Type::Function(match self.shortened(&signature, span) {
                     Some(shorter) => Arc::new(shorter),
                     None => without_defaults(&signature),
@@ -5181,6 +5228,9 @@ impl Checker {
                 return None;
             }
             _ => {}
+        }
+        if let Type::Class(class) = object_type {
+            self.check_private(*class, name, field.span);
         }
         let members = self.types.members(object_type).unwrap_or_default();
         if let Some(ty) = members.field(name) {
@@ -5406,6 +5456,7 @@ impl Checker {
                     .find(|method| method.name == field.name)
                     .cloned()
                 {
+                    self.check_private(class, &field.name, field.span);
                     return self.call_signature(
                         &signature,
                         arguments,
@@ -5781,6 +5832,11 @@ impl Checker {
             &description,
             defaults.as_ref(),
         );
+        for ((name, _), argument) in info.fields.iter().zip(&matched) {
+            if let Some((_, value_span)) = argument {
+                self.check_private(class, name, *value_span);
+            }
+        }
         // A generic class: its type arguments come from the field values,
         // like a generic function's from its arguments.
         let (class, fields) = if info.type_parameters.is_empty() || info.instance_of.is_some() {
@@ -6946,6 +7002,7 @@ impl Checker {
                     let name = argument.name.as_ref().expect("checked above");
                     match self.types.field_path(*class, &name.name) {
                         Some((path, expected)) => {
+                            self.check_private(*class, &name.name, name.span);
                             if !self.types.fits(&ty, &expected) {
                                 self.mismatch(
                                     &ty,
@@ -7656,6 +7713,7 @@ impl Checker {
 
     fn match_expression(&mut self, subject: &Expression, arms: &[MatchArm], used: bool) -> Type {
         let subject_type = self.outside_items(subject);
+        let errors_before = self.diagnostics.len();
         let Parts {
             success,
             optional,
@@ -7764,11 +7822,37 @@ impl Checker {
                         missing.push(format!("`{}`", self.types.classes[template].name));
                     }
                 }
+            } else if covered.lengths != 0 && matches!(success, Type::List(_)) {
+                let length = covered.lengths.trailing_ones() as usize;
+                missing.push(match length {
+                    0 => "`[]`".to_string(),
+                    1 => "lists of 1 item".to_string(),
+                    _ if covered.lengths >> length == 0 => {
+                        format!("lists of {length} items and more")
+                    }
+                    _ => format!("lists of {length} items"),
+                });
             } else {
                 missing.push(format!("other `{}` values", self.display(&success)));
             }
         }
-        if !missing.is_empty() {
+        if !missing.is_empty() && crate::apart::is_taken(subject) {
+            // `Point { x, y } = point`, for a value that may be another. An
+            // error in the pattern itself says enough.
+            if self.diagnostics.len() == errors_before {
+                self.error(
+                    Diagnostic::error(
+                        "this pattern does not match every value",
+                        arms[0].pattern.span,
+                    )
+                    .with_label(format!("missing {}", missing.join(", ")))
+                    .with_help(
+                        "take apart with `=` only what always has this form; use `match` to \
+                         say what happens otherwise",
+                    ),
+                );
+            }
+        } else if !missing.is_empty() {
             self.error(
                 Diagnostic::error("`match` does not cover every case", subject.span)
                     .with_label(format!("missing {}", missing.join(", ")))
@@ -7856,12 +7940,73 @@ impl Checker {
                     ..Cover::default()
                 }
             }
+            PatternKind::List {
+                before,
+                rest,
+                after,
+            } => {
+                let element = match &success {
+                    Type::List(element) => (**element).clone(),
+                    Type::Error | Type::Never => Type::Error,
+                    other => {
+                        if !unknown {
+                            let message = format!(
+                                "this pattern is a list, but the value is `{}`",
+                                self.display(other)
+                            );
+                            self.error(
+                                Diagnostic::error(message, span).with_label("can never match"),
+                            );
+                        }
+                        Type::Error
+                    }
+                };
+                let whole = parts(&element);
+                let mut always = true;
+                for (position, item) in before.iter().chain(after).enumerate() {
+                    if position == before.len() {
+                        self.bind_rest(rest, &element, bindings);
+                    }
+                    let cover = self.pattern(item, &element, bindings);
+                    always &= cover.success
+                        && (cover.none || !whole.optional)
+                        && (cover.failure || whole.error.is_none());
+                }
+                if after.is_empty() {
+                    self.bind_rest(rest, &element, bindings);
+                }
+                let least = before.len() + after.len();
+                let lengths = match rest {
+                    _ if !always || least > LAST_LENGTH => 0,
+                    Some(_) => u64::MAX << least,
+                    None if least == LAST_LENGTH => 0,
+                    None => 1 << least,
+                };
+                Cover {
+                    lengths,
+                    success: lengths == u64::MAX,
+                    ..Cover::default()
+                }
+            }
             PatternKind::Destructure {
                 class,
                 fields,
                 has_rest,
             } => self
                 .destructure_pattern(class, fields, *has_rest, &success, unknown, span, bindings),
+        }
+    }
+
+    /// Binds the name of `..rest` in a list pattern to the list it is.
+    fn bind_rest(
+        &mut self,
+        rest: &Option<ListRest>,
+        element: &Type,
+        bindings: &mut Vec<(String, Type, Span)>,
+    ) {
+        if let Some(name) = rest.as_ref().and_then(|rest| rest.name.as_ref()) {
+            let list = Type::List(Box::new(element.clone()));
+            bindings.push((name.name.clone(), list, name.span));
         }
     }
 
@@ -7968,6 +8113,7 @@ impl Checker {
                 }
                 continue;
             }
+            self.check_private(id, &field.name.name, field.name.span);
             let Some((_, field_type)) = &found else {
                 let candidates = info.fields.iter().map(|(name, _)| name.as_str());
                 let mut diagnostic = Diagnostic::error(
