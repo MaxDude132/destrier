@@ -1743,6 +1743,10 @@ pub fn link_program(
     } else {
         // `-lresolv`: DNS records for `mongodb+srv://` addresses.
         link.args(["-ldl", "-lresolv"]);
+        // The system draws the characters the fonts lack (text.c).
+        if cfg!(target_os = "macos") && uses.graphics {
+            link.args(["-framework", "CoreFoundation"]);
+        }
     }
     let result = link.output().map_err(|error| {
         BuildError::Tool(format!(
