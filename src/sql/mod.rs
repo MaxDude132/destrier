@@ -1870,10 +1870,15 @@ impl Generator<'_> {
         }
 
         // How often the table was written, for rows fetched ahead.
-        let call = self.run(schema_index, &read_self, "\"\"", "[]");
+        let version = format!(
+            "{}.sql_version({}, {})",
+            self.sql(),
+            literal(&self.keys[schema_index]),
+            literal(&read_self)
+        );
         let _ = writeln!(
             out,
-            "    fun version#() -> Int ! {error} {{\n        rows = {call}!\n        rows.int(0, 0)\n    }}\n"
+            "    fun version#() -> Int ! {error} {{\n        {version}\n    }}\n"
         );
         // A row by its id, and the rows of several ids.
         let rows = Select::new(columns.clone(), Source::table(&table.sql));

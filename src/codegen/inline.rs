@@ -44,7 +44,7 @@ pub fn inline_counting(module: &Module<'_>) -> Result<(), BuilderError> {
         let Some(runtime) = module.get_function(name) else {
             continue;
         };
-        call_in_interface(module, runtime, release)?;
+        call_where_rare(module, runtime, release)?;
         let copy = counting_function(module, runtime, release, true)?;
         runtime.replace_all_uses_with(copy);
         // SAFETY: nothing refers to the declaration any more.
@@ -56,15 +56,16 @@ pub fn inline_counting(module: &Module<'_>) -> Result<(), BuilderError> {
 /// The calling convention of the copies that are called: they keep nearly
 /// every register as it was, so a call costs its caller little more than the
 /// jump (LLVM's `preserve_mostcc`).
-const PRESERVE_MOST: u32 = 14;
+pub(super) const PRESERVE_MOST: u32 = 14;
 
-/// Makes the code of the library's interface modules (`ui.lower`, a node of
+/// Makes counts marked `noinline` (a big `Int`'s) call a copy that keeps the
+/// registers of its caller, and the code of the library's interface modules (`ui.lower`, a node of
 /// one of its blocks, the drop of one of its classes...) call a copy instead
 /// of having it inlined, after a look at whether there is an object at all:
 /// most fields of a `Style` hold none. Inlined whole, counting makes that
 /// code more than twice as big, and it is most of what LLVM works on for an
 /// app or a page.
-fn call_in_interface<'ctx>(
+fn call_where_rare<'ctx>(
     module: &Module<'ctx>,
     runtime: FunctionValue<'ctx>,
     release: bool,
@@ -74,16 +75,18 @@ fn call_in_interface<'ctx>(
     for function in module.get_functions() {
         let name = function.get_name().to_string_lossy();
         let name = name.strip_prefix("drop.").unwrap_or(&name);
-        if !crate::modules::is_interface_name(name) {
-            continue;
-        }
+        let interface = crate::modules::is_interface_name(name);
         for block in function.get_basic_blocks() {
             for instruction in block.get_instructions() {
                 if let Ok(call) = CallSiteValue::try_from(instruction)
                     && call.get_called_fn_value() == Some(runtime)
                 {
-                    let whole = call.get_enum_attribute(AttributeLoc::Function, never);
-                    calls.push((call, instruction, whole.is_some()));
+                    let whole = call
+                        .get_enum_attribute(AttributeLoc::Function, never)
+                        .is_some();
+                    if interface || whole {
+                        calls.push((call, instruction, whole));
+                    }
                 }
             }
         }

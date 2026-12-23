@@ -186,7 +186,7 @@ private fun batch_of(cells: List<String>) -> String? {
     if count < 2 {
         return none
     }
-    rows = Rows("", 1, 0, count, ["1", "0", "{count}"].append_all(cells))
+    rows = Rows("", 1, 0, count, ["i1", "i0", "i{count}"].append_all(cells))
     sql_batch_new("sql.Rows", rows, 1)
 }
 
@@ -260,7 +260,8 @@ class Rows {
     }
 
     fun float(row: Int, column: Int) -> Float ! SqlError {
-        self.optional_float(row, column)! ?? fail self.failure(row, column, "a Float")
+        sql_float(self.cells, self.place(row, column)) ??
+            self.optional_float(row, column)! ?? fail self.failure(row, column, "a Float")
     }
 
     fun optional_float(row: Int, column: Int) -> Float? ! SqlError {
@@ -395,9 +396,9 @@ fun rows(database: String, result: List<String> ! FileError) -> Rows ! SqlError 
         Failure(error) => fail SqlError(database, error.message)
         cells => cells
     }
-    columns = (cells.get(0) ?? "0").to_int() ?? 0
-    changed = (cells.get(1) ?? "0").to_int() ?? 0
-    count = (cells.get(2) ?? "0").to_int() ?? 0
+    columns = sql_int(cells, 0) ?? 0
+    changed = sql_int(cells, 1) ?? 0
+    count = sql_int(cells, 2) ?? 0
     Rows(database, columns, changed, count, cells)
 }
 

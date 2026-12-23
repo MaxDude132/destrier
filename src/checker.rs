@@ -6925,6 +6925,13 @@ impl Checker {
                     fallible(Type::List(Box::new(Type::String))),
                 )
             }
+            "sql_version" => (
+                vec![
+                    ("name".to_string(), Type::String),
+                    ("tables".to_string(), Type::String),
+                ],
+                Type::Int,
+            ),
             // A cell of a statement's result (`sql.Rows`).
             "sql_int" => (
                 vec![
@@ -6932,6 +6939,13 @@ impl Checker {
                     ("index".to_string(), Type::Int),
                 ],
                 Type::Optional(Box::new(Type::Int)),
+            ),
+            "sql_float" => (
+                vec![
+                    ("cells".to_string(), Type::List(Box::new(Type::String))),
+                    ("index".to_string(), Type::Int),
+                ],
+                Type::Optional(Box::new(Type::Float)),
             ),
             "sql_text" => (
                 vec![

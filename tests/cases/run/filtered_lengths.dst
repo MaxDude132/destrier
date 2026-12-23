@@ -1,0 +1,27 @@
+// How many items pass a test, counted without a list of them.
+class Line {
+    text: String
+    price: Int
+}
+fun long(l: Line) -> Bool {
+    l.text.length() > 6
+}
+fun over(x: Int) -> Bool {
+    x > 1
+}
+fun twice(x: Int) -> Int {
+    x * 2
+}
+fun main_of(limit: Int) -> Int {
+    lines = (for n in 0..1000 { Line("line {n}", n) }).to_list()
+    fun big(l: Line) -> Bool { l.price > limit }
+    print(lines.filter(long).length())
+    print(lines.filter(big).length())
+    print(lines.count(big))
+    print([1, 2, 3].filter(over).length())
+    print([1, 2, 3].map(twice).filter(over).length())
+    print((0..10).filter(over).to_list().length())
+    kept = lines.filter(big)
+    kept.length() + lines.filter(keep = big).length()
+}
+print(main_of(990))

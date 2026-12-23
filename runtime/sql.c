@@ -213,6 +213,47 @@ static String *tagged_c(char tag, const char *text) {
     return tagged(tag, text, strlen(text));
 }
 
+// Cells of small whole numbers, which ids, quantities and flags mostly are,
+// and the null cell: made once each and kept until the program ends, never
+// changed.
+#define KEPT_CELLS 1024
+
+static String *kept_cell(String *_Atomic *slot, char tag, const char *text) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    String *cell = atomic_load_explicit(slot, memory_order_acquire);
+    if (cell != NULL) {
+        return cell;
+    }
+    pthread_mutex_lock(&lock);
+    cell = atomic_load_explicit(slot, memory_order_relaxed);
+    if (cell == NULL) {
+        cell = tagged_c(tag, text);
+        keep_forever(&cell->header);
+        atomic_store_explicit(slot, cell, memory_order_release);
+    }
+    pthread_mutex_unlock(&lock);
+    return cell;
+}
+
+static String *whole_cell(int64_t value) {
+    static String *_Atomic kept[KEPT_CELLS];
+    if (value >= 0 && value < KEPT_CELLS) {
+        String *cell = atomic_load_explicit(&kept[value], memory_order_acquire);
+        if (cell != NULL) {
+            return cell;
+        }
+    }
+    char number[32];
+    size_t length = integer_text(value, number);
+    return value >= 0 && value < KEPT_CELLS ? kept_cell(&kept[value], 'i', number)
+                                            : tagged('i', number, length);
+}
+
+static String *null_cell(void) {
+    static String *_Atomic kept;
+    return kept_cell(&kept, 'n', "");
+}
+
 static void cells_free(Cells *cells) {
     for (size_t index = 0; index < cells->count; index++) {
         destrier_release(cells->items[index]);
@@ -227,10 +268,8 @@ static List *cells_list(Cells *cells, int64_t columns, int64_t changed, const Ty
     List *list = destrier_list_new(info, (int64_t)cells->count + 3);
     int64_t header[3] = {columns, changed, rows};
     for (int index = 0; index < 3; index++) {
-        char number[32];
-        integer_text(header[index], number);
-        String *text = string_from_c(number);
-        memcpy(list->data + (size_t)index * sizeof(String *), &text, sizeof(String *));
+        String *cell = whole_cell(header[index]);
+        memcpy(list->data + (size_t)index * sizeof(String *), &cell, sizeof(String *));
     }
     if (cells->count > 0) {
         memcpy(list->data + 3 * sizeof(String *), cells->items, cells->count * sizeof(String *));
@@ -391,6 +430,13 @@ typedef struct Connection {
     struct Connection *next;
 } Connection;
 
+typedef struct TableWrites {
+    char *table;
+    size_t length;
+    _Atomic int64_t count;
+    struct TableWrites *next;
+} TableWrites;
+
 typedef struct Database {
     char *name;
     int driver;
@@ -422,9 +468,9 @@ typedef struct Database {
     Connection *idle;
     // How many statements of this program wrote each table, so that rows
     // fetched ahead for a loop are fetched again once their table changed.
-    char **version_tables;
-    int64_t *versions;
-    size_t version_count;
+    // Tables are only ever added, at the front, so a reader finds one
+    // without the lock (every row asks before it uses what was fetched).
+    struct TableWrites *_Atomic table_writes;
     // While migrations are applied: the connection they use, in their
     // transaction, which the statements of `data` blocks share in turn.
     Connection *migration;
@@ -494,6 +540,16 @@ static Database *database_for(const char *name, const char *driver, const char *
     return database;
 }
 
+// The writes counted to a table, or NULL when there was none.
+static TableWrites *table_writes(Database *database, const char *name, size_t length) {
+    TableWrites *found = atomic_load_explicit(&database->table_writes, memory_order_acquire);
+    while (found != NULL &&
+           (found->length != length || memcmp(found->table, name, length) != 0)) {
+        found = found->next;
+    }
+    return found;
+}
+
 // Counts a write to each table the statement may write.
 static void database_wrote(Database *database, Expected *expected) {
     bool writes = false;
@@ -508,40 +564,45 @@ static void database_wrote(Database *database, Expected *expected) {
         if (!expected->writes[index]) {
             continue;
         }
-        size_t found = 0;
-        while (found < database->version_count &&
-               strcmp(database->version_tables[found], expected->names[index]) != 0) {
-            found++;
+        const char *name = expected->names[index];
+        size_t length = strlen(name);
+        TableWrites *found = table_writes(database, name, length);
+        if (found == NULL) {
+            found = allocate_bytes(sizeof(TableWrites));
+            found->table = copy_text(name);
+            found->length = length;
+            atomic_init(&found->count, 0);
+            found->next = atomic_load_explicit(&database->table_writes, memory_order_relaxed);
+            atomic_store_explicit(&database->table_writes, found, memory_order_release);
         }
-        if (found == database->version_count) {
-            database->version_tables =
-                realloc(database->version_tables, (found + 1) * sizeof(char *));
-            database->versions = realloc(database->versions, (found + 1) * sizeof(int64_t));
-            if (database->version_tables == NULL || database->versions == NULL) {
-                out_of_memory();
-            }
-            database->version_tables[found] = copy_text(expected->names[index]);
-            database->versions[found] = 0;
-            database->version_count++;
-        }
-        database->versions[found]++;
+        atomic_fetch_add(&found->count, 1);
     }
     pthread_mutex_unlock(&database->lock);
 }
 
-// The number of writes so far to the tables listed.
-static int64_t database_version(Database *database, Expected *expected) {
-    int64_t total = 0;
-    pthread_mutex_lock(&database->lock);
-    for (size_t index = 0; index < expected->count; index++) {
-        for (size_t found = 0; found < database->version_count; found++) {
-            if (strcmp(database->version_tables[found], expected->names[index]) == 0) {
-                total += database->versions[found];
-            }
-        }
+// The number of writes so far to the tables listed (`user:r order:r`), in
+// this program: what was read ahead from them holds while it stays.
+int64_t destrier_sql_version(String *name, String *tables) {
+    Database *database = database_find(name->bytes);
+    if (database == NULL) {
+        return small_word(0);
     }
-    pthread_mutex_unlock(&database->lock);
-    return total;
+    int64_t total = 0;
+    const char *cursor = tables->bytes;
+    while (*cursor != '\0') {
+        size_t length = strcspn(cursor, " ");
+        size_t table = length;
+        while (table > 0 && cursor[table] != ':') {
+            table--;
+        }
+        TableWrites *found = table_writes(database, cursor, table > 0 ? table : length);
+        if (found != NULL) {
+            total += atomic_load(&found->count);
+        }
+        cursor += length;
+        cursor += *cursor == ' ';
+    }
+    return small_word(total);
 }
 
 // The driver's operations. Each returns NULL on success, or the error's
@@ -1348,17 +1409,6 @@ static List *sql_run(String *name, String *driver, String *address, String *sche
         return migration_statement(database, tables->bytes, statement->bytes, parameters, info,
                                    error);
     }
-    // The empty statement asks how often the tables were written.
-    if (statement->length == 0) {
-        Expected expected;
-        expected_parse(&expected, tables->bytes);
-        char number[32];
-        snprintf(number, sizeof number, "%" PRId64, database_version(database, &expected));
-        expected_free(&expected);
-        Cells cells = {0};
-        cells_add(&cells, tagged('i', number, strlen(number)));
-        return cells_list(&cells, 1, 0, info);
-    }
     // A value the program could not give (a vector of the wrong size):
     // its failure, before the database is asked.
     for (int64_t index = 0; parameters != NULL && index < parameters->length; index++) {
@@ -1988,18 +2038,16 @@ static int sqlite_rows(sqlite3_stmt *prepared, Cells *cells, int64_t *columns) {
     while ((result = sqlite3_step(prepared)) == SQLITE_ROW) {
         for (int column = 0; column < *columns; column++) {
             switch (sqlite3_column_type(prepared, column)) {
-            case SQLITE_INTEGER: {
-                size_t length = integer_text(sqlite3_column_int64(prepared, column), number);
-                cells_add(cells, tagged('i', number, length));
+            case SQLITE_INTEGER:
+                cells_add(cells, whole_cell(sqlite3_column_int64(prepared, column)));
                 break;
-            }
             case SQLITE_FLOAT:
                 // The shortest text that reads back as the same number.
                 float_text(sqlite3_column_double(prepared, column), number);
                 cells_add(cells, tagged_c('r', number));
                 break;
             case SQLITE_NULL:
-                cells_add(cells, tagged('n', "", 0));
+                cells_add(cells, null_cell());
                 break;
             default: {
                 const unsigned char *bytes = sqlite3_column_text(prepared, column);
@@ -3603,9 +3651,15 @@ static char *postgres_answers(Postgres *postgres, Cells *cells, int64_t *columns
                 index += 4;
                 char tag = tags != NULL && column < tag_count ? tags[column] : 't';
                 if (size < 0) {
-                    cells_add(cells, tagged('n', "", 0));
+                    cells_add(cells, null_cell());
                 } else if (tag == 'b') {
                     cells_add(cells, tagged_c('b', body[index] == 't' ? "1" : "0"));
+                } else if (tag == 'i' && size > 0 && size < 4 && body[index] != '-') {
+                    int64_t value = 0;
+                    for (int32_t digit = 0; digit < size; digit++) {
+                        value = value * 10 + (body[index + digit] - '0');
+                    }
+                    cells_add(cells, whole_cell(value));
                 } else {
                     cells_add(cells, tagged(tag, (const char *)body + index, (size_t)size));
                 }

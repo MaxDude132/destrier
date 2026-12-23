@@ -158,7 +158,11 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 36] = [
         ],
         true,
     ),
-    ("sql", &["sql_run", "sql_int", "sql_text"], true),
+    (
+        "sql",
+        &["sql_run", "sql_version", "sql_int", "sql_float", "sql_text"],
+        true,
+    ),
     ("sql", &crate::sql::BATCH_FUNCTIONS, true),
     (
         "server",

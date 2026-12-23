@@ -190,3 +190,24 @@ fn a_signal_closes_what_with_opened() {
     }
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// A function that adds to its own call's result runs as a loop, however
+/// deep (spec item 380). Only without the debugger's probes, which keep
+/// every call for it to show: so not among tests/cases/run.
+#[test]
+fn sums_over_recursion_take_no_stack() {
+    let work = project("recursion");
+    std::fs::write(
+        work.join("deep.dst"),
+        "fun count(n: Int) -> Int {\n    if n == 0 { return 5 }\n    1 + count(n - 1)\n}\nprint(count(30000000))\n",
+    )
+    .expect("the file is written");
+    let ran = dst(&work, &["run", "deep.dst"]);
+    assert_eq!(
+        text(&ran.stdout).trim(),
+        "30000005",
+        "{}",
+        text(&ran.stderr)
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}

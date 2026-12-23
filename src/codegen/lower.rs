@@ -596,6 +596,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.result_hint = None;
             return value;
         }
+        if tail && let Some(value) = self.lower_accumulated(expression)? {
+            return Ok(value);
+        }
         let span = expression.span;
         match &expression.kind {
             ExpressionKind::Integer(value) => Ok(Value {
@@ -2309,6 +2312,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             _ => {
                 self.release_all_locals()?;
+                let value = self.with_sum(value)?;
                 self.builder.build_return(Some(&value))?;
             }
         }

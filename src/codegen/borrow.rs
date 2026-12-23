@@ -308,28 +308,46 @@ fn callees(
 }
 
 fn tail_block<'a>(block: &'a Block, calls: &mut Vec<&'a Expression>) {
-    if let Some(Statement::Expression(last)) = block.statements.last() {
-        tail_expression(last, calls);
-    }
+    block_results(block, &mut |value| {
+        if matches!(value.kind, ExpressionKind::Call { .. }) {
+            calls.push(value);
+        }
+    });
 }
 
 fn tail_expression<'a>(expression: &'a Expression, calls: &mut Vec<&'a Expression>) {
+    results(expression, &mut |value| {
+        if matches!(value.kind, ExpressionKind::Call { .. }) {
+            calls.push(value);
+        }
+    });
+}
+
+/// Calls `visit` on every expression whose value may be the block's.
+pub(super) fn block_results<'a>(block: &'a Block, visit: &mut dyn FnMut(&'a Expression)) {
+    if let Some(Statement::Expression(last)) = block.statements.last() {
+        results(last, visit);
+    }
+}
+
+/// Calls `visit` on every expression whose value may be the expression's:
+/// itself, or the ends of its branches.
+pub(super) fn results<'a>(expression: &'a Expression, visit: &mut dyn FnMut(&'a Expression)) {
     match &expression.kind {
-        ExpressionKind::Call { .. } => calls.push(expression),
-        ExpressionKind::Block(block) => tail_block(block, calls),
+        ExpressionKind::Block(block) => block_results(block, visit),
         ExpressionKind::If {
             then_block,
             else_branch,
             ..
         } => {
-            tail_block(then_block, calls);
+            block_results(then_block, visit);
             if let Some(branch) = else_branch {
-                tail_expression(branch, calls);
+                results(branch, visit);
             }
         }
         ExpressionKind::Match { arms, .. } => {
             for arm in arms {
-                tail_expression(&arm.body, calls);
+                results(&arm.body, visit);
             }
         }
         ExpressionKind::Presence {
@@ -337,9 +355,9 @@ fn tail_expression<'a>(expression: &'a Expression, calls: &mut Vec<&'a Expressio
             else_block,
             ..
         } => {
-            tail_block(then_block, calls);
+            block_results(then_block, visit);
             if let Some(block) = else_block {
-                tail_block(block, calls);
+                block_results(block, visit);
             }
         }
         ExpressionKind::Choose {
@@ -347,10 +365,10 @@ fn tail_expression<'a>(expression: &'a Expression, calls: &mut Vec<&'a Expressio
             when_absent,
             ..
         } => {
-            tail_expression(when_present, calls);
-            tail_expression(when_absent, calls);
+            results(when_present, visit);
+            results(when_absent, visit);
         }
-        _ => {}
+        _ => visit(expression),
     }
 }
 

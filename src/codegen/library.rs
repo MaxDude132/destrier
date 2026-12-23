@@ -945,6 +945,28 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ));
                 };
                 let adapter = self.adapter(&function_type)?;
+                if name == "count"
+                    && let Some(bulk) = self.bulk_function(&function, &function_type, element)?
+                {
+                    let profile = self.purity_profile(&arguments[0].value);
+                    let count = self
+                        .call_runtime_value(
+                            "destrier_list_count_bulk",
+                            &[
+                                list,
+                                function.value,
+                                adapter.as_global_value().as_pointer_value().into(),
+                                profile,
+                                bulk.as_global_value().as_pointer_value().into(),
+                            ],
+                        )?
+                        .into_int_value();
+                    self.release(function.value, &function.ty)?;
+                    return Ok(Some(Value {
+                        value: self.int_from_count(count)?.into(),
+                        ty: CType::Int,
+                    }));
+                }
                 let mode = match name {
                     "find" | "any" => 0,
                     "all" => 1,
