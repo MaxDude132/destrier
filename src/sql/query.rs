@@ -98,6 +98,39 @@ impl Distance {
     }
 }
 
+/// What a query's `sum`, `average`, `minimum` and `maximum` give of a value
+/// of its rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Total {
+    Sum,
+    Average,
+    Minimum,
+    Maximum,
+}
+
+impl Total {
+    /// The method of a query that gives it: `Sale.sum(Sale.amount)`.
+    pub fn from_method(method: &str) -> Option<Total> {
+        match method {
+            "sum" => Some(Total::Sum),
+            "average" => Some(Total::Average),
+            "minimum" => Some(Total::Minimum),
+            "maximum" => Some(Total::Maximum),
+            _ => None,
+        }
+    }
+
+    /// The SQL function every database has for it.
+    pub fn function(self) -> &'static str {
+        match self {
+            Total::Sum => "SUM",
+            Total::Average => "AVG",
+            Total::Minimum => "MIN",
+            Total::Maximum => "MAX",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Arithmetic {
     Add,

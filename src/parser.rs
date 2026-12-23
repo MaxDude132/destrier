@@ -1098,7 +1098,9 @@ impl Parser {
                 _ => Err(self.expected("a field (`name: Type`) or a method (`fun`)")),
             };
             if private && !commas {
-                let field = fields.get(fields_before).map(|field: &Field| field.name.span);
+                let field = fields
+                    .get(fields_before)
+                    .map(|field: &Field| field.name.span);
                 let method = methods
                     .get(methods_before)
                     .map(|method: &Function| method.name.span);

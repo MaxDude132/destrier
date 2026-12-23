@@ -209,6 +209,14 @@ pub trait Backend: Sync {
         condition_text(self, condition)
     }
 
+    /// A total of the values `v` of the rows selected, which are of `kind`:
+    /// an Int or a Float as the language has them, whatever wider type the
+    /// database adds numbers up in.
+    fn total(&self, total: Total, kind: Kind) -> String {
+        let _ = kind;
+        format!("{}(\"v\")", total.function())
+    }
+
     /// A `LIKE` pattern match. Ignoring case, both sides are put in
     /// lowercase by the database.
     fn like(&self, value: &Value, pattern: &Value, ignore_case: bool) -> String {

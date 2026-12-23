@@ -185,7 +185,10 @@ fn only(pattern: &Pattern, wanted: &Identifier, whole: bool) -> Pattern {
                 })
                 .filter(|field| {
                     let mut names = Vec::new();
-                    field.pattern.iter().for_each(|inner| bound(inner, &mut names));
+                    field
+                        .pattern
+                        .iter()
+                        .for_each(|inner| bound(inner, &mut names));
                     whole || !names.is_empty()
                 })
                 .collect(),
@@ -196,7 +199,10 @@ fn only(pattern: &Pattern, wanted: &Identifier, whole: bool) -> Pattern {
             rest,
             after,
         } => PatternKind::List {
-            before: before.iter().map(|item| only(item, wanted, whole)).collect(),
+            before: before
+                .iter()
+                .map(|item| only(item, wanted, whole))
+                .collect(),
             rest: rest.as_ref().map(|rest| ListRest {
                 name: rest
                     .name

@@ -1,0 +1,62 @@
+from sql import sqlite, SqlError
+from time import Date
+
+database Shop on sqlite(":memory:") {
+    table Customer {
+        name: String
+        country: String
+    }
+
+    table Sale {
+        customer: Customer
+        product: String
+        amount: Int
+        price: Float
+        on: Date
+        discount: Int?
+    }
+}
+
+ana = Customer.create("Ana", "PT")!
+bo = Customer.create("Bo", "SE")!
+cy = Customer.create("Cy", "SE")!
+Sale.create(ana.id, "pen", 2, 1.5, Date(2026, 1, 5))!
+Sale.create(ana.id, "ink", 1, 8.0, Date(2026, 2, 5), discount = 3)!
+Sale.create(bo.id, "pen", 10, 1.25, Date(2025, 12, 1))!
+
+print(Sale.sum(Sale.amount)!)
+print(Sale.average(Sale.amount)! ?? 0.0)
+print(Sale.sum(Sale.amount * Sale.amount)!)
+print(Sale.filter(Sale.product == "pen").maximum(Sale.price)! ?? 0.0)
+print(Sale.minimum(Sale.on)! ?? Date(2000, 1, 1))
+print(Sale.sum(Sale.discount)!)
+print(Sale.filter(Sale.amount > 100).average(Sale.price)! is none)
+print(Sale.filter(Sale.amount > 100).sum(Sale.price)!)
+print(Sale.order_by(Sale.amount.descending()).limit(2).sum(Sale.amount)!)
+print(Sale.values(Sale.product)!)
+big = 3
+print(Sale.sum(Sale.amount * big)!)
+
+for customer in Customer.order_by(Customer.name).all()! {
+    sales = Sale.filter(Sale.customer_id == customer.id)
+    total = sales.sum(Sale.amount)!
+    best = Sale.filter(Sale.customer_id == customer.id && Sale.amount > 1).maximum(Sale.product)! ?? "-"
+    print("{customer.name}: {total} in {sales.count()!}, {best}")
+}
+
+fun bought(customer: Customer) -> Int {
+    match Sale.filter(Sale.customer_id == customer.id).sum(Sale.amount) {
+        Failure(_) => -1
+        total => total
+    }
+}
+print(Customer.all()!.map(bought))
+print([1, 2].sum())
+
+for product in Sale.values(Sale.product)! {
+    sold = Sale.filter(Sale.product == product)
+    print("{product}: {sold.sum(Sale.amount)!}, {sold.count()!}")
+}
+for amount in [1, 2, 3] {
+    print(Sale.filter(Sale.amount == amount).all()!.length())
+}

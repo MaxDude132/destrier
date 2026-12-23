@@ -40,6 +40,7 @@ pub fn rewrite(
         count: 0,
         errors: Vec::new(),
         writing: 0,
+        batched: HashSet::default(),
     };
     let items = std::mem::take(&mut program.items);
     let mut written = Vec::with_capacity(items.len());
@@ -83,6 +84,11 @@ struct Loop {
     /// Whether the loop goes over a table's rows: a query reading them
     /// one by one is an error there.
     rows: bool,
+    /// Whether it goes over Ints or Strings, which queries of its body may
+    /// be read for at once.
+    batches: bool,
+    /// The name of the binding holding their batch, when one is.
+    items: Option<String>,
 }
 
 struct Fetcher<'a> {
@@ -95,26 +101,39 @@ struct Fetcher<'a> {
     /// Inside the receiver of a statement that writes (`update`,
     /// `delete`, raw `execute`): writing once per row is no N+1.
     writing: usize,
+    /// The names bound in loops to queries read for every row at once.
+    batched: HashSet<String>,
 }
 
 /// The calls of generated code that read the rows of a query: the condition
 /// methods and raw SQL (`Shop.query#3(...)`).
 fn reads_rows(method: &str) -> bool {
-    matches!(method, "filter#" | "exclude#" | "get#" | "order_by#")
-        || method
-            .strip_prefix("query#")
-            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
+    matches!(
+        method,
+        "filter#" | "exclude#" | "get#" | "order_by#" | "total#" | "values#"
+    ) || method
+        .strip_prefix("query#")
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
 /// Whether the receiver chain of `callee` holds a query the compiler
 /// already reads for every row at once (`filter_batched#`).
-fn batched(callee: &Expression) -> bool {
+///
+/// A total of the first rows of each (`limit`, `skip`) is not: the database
+/// gives the totals of whole groups. Nor are the values of a column.
+fn batched(callee: &Expression, bound: &HashSet<String>) -> bool {
     let mut current = callee;
+    let mut whole = false;
     loop {
         match &current.kind {
+            ExpressionKind::Name(name) => return bound.contains(name),
             ExpressionKind::Field { object, field } => {
-                if field.name == "filter_batched#" {
-                    return true;
+                match field.name.as_str() {
+                    "filter_batched#" => return true,
+                    "values#" => return false,
+                    "total#" => whole = true,
+                    "limit" | "skip" if whole => return false,
+                    _ => {}
                 }
                 current = object;
             }
@@ -184,6 +203,11 @@ impl Fetcher<'_> {
     /// The statement rewritten, after what must run before it.
     fn statement(&mut self, mut statement: Statement) -> Vec<Statement> {
         if let Statement::Binding { name, value, .. } = &statement {
+            if !self.loops.is_empty() && batched(value, &self.batched) {
+                self.batched.insert(name.name.clone());
+            } else {
+                self.batched.remove(&name.name);
+            }
             for found in &mut self.loops {
                 if mentions(value, &found.tainted) {
                     found.tainted.insert(name.name.clone());
@@ -239,9 +263,21 @@ impl Fetcher<'_> {
             },
             _ => None,
         };
-        let Some((class, rows)) = class else {
-            self.block(body);
-            return;
+        let items = match self.checked.expression_types.get(&iterable.span) {
+            Some(Type::List(item)) => match &**item {
+                Type::Int => Some("sql.batch_of_ints"),
+                Type::String => Some("sql.batch_of_strings"),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (class, rows) = match (class, items) {
+            (Some(class), _) => class,
+            (None, Some(_)) => (String::new(), false),
+            (None, None) => {
+                self.block(body);
+                return;
+            }
         };
         self.loops.push(Loop {
             variable: variable.name.clone(),
@@ -249,10 +285,12 @@ impl Fetcher<'_> {
             fetched: Vec::new(),
             tainted: HashSet::from_iter([variable.name.clone()]),
             rows,
+            batches: items.is_some(),
+            items: None,
         });
         self.block(body);
         let done = self.loops.pop().expect("pushed above");
-        if done.fetched.is_empty() {
+        if done.fetched.is_empty() && done.items.is_none() {
             return;
         }
         // The rows once, for the loop and for fetching ahead.
@@ -274,6 +312,27 @@ impl Fetcher<'_> {
             });
             rows
         };
+        if let (Some(binding), Some(make)) = (done.items, items) {
+            let value = Expression {
+                kind: ExpressionKind::Call {
+                    callee: Box::new(name(make, self.span())),
+                    arguments: vec![Argument {
+                        name: None,
+                        value: name(&rows, self.span()),
+                    }],
+                },
+                span: self.span(),
+            };
+            before.push(Statement::Binding {
+                name: Identifier {
+                    name: binding,
+                    span: self.span(),
+                },
+                type_expression: None,
+                value,
+                span: self.span(),
+            });
+        }
         for (reference, binding) in done.fetched {
             let span = self.span();
             let callee = Expression {
@@ -318,6 +377,17 @@ impl Fetcher<'_> {
             let batch = matches!(&callee.kind, ExpressionKind::Name(name) if name.ends_with("sql_batch_of"));
             let span = expression.span;
             let value = arguments.first().map(|argument| argument.value.clone());
+            if self.checked.batch_items.contains(&expression.span)
+                && let Some(ExpressionKind::Name(item)) = value.as_ref().map(|value| &value.kind)
+                && let Some(items) = self.items_batch(item)
+            {
+                expression.kind = if batch {
+                    ExpressionKind::Name(items)
+                } else {
+                    ExpressionKind::Integer(0)
+                };
+                return;
+            }
             expression.kind = match (batch, position, value) {
                 (true, Some(_), Some(mut value)) => {
                     self.expression(&mut value);
@@ -398,7 +468,7 @@ impl Fetcher<'_> {
                     || method.starts_with("execute#");
                 if self.writing == 0
                     && reads_rows(&method)
-                    && !batched(callee)
+                    && !batched(callee, &self.batched)
                     && let Some(found) = self.loops.iter().rev().find(|found| {
                         found.rows
                             && (mentions(callee, &found.tainted)
@@ -517,6 +587,23 @@ impl Fetcher<'_> {
             | ExpressionKind::SelfValue
             | ExpressionKind::TypeApplied { .. } => {}
         }
+    }
+
+    /// The binding that will hold the batch of the items of the loop whose
+    /// variable is `item`, when it goes over Ints or Strings.
+    fn items_batch(&mut self, item: &str) -> Option<String> {
+        let found = self
+            .loops
+            .iter_mut()
+            .rfind(|found| found.variable == item)?;
+        if !found.batches {
+            return None;
+        }
+        if found.items.is_none() {
+            self.count += 1;
+            found.items = Some(format!("items#{}", self.count));
+        }
+        found.items.clone()
     }
 
     /// The binding that will hold the rows `reference` refers to, fetched

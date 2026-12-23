@@ -107,6 +107,9 @@ pub struct Checked {
     /// class when the value is a table's row (it has `batch#`), else none.
     /// [`crate::sql::fetch`] writes them out.
     pub batch_values: HashMap<Span, Option<usize>>,
+    /// Those of `batch_values` asked about an Int or a String under a name:
+    /// perhaps the item of a loop.
+    pub batch_items: HashSet<Span>,
     /// For each match arm, by the span of its pattern: whether the arms
     /// above it covered absence and failure, so its bindings are narrowed.
     pub match_covers: HashMap<Span, (bool, bool)>,
@@ -215,6 +218,7 @@ pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
         explicit_calls: std::mem::take(&mut checker.explicit_calls),
         fetches: std::mem::take(&mut checker.fetches),
         batch_values: std::mem::take(&mut checker.batch_values),
+        batch_items: std::mem::take(&mut checker.batch_items),
         match_covers: std::mem::take(&mut checker.match_covers),
         asset_paths: std::mem::take(&mut checker.asset_paths),
         assets: HashMap::default(),
@@ -626,6 +630,7 @@ struct Checker {
     explicit_calls: HashMap<Span, Vec<Type>>,
     fetches: HashMap<Span, String>,
     batch_values: HashMap<Span, Option<usize>>,
+    batch_items: HashSet<Span>,
 }
 
 impl Checker {
@@ -6194,6 +6199,13 @@ impl Checker {
                 }
                 _ => None,
             };
+            let item = matches!(found, Some(Type::Int | Type::String))
+                && arguments
+                    .first()
+                    .is_some_and(|argument| matches!(argument.value.kind, ExpressionKind::Name(_)));
+            if item {
+                self.batch_items.insert(span);
+            }
             let _ = parameters;
             self.batch_values.insert(span, position);
             return if short == "sql_batch_of" {

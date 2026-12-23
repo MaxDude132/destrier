@@ -2465,6 +2465,8 @@ struct Select {
     Join *joins;
     size_t join_count;
     Node *where;
+    // `GROUP BY`: one value, or NULL.
+    Node *group;
     Key *order;
     size_t order_count;
     int64_t limit;
@@ -3038,6 +3040,10 @@ static Select *parse_select(Lexer *lexer) {
     }
     if (take_word(lexer, "WHERE")) {
         select->where = parse_expression(lexer);
+    }
+    if (take_word(lexer, "GROUP")) {
+        expect_word(lexer, "BY");
+        select->group = parse_expression(lexer);
     }
     if (take_word(lexer, "ORDER")) {
         expect_word(lexer, "BY");

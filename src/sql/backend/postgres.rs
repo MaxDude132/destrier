@@ -4,13 +4,22 @@ use super::{Backend, has_vectors, on_delete_sql, trigger_body, trigger_timing, v
 use crate::sql::analyze::{Kind, Operation};
 use crate::sql::indexes::Key;
 use crate::sql::migrate::{Change, Link, schema_table, sql_column};
-use crate::sql::query::{Distance, Value};
+use crate::sql::query::{Distance, Total, Value};
 use crate::sql::schema::{Schema, Table, quote};
 use crate::syntax::{MigrationStep, OnDelete, StepKind};
 
 pub struct Postgres;
 
 impl Backend for Postgres {
+    /// Postgres adds Ints up as `numeric`, and gives their average so.
+    fn total(&self, total: Total, kind: Kind) -> String {
+        match (total, kind) {
+            (Total::Sum, Kind::Int) => "CAST(SUM(\"v\") AS BIGINT)".to_string(),
+            (Total::Average, Kind::Int) => "AVG(CAST(\"v\" AS DOUBLE PRECISION))".to_string(),
+            _ => format!("{}(\"v\")", total.function()),
+        }
+    }
+
     fn indexes_query(&self, tables: &[String]) -> String {
         format!(
             "SELECT indexname, tablename FROM pg_indexes WHERE schemaname = current_schema() AND indexname LIKE {} AND tablename IN ({})",

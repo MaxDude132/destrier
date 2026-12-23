@@ -202,6 +202,25 @@ class Site {
     far: Int
 }
 
+// The items of a loop, as rows read together: a query comparing a column
+// with the item is read for all of them at once.
+fun batch_of_ints(items: List<Int>) -> String? {
+    batch_of(items.map(encode_int))
+}
+
+fun batch_of_strings(items: List<String>) -> String? {
+    batch_of(items.map(encode_string))
+}
+
+private fun batch_of(cells: List<String>) -> String? {
+    count = cells.length()
+    if count < 2 {
+        return none
+    }
+    rows = Rows("", 1, 0, count, ["1", "0", "{count}"].append_all(cells))
+    sql_batch_new("sql.Rows", rows, 1)
+}
+
 // The cells of a column, every row of `rows`.
 fun cells_of(rows: Rows, column: Int, index: Int, done: List<String>) -> List<String> {
     if index >= rows.count {
@@ -650,6 +669,136 @@ fun select(
     condition = if where_sql.is_empty() { "" } else { " WHERE " + where_sql }
     sorting = if order.is_empty() { "" } else { " ORDER BY " + order }
     base + condition + sorting + limits(driver, limit, skip)
+}
+
+// A total of the rows `inner` selects, their values named `v`: one row, or
+// with `keyed` one per value `k` of a column, for every row of a loop at once.
+fun total_text(function: String, inner: String, keyed: Bool) -> String {
+    first = if keyed { "\"k\", " } else { "" }
+    last = if keyed { " GROUP BY \"k\"" } else { "" }
+    "SELECT " + first + function + " FROM (" + inner + ") AS \"counted\"" + last
+}
+
+// The different values `v` of the rows `inner` selects, in order.
+fun values_text(inner: String) -> String {
+    "SELECT \"v\" FROM (" + inner + ") AS \"counted\" GROUP BY \"v\" ORDER BY \"v\""
+}
+
+// The rows of one cell.
+fun one_cell(database: String, cell: String) -> Rows {
+    Rows(database, 1, 0, 1, ["1", "0", "1", cell])
+}
+
+// The totals of a query read for every row of a loop at once: one by one
+// they are looked up by the row's value.
+class Totals {
+    key: String
+    version: Int
+    cells: Map<String, String>
+}
+
+fun totals_into(rows: Rows, index: Int, done: Map<String, String>) -> Map<String, String> {
+    if index >= rows.count {
+        return done
+    }
+    totals_into(rows, index + 1, done.with(rows.cell(index, 0), rows.cell(index, 1)))
+}
+
+// What `sum`, `average`, `minimum`, `maximum` and `values` give of the rows
+// of their statement.
+fun sum_int(rows: Rows ! SqlError) -> Int ! SqlError {
+    found = rows!
+    found.optional_int(0, 0)! ?? 0
+}
+
+fun sum_float(rows: Rows ! SqlError) -> Float ! SqlError {
+    found = rows!
+    found.optional_float(0, 0)! ?? 0.0
+}
+
+fun one_int(rows: Rows ! SqlError) -> Int? ! SqlError {
+    found = rows!
+    found.optional_int(0, 0)
+}
+
+fun values_int(rows: Rows ! SqlError) -> List<Int> ! SqlError {
+    ints_from(rows!, 0, [])
+}
+
+private fun ints_from(rows: Rows, index: Int, done: List<Int>) -> List<Int> ! SqlError {
+    if index >= rows.count {
+        return done
+    }
+    value = rows.optional_int(index, 0)! ?? return ints_from(rows, index + 1, done)
+    ints_from(rows, index + 1, done.append(value))
+}
+
+fun one_float(rows: Rows ! SqlError) -> Float? ! SqlError {
+    found = rows!
+    found.optional_float(0, 0)
+}
+
+fun values_float(rows: Rows ! SqlError) -> List<Float> ! SqlError {
+    floats_from(rows!, 0, [])
+}
+
+private fun floats_from(rows: Rows, index: Int, done: List<Float>) -> List<Float> ! SqlError {
+    if index >= rows.count {
+        return done
+    }
+    value = rows.optional_float(index, 0)! ?? return floats_from(rows, index + 1, done)
+    floats_from(rows, index + 1, done.append(value))
+}
+
+fun one_string(rows: Rows ! SqlError) -> String? ! SqlError {
+    found = rows!
+    found.optional_string(0, 0)
+}
+
+fun values_string(rows: Rows ! SqlError) -> List<String> ! SqlError {
+    strings_from(rows!, 0, [])
+}
+
+private fun strings_from(rows: Rows, index: Int, done: List<String>) -> List<String> ! SqlError {
+    if index >= rows.count {
+        return done
+    }
+    value = rows.optional_string(index, 0)! ?? return strings_from(rows, index + 1, done)
+    strings_from(rows, index + 1, done.append(value))
+}
+
+fun one_date(rows: Rows ! SqlError) -> Date? ! SqlError {
+    found = rows!
+    found.optional_date(0, 0)
+}
+
+fun values_date(rows: Rows ! SqlError) -> List<Date> ! SqlError {
+    dates_from(rows!, 0, [])
+}
+
+private fun dates_from(rows: Rows, index: Int, done: List<Date>) -> List<Date> ! SqlError {
+    if index >= rows.count {
+        return done
+    }
+    value = rows.optional_date(index, 0)! ?? return dates_from(rows, index + 1, done)
+    dates_from(rows, index + 1, done.append(value))
+}
+
+fun one_instant(rows: Rows ! SqlError) -> Instant? ! SqlError {
+    found = rows!
+    found.optional_instant(0, 0)
+}
+
+fun values_instant(rows: Rows ! SqlError) -> List<Instant> ! SqlError {
+    instants_from(rows!, 0, [])
+}
+
+private fun instants_from(rows: Rows, index: Int, done: List<Instant>) -> List<Instant> ! SqlError {
+    if index >= rows.count {
+        return done
+    }
+    value = rows.optional_instant(index, 0)! ?? return instants_from(rows, index + 1, done)
+    instants_from(rows, index + 1, done.append(value))
 }
 
 // `LIMIT` and `OFFSET`. SQLite takes an `OFFSET` only after a `LIMIT`, so
