@@ -6,8 +6,10 @@ name: CI
 # databases start them. The lint job fails when a test file is in no group.
 #
 # Pull requests run the Linux jobs (with Wine and Android's C library). The
-# Windows, macOS, iOS simulator and Android emulator jobs run on main, every
-# night, by hand, and on a pull request labelled `all platforms`.
+# Windows and Android emulator jobs run on main, every night, by hand, and on
+# a pull request labelled `all platforms`. The macOS and iOS simulator tests
+# run on a Mac, not here: scripts/test-mac.sh, which reads the test groups of
+# the Linux jobs below (databases, language, tools, runtime).
 
 on:
   push:
@@ -26,11 +28,9 @@ on:
 
 # A new push to a pull request cancels the run of the push before it, and a
 # new push to main the main run still going: the newer run tests the same
-# commits and more. Pull requests merged a few minutes apart used to queue a
-# full set of macOS and Windows jobs each, and the free plan runs only five
-# macOS jobs at once: runs (and the Release build waiting for a macOS
-# runner) sat 25 to 40 minutes in the queue. Nightly and hand-started runs
-# are never cancelled.
+# commits and more, and pull requests merged a few minutes apart do not each
+# queue a full set of jobs. Nightly and hand-started runs are never
+# cancelled.
 concurrency:
   group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
@@ -268,151 +268,6 @@ jobs:
         with:
           name: android-app
           path: target/android-app.png
-          if-no-files-found: ignore
-
-  # dst built and tested on macOS (Apple silicon), the same test groups as
-  # on Linux, with Homebrew's LLVM 18 and Xcode's Clang for the programs;
-  # then the `run/` cases cross-built for iOS and run in the iOS simulator.
-  macos:
-    name: test (${{ matrix.group }})
-    # At most five macOS jobs run at once (GitHub's free plan): five here.
-    if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'all platforms')
-    runs-on: macos-26
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - group: macos databases
-            tests: --test admin --test redis --test testing --test sql --test migrations
-            databases: true
-          - group: macos language
-            tests: --test cases --test docs
-          - group: macos tools
-            tests: --test probes --test browser --test lsp --test fix --test format --test log --test profiling --test commands --test tooling
-          - group: macos runtime
-            tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test observe --test oauth --test push --test updates --test server_auth --test sound --test http --test websocket_client --test graph_properties
-            graphics: true
-          - group: ios simulator
-            tests: --test cases
-            ios: true
-    env:
-      CARGO_PROFILE_DEV_OPT_LEVEL: 1
-      CARGO_PROFILE_TEST_OPT_LEVEL: 1
-      # The thread stress test (tests/parallel.rs) runs each program 5 times
-      # per thread count here, 25 on Linux.
-      DESTRIER_STRESS_RUNS: 5
-    steps:
-      - uses: actions/checkout@v4
-      - name: Install LLVM 18
-        run: |
-          brew install llvm@18 zstd
-          echo "LLVM_SYS_181_PREFIX=$(brew --prefix llvm@18)" >> "$GITHUB_ENV"
-          echo "LIBRARY_PATH=$(brew --prefix)/lib" >> "$GITHUB_ENV"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.group }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # Pages and the admin build WebAssembly with the wasi-sdk's clang.
-      - name: Install the wasi-sdk for the browser builds
-        run: |
-          curl -sSfL -o wasi-sdk.tar.gz https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-25/wasi-sdk-25.0-arm64-macos.tar.gz
-          echo "e1e529ea226b1db0b430327809deae9246b580fa3cae32d31c82dfe770233587  wasi-sdk.tar.gz" | shasum -a 256 -c
-          tar xzf wasi-sdk.tar.gz -C "$RUNNER_TEMP" && rm wasi-sdk.tar.gz
-          echo "DESTRIER_WEB_CC=$RUNNER_TEMP/wasi-sdk-25.0-arm64-macos/bin/clang" >> "$GITHUB_ENV"
-      # tests/graphics.rs draws off screen: wgpu-native on Metal; ffmpeg for
-      # the video tests.
-      - name: Install wgpu-native and ffmpeg for the graphics tests
-        if: matrix.graphics
-        run: |
-          curl -sSfL -o wgpu.zip https://github.com/gfx-rs/wgpu-native/releases/download/v29.0.1.1/wgpu-macos-aarch64-release.zip
-          echo "a5797a37b1adf720bcd5dcffb291edbbd5b7b14be0a3874c28e6393a655a7a3e  wgpu.zip" | shasum -a 256 -c
-          mkdir -p "$RUNNER_TEMP/wgpu" && unzip -q wgpu.zip -d "$RUNNER_TEMP/wgpu" && rm wgpu.zip
-          echo "DESTRIER_GRAPHICS_LIBRARIES=$RUNNER_TEMP/wgpu/lib" >> "$GITHUB_ENV"
-          brew install ffmpeg
-      # Postgres 17 with pgvector, and Redis, from Homebrew.
-      - name: Start the databases
-        if: matrix.databases
-        run: |
-          brew install postgresql@17 redis
-          pg="$(brew --prefix postgresql@17)/bin"
-          # pgvector built for this Postgres (Homebrew's is for its newest).
-          git clone --quiet --depth 1 --branch v0.8.0 https://github.com/pgvector/pgvector.git "$RUNNER_TEMP/pgvector"
-          make -C "$RUNNER_TEMP/pgvector" PG_CONFIG="$pg/pg_config" > /dev/null
-          make -C "$RUNNER_TEMP/pgvector" PG_CONFIG="$pg/pg_config" install > /dev/null
-          "$pg/initdb" -D "$RUNNER_TEMP/pg" -U postgres --locale-provider=builtin --builtin-locale=C.UTF-8 -E UTF8 > /dev/null
-          "$pg/pg_ctl" -D "$RUNNER_TEMP/pg" -l "$RUNNER_TEMP/pg.log" start
-          "$pg/psql" -U postgres -c "CREATE USER destrier WITH PASSWORD 'secret' CREATEDB;"
-          "$pg/createdb" -U postgres -O destrier destrier_test
-          "$pg/psql" -U postgres -d destrier_test -c "CREATE EXTENSION vector;"
-          brew services start redis
-          {
-            echo "DESTRIER_POSTGRES_URL=postgres://destrier:secret@localhost/destrier_test"
-            echo "DESTRIER_REDIS_URL=redis://localhost:6379/15"
-          } >> "$GITHUB_ENV"
-      # An iPhone simulator, booted, for `xcrun simctl spawn`.
-      - name: Boot an iOS simulator
-        if: matrix.ios
-        run: |
-          device=$(xcrun simctl list devices available -j | python3 -c '
-          import json, sys
-          devices = json.load(sys.stdin)["devices"]
-          found = [d for runtime, list in devices.items() if "iOS" in runtime for d in list if d["name"].startswith("iPhone")]
-          print(found[-1]["udid"])')
-          xcrun simctl boot "$device"
-          xcrun simctl bootstatus "$device"
-          {
-            echo "DESTRIER_IOS_SIMULATOR=$device"
-            echo "DESTRIER_CASES_IOS=1"
-          } >> "$GITHUB_ENV"
-      # dst's build cache (DESTRIER_CACHE) from the last run on main: the
-      # objects of every test program whose generated code did not change
-      # (src/driver.rs `optimized_key`, src/objects.rs `part_key`), and the
-      # runtime's. A ui or page program takes 6 to 18 s to build, about 2 s
-      # from the cache.
-      - name: Restore dst's build cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/dst-cache
-          key: dst-${{ runner.os }}-${{ matrix.group }}-${{ github.sha }}
-          restore-keys: dst-${{ runner.os }}-${{ matrix.group }}-
-      - name: Use dst's build cache
-        shell: bash
-        run: |
-          mkdir -p "$RUNNER_TEMP/dst-cache"
-          touch "$RUNNER_TEMP/dst-cache-start"
-          {
-            echo "DESTRIER_CACHE=$RUNNER_TEMP/dst-cache"
-            echo "DESTRIER_CACHE_FILES=4000"
-          } >> "$GITHUB_ENV"
-      - run: cargo test --no-fail-fast ${{ matrix.tests }}
-      # Only what this run used is kept (dst marks each file it takes from
-      # the cache), so the cache does not grow from run to run.
-      - name: Drop what the tests did not use from dst's build cache
-        if: always() && github.ref == 'refs/heads/main'
-        shell: bash
-        run: find "$RUNNER_TEMP/dst-cache" -type f ! -newer "$RUNNER_TEMP/dst-cache-start" -delete
-      - name: Save dst's build cache
-        if: always() && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/dst-cache
-          key: dst-${{ runner.os }}-${{ matrix.group }}-${{ github.sha }}
-      # An app made with `dst bundle --target ios-simulator`, installed,
-      # started and looked at (scripts/ios-simulator-app.sh).
-      - name: The app in the iOS simulator
-        if: (success() || failure()) && matrix.ios
-        run: cargo build && scripts/ios-simulator-app.sh
-      # HTTPS checked by the system's trust store (scripts/ios-simulator-https.sh).
-      - name: HTTPS in the iOS simulator
-        if: (success() || failure()) && matrix.ios
-        run: cargo build && scripts/ios-simulator-https.sh
-      - name: The app's screen
-        if: always() && matrix.ios
-        uses: actions/upload-artifact@v4
-        with:
-          name: ios-app
-          path: target/ios-app.png
           if-no-files-found: ignore
 
   # dst built and tested on Windows, the same test groups as on Linux:

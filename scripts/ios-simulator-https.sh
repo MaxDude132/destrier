@@ -1,7 +1,7 @@
 #!/bin/sh
 # HTTPS on iOS, checked by the system's trust store (runtime/tls.c): a
 # program built for the iOS simulator reaches a real site and refuses an
-# expired certificate and one for another name (CI's `ios simulator` job).
+# expired certificate and one for another name (run by scripts/test-mac.sh).
 #
 #     scripts/ios-simulator-https.sh [device]
 #

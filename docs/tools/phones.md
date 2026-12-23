@@ -258,9 +258,11 @@ sentences only when an app asks for access.
 
 ### Testing on iOS
 
-`DESTRIER_CASES_IOS=1 cargo test --test cases` runs the `run/` cases in the
-booted simulator (`DESTRIER_IOS_SIMULATOR` names another device), as the
-`test (ios simulator)` CI job does; `scripts/ios-simulator-app.sh` then
-installs and starts an app there.
-`scripts/ios-simulator-https.sh` checks that HTTPS trusts a real site and
-refuses bad certificates.
+`scripts/test-mac.sh ios`, on a Mac, starts a simulator and runs all of the
+following (CI does not test iOS):
+
+- `DESTRIER_CASES_IOS=1 cargo test --test cases` runs the `run/` cases in the
+  booted simulator (`DESTRIER_IOS_SIMULATOR` names another device).
+- `scripts/ios-simulator-app.sh` installs and starts an app there.
+- `scripts/ios-simulator-https.sh` checks that HTTPS trusts a real site and
+  refuses bad certificates.

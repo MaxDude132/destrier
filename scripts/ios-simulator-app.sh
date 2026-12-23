@@ -1,8 +1,8 @@
 #!/bin/sh
 # An app bundled for the iOS simulator (`dst bundle --target ios-simulator`),
 # installed, started and checked: still running after a while, with no
-# graphics error, and a screen that is not one plain color (CI's `ios
-# simulator` job). The screen is saved as target/ios-app.png.
+# graphics error, and a screen that is not one plain color (run by
+# scripts/test-mac.sh). The screen is saved as target/ios-app.png.
 #
 #     scripts/ios-simulator-app.sh [device]
 #
@@ -98,7 +98,7 @@ fi
 # `ask_push`: the answer comes from Apple's push service by way of the Mac
 # (a token, or why there is none: an ad-hoc signed app has no
 # aps-environment). iOS tells the app nothing until that service was
-# reached, which a Mac in CI may never do: so no answer is only told, with
+# reached, which a Mac may never do: so no answer is only told, with
 # what the simulator logged of it.
 for _ in 1 2 3 4 5 6; do
     grep -q "push token" "$documents/push.txt" 2>/dev/null && break

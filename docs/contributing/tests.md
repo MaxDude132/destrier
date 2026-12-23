@@ -8,7 +8,26 @@ runs everything below. CI also runs `cargo fmt --check` and `cargo clippy -- -D 
 
 The cases run on one worker per core (`DESTRIER_CASES_JOBS=1` runs them one at a time); those whose source names `/tmp` run one after another, since two of them may write the same file.
 
-On a pull request CI runs the Linux jobs, which include Windows programs under Wine and Android programs on Android's C library. The Windows, macOS, iOS simulator and Android emulator jobs run on every push to main, every night, by hand (Actions, CI, Run workflow), and on a pull request with the `all platforms` label.
+On a pull request CI runs the Linux jobs, which include Windows programs under Wine and Android programs on Android's C library. The Windows and Android emulator jobs run on every push to main, every night, by hand (Actions, CI, Run workflow), and on a pull request with the `all platforms` label. CI does not test macOS or iOS: that is done on a Mac, as follows.
+
+## macOS and iOS
+
+On a Mac with Apple silicon, from the root of the repository:
+
+```sh
+scripts/test-mac.sh                 # everything
+scripts/test-mac.sh language ios    # only these groups
+```
+
+| Group | What it runs |
+| --- | --- |
+| `databases`, `language`, `tools`, `runtime` | The test files of the Linux job of that name (the script reads them from `.github/workflows/ci.yml`), on macOS |
+| `ios` | The `run/` cases built for iOS and run in the simulator, then an app installed, started and looked at (`scripts/ios-simulator-app.sh`), and HTTPS (`scripts/ios-simulator-https.sh`) |
+
+It tests the files as they are in your checkout, goes on when a group fails, and ends with the result of each group; their output is in `target/test-mac/<group>.log`. Run it before merging a change to the runtime, the linking, or anything else that depends on the system, and before a release.
+
+It needs [Homebrew](https://brew.sh), Rust, and Xcode with an iPhone simulator for `ios`. The first run installs the Homebrew packages that are missing (LLVM 18, zstd, Postgres 17, Redis, and Node and ffmpeg if you have none), adds pgvector to that Postgres, and keeps the wasi-sdk, wgpu-native and the build cache in `~/Library/Caches/destrier-tests`. Postgres and Redis are started empty for the run, on ports 54329 and 63799 (`DESTRIER_TEST_POSTGRES_PORT` and `DESTRIER_TEST_REDIS_PORT` name others), and stopped at the end, so servers of your own are left alone. A simulator already running is used; otherwise one is started, and shut down at the end.
+
 ## Case files
 
 Each case is a `.dst` file under `tests/cases`, with one or more expectation files next to it:
