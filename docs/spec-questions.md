@@ -2480,3 +2480,22 @@ Build step 5 (the thread pool) needed these.
 
 346. **`dst graph` on code the compiler writes (issue #412).** Fixed on 2026-12-23. A list with a `for` or an `if` among its items becomes code with positions of its own, past the end of every file, which the graph looked up in the file. It now shows the code they stand for.
     - **Test:** `written_spans.dst` in `tests/cases/graph`.
+
+347. **MP3 and Ogg Vorbis files from `encode` (issue #376).** Built on 2026-12-23, extending [item 327](#item-327): `encode(samples, format = AudioFormat.Mp3, bitrate = 128)`, or `AudioFormat.Ogg`.
+    - **Decided by Maxime:** both formats, rather than MP3 alone.
+    - **Both encoders are written here** (`runtime/mp3.c`, `runtime/vorbis.c`). LAME's license (LGPL) asks things of every program that holds it, and libvorbis would add about 700 KB to every program that calls `encode`.
+    - **`bitrate` is for all channels together**, 192 by default and kept between 8 and 320. MP3's is constant; Ogg's is an average, and less for a simple sound.
+    - **An MP3 at a rate it does not have, or with more than two channels, is a panic**, as other wrong arguments of `encode` are: nothing is resampled.
+    - **An MP3 file's length is exact** in players that read the info frame at its start. That frame names LAME as the encoder, because ffmpeg and browsers read it only under names they know.
+    - **Tests:** `small_files_hold_the_sound_they_were_made_of` in `tests/sound.rs` decodes both with other decoders; `sound_encode_mp3.dst` and `sound_encode_ogg.dst` in `tests/cases/run`.
+
+348. **Middleware runs for files (issue #378).** Built on 2026-12-23. It ran for routes only.
+    - **Decided by Maxime:** for every file, rather than through a list of its own or a setting. This changes servers that have middleware: `rate_limit` now counts files, and a middleware sees requests it did not see before.
+    - **`next` gives a file's status and headers, and an empty body.** The file stays with the runtime, which sends it when the answer comes back with the same status and no body, so a large file is never read into the program. The mark that says so is a header, `x-destrier-file`, which is not sent.
+    - **The order** is as before: the files, then the routes, then the frontend's pages.
+    - **`security_headers` leaves its default policy off files**, since it stops WebAssembly; a policy given is added to them.
+    - **A server without middleware** sends files as before, without running the program.
+    - **Tests:** `middleware_runs_for_files` in `tests/server.rs`, `middleware_runs_for_the_frontend` in `tests/browser.rs`.
+
+349. **`Color` is compared, printed and sorted (issue #414).** Built on 2026-12-23. `"{color}"` writes what `to_hex` does. `==` compares the four parts exactly, so two colors that print the same may differ. Colors are ordered by red, green, blue, then alpha: an order for sets and map keys, not for the eye.
+    - **Test:** `graphics_color_values.dst` in `tests/cases/run`.

@@ -295,6 +295,12 @@ enum AudioFormat {
     // The same samples, nothing lost, in about half the room. Browsers,
     // phones and most chat apps play it.
     Flac
+    // Much smaller, and nearly the same to the ear: what sounds hide is left
+    // out. Everything that plays sound files plays it.
+    Mp3
+    // As small as an MP3, and closer to the sound at the same size. `play`
+    // reads it, and so do games and browsers, but not older versions of Safari.
+    Ogg
 }
 
 // Samples as the bytes of a sound file of 16 bits a sample, to share, save
@@ -304,12 +310,23 @@ enum AudioFormat {
 //     bytes = encode(samples, 44100, channels = 2)
 //     share(files = [SharedFile("tune.flac", bytes, "audio/flac")])
 //
-// (`play` reads WAV and Ogg files, not FLAC.)
+// `bitrate` is the size of an MP3 or Ogg file, in thousands of bits for each
+// second of sound, all channels together, from 8 to 320: 192 is 1.4 MB a
+// minute. (MP3 has some of these numbers for each rate, and takes the
+// nearest; an Ogg file of a simple sound is smaller than asked.) The other
+// formats do without it.
+//
+// MP3 takes one or two channels, and 8000, 11025, 12000, 16000, 22050,
+// 24000, 32000, 44100 or 48000 samples a second. The other formats take one
+// to eight channels.
+//
+// (`play` reads WAV and Ogg files, not FLAC or MP3.)
 fun encode(
     samples: List<Float>,
     rate: Int = 44100,
     channels: Int = 1,
     format: AudioFormat = AudioFormat.Flac,
+    bitrate: Int = 192,
 ) -> Bytes {
     if rate < 1 || rate > 655350 {
         panic("a sound file has 1 to 655350 samples a second, not {rate}")
@@ -320,8 +337,26 @@ fun encode(
     number = match format {
         AudioFormat.Wav => 0
         AudioFormat.Flac => 1
+        AudioFormat.Mp3 => {
+            rates = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000]
+            if !rates.contains(rate) {
+                known = rates.map(shown_rate).join(", ")
+                panic("an MP3 file has one of these numbers of samples a second: {known}; not {rate}")
+            }
+            if channels > 2 {
+                panic("an MP3 file has 1 or 2 channels, not {channels}")
+            }
+            // The runtime takes the numbers from 8 to 320 as an MP3's
+            // bitrate, and 1000 more as an Ogg file's.
+            bitrate.maximum(8).minimum(320)
+        }
+        AudioFormat.Ogg => 1000 + bitrate.maximum(8).minimum(320)
     }
     sound_encode(samples, rate, channels, number)
+}
+
+private fun shown_rate(rate: Int) -> String {
+    "{rate}"
 }
 
 // Waits until the sounds on `channel` have ended (on `""`: every sound

@@ -232,5 +232,8 @@ Every design decision, newest areas last, with the date it was made and a link t
 | A list, map or set in a field that is not read again is added to in place | 2026-12-23 | [item 344](spec-questions.md#item-344) |
 | Type arguments and type parameters may end with a comma | 2026-12-23 | [item 345](spec-questions.md#item-345) |
 | `dst graph` shows the code that compiler-written code stands for | 2026-12-23 | [item 346](spec-questions.md#item-346) |
+| `encode` writes MP3 and Ogg Vorbis files, with encoders of its own | 2026-12-23 | [item 347](spec-questions.md#item-347) |
+| Middleware runs for every file the server sends | 2026-12-23 | [item 348](spec-questions.md#item-348) |
+| A `Color` is compared, printed and sorted | 2026-12-23 | [item 349](spec-questions.md#item-349) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

@@ -82,6 +82,9 @@ const CGLTF_HEADER: &str = include_str!("../runtime/stb/cgltf.h");
 const STB_TRUETYPE_HEADER: &str = include_str!("../runtime/stb/stb_truetype.h");
 /// The sound module's mixer, and stb_vorbis, which decodes its Ogg files.
 const SOUND_RUNTIME: &str = include_str!("../runtime/sound.c");
+/// Its MP3 and Ogg Vorbis encoders.
+const MP3_RUNTIME: &str = include_str!("../runtime/mp3.c");
+const VORBIS_RUNTIME: &str = include_str!("../runtime/vorbis.c");
 const STB_VORBIS_HEADER: &str = include_str!("../runtime/stb/stb_vorbis.h");
 /// The graphics module's default font (runtime/fonts/README.md).
 const DEFAULT_FONT: &[u8] = include_bytes!("../runtime/fonts/DejaVuSans-subset.ttf");
@@ -1421,6 +1424,8 @@ impl RuntimeSource {
         }
         if uses.sound_player {
             parts.push(("stb_vorbis.h", STB_VORBIS_HEADER));
+            parts.push(("mp3.c", MP3_RUNTIME));
+            parts.push(("vorbis.c", VORBIS_RUNTIME));
             flags.push("-DDESTRIER_SOUND_PLAYER".into());
         }
         // Part of the cache's key, so a build without frame pointers has its own.
@@ -2711,6 +2716,8 @@ fn web_runtime(compiler: &str, folder: &Path, parts: WebParts) -> Result<PathBuf
     }
     if sound_player {
         std::fs::write(folder.join("stb_vorbis.h"), STB_VORBIS_HEADER).map_err(write_error)?;
+        std::fs::write(folder.join("mp3.c"), MP3_RUNTIME).map_err(write_error)?;
+        std::fs::write(folder.join("vorbis.c"), VORBIS_RUNTIME).map_err(write_error)?;
     }
     std::fs::write(&runtime, &source).map_err(write_error)?;
     std::fs::write(folder.join("web.h"), WEB_HEADER).map_err(write_error)?;

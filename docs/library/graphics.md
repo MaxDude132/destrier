@@ -349,7 +349,7 @@ scene #f4ecd8
 
 The blur is done once per shape and size and kept with the scene's images, so a shadow that does not change costs a picture like a `sprite`.
 
-`Color(red, green, blue, alpha)` takes parts from 0.0 to 1.0 (sRGB; `alpha` 1.0 is opaque), and `Color.hex("#e6812f")` reads CSS notation (`#rgb`, `#rrggbb`, `#rrggbbaa`); `color.to_hex()` writes it back. Shapes with an alpha below 1.0 blend over what is under them.
+`Color(red, green, blue, alpha)` takes parts from 0.0 to 1.0 (sRGB; `alpha` 1.0 is opaque), and `Color.hex("#e6812f")` reads CSS notation (`#rgb`, `#rrggbb`, `#rrggbbaa`); `color.to_hex()` writes it back, as does `"{color}"`. Colors are compared with `==`, sorted (by red, then green, blue and alpha), and kept in sets and map keys. Shapes with an alpha below 1.0 blend over what is under them.
 
 ### Images
 

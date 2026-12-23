@@ -367,3 +367,115 @@ wait()
     assert!(said.starts_with("silent: cannot write "), "{said}");
     assert_eq!(errors, "");
 }
+
+/// MP3 and Ogg files made by `encode`, read back by another program's
+/// decoder: they hold the same sound, as long, at each kind of rate, alone
+/// and in stereo.
+#[test]
+fn small_files_hold_the_sound_they_were_made_of() {
+    if cfg!(windows) {
+        // No `cc` there; the encoder is the same C.
+        return;
+    }
+    let work = work("small");
+    let decoder = work.join("decode");
+    let built = Command::new("cc")
+        .args(["-O2", "-w", "-o"])
+        .arg(&decoder)
+        .arg(root().join("tests/mp3/decode.c"))
+        .arg("-lm")
+        .output()
+        .expect("cc runs");
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    // One second: a low and a high note, and a knock at its middle.
+    std::fs::write(
+        work.join("program.dst"),
+        r#"from sound import encode, AudioFormat
+from files import write_file
+
+fun write(rate: Int, channels: Int, bitrate: Int) -> Unit ! FileError {
+    fun frame(index: Int) -> List<Float> {
+        t = index.to_float() / rate.to_float()
+        knock = if index == rate / 2 { 0.5 } else { 0.0 }
+        notes = (t * 440.0 * 6.283185307).sine() * 0.3 + (t * 1710.0 * 6.283185307).sine() * 0.1
+        [notes + knock, notes * 0.5 + knock].slice(0, channels)
+    }
+    samples = (0..rate).to_list().flat_map(frame)
+    mp3 = encode(samples, rate, channels, AudioFormat.Mp3, bitrate)
+    ogg = encode(samples, rate, channels, AudioFormat.Ogg, bitrate)
+    write_file("{rate}-{channels}.mp3", mp3)!
+    write_file("{rate}-{channels}.ogg", ogg)!
+}
+
+write(44100, 1, 128)!
+write(48000, 2, 192)!
+write(22050, 2, 96)!
+write(8000, 1, 32)!
+"#,
+    )
+    .unwrap();
+    let ran = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["run", "program.dst"])
+        .current_dir(&work)
+        .env("DESTRIER_CHECK_LEAKS", "1")
+        .output()
+        .expect("dst runs");
+    assert!(
+        ran.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let sounds = [(44100, 1), (48000, 2), (22050, 2), (8000, 1)];
+    // Decoders give an MP3's sound 1,057 samples late (the first frame
+    // tells players, which leave them out).
+    let kinds = [("mp3", 1057), ("ogg", 0)];
+    for ((rate, channels), (kind, late)) in sounds
+        .into_iter()
+        .flat_map(|sound| kinds.map(|kind| (sound, kind)))
+    {
+        let name = format!("{rate}-{channels}.{kind}");
+        let heard = work.join("heard.f32");
+        let read = Command::new(&decoder)
+            .arg(work.join(&name))
+            .arg(&heard)
+            .output()
+            .expect("the decoder runs");
+        assert_eq!(
+            String::from_utf8_lossy(&read.stdout),
+            format!("{rate} {channels} 0\n"),
+            "{name}"
+        );
+        let heard: Vec<f64> = std::fs::read(&heard)
+            .unwrap()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes) as f64)
+            .collect();
+        if kind == "ogg" {
+            assert_eq!(heard.len(), rate * channels, "{name}");
+        }
+        let (mut sound, mut noise) = (0.0, 0.0);
+        for index in 0..rate * channels {
+            let t = (index / channels) as f64 / rate as f64;
+            let side = if index % channels == 0 { 1.0 } else { 0.5 };
+            let knock = if index / channels == rate / 2 {
+                0.5
+            } else {
+                0.0
+            };
+            let turn = std::f64::consts::TAU * t;
+            let sample = ((440.0 * turn).sin() * 0.3 + (1710.0 * turn).sin() * 0.1) * side + knock;
+            let away = sample - heard[index + late * channels];
+            sound += sample * sample;
+            noise += away * away;
+        }
+        let decibels = 10.0 * (sound / noise).log10();
+        assert!(decibels > 25.0, "{name}: {decibels:.1} dB");
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
