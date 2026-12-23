@@ -2020,6 +2020,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "destrier_compare_string" => {
                 self.context.i64_type().fn_type(&[pointer, pointer], false)
             }
+            "destrier_string_count_lines" | "destrier_string_count_words" => {
+                self.context.i64_type().fn_type(&[pointer], false)
+            }
             "destrier_string_split" | "destrier_string_replace" => {
                 pointer_return.fn_type(&[pointer, pointer, pointer], false)
             }

@@ -492,11 +492,59 @@ fn redis() {
         "{errors}"
     );
 
+    // An id a row holds already is not given again, though the count of ids
+    // says so.
+    clear();
+    let taken = build(&work, "taken", &TAKEN_IDS.replace("LOCATION", &location));
+    let output = run(&work, &taken, 4);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "1\n2\n3\n4\n5\n5\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
     clear();
     race(&work, &url);
     clear();
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// Sets Redis's count of a table's ids back, under rows that hold them.
+const TAKEN_IDS: &str = r#"from redis import redis, RedisError
+from sql import SqlError
+
+database Keys on LOCATION {
+}
+
+database Notes on LOCATION {
+    table Note {
+        text: String unique
+    }
+}
+
+fun fill() -> Unit ! SqlError {
+    atomic {
+        print(Note.create("a")!.id)
+        print(Note.create("b")!.id)
+    }
+    print(Note.create("c")!.id)
+}
+
+fun rewind() -> Unit ! RedisError {
+    Keys.run(["SET", "t:note:next", "1"])!
+}
+
+fun more() -> Unit ! SqlError {
+    print(Note.create("d")!.id)
+    print(Note.create("e")!.id)
+    print(Note.count()!)
+}
+
+fill()!
+rewind()!
+more()!
+"#;
 
 /// Programs that each add 1 to one row many times at once, reading it
 /// first, inside `atomic`: no addition may be lost, and none may fail. On

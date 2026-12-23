@@ -1,0 +1,30 @@
+// `text.words().length()` and `text.lines().length()` count without making the
+// list; they give what the list's length is. And `replace` over many places.
+fun check(text: String) -> Unit {
+    words = text.words()
+    lines = text.lines()
+    print("{text.words().length()} {words.length()} {text.lines().length()} {lines.length()}")
+}
+
+fun spaced(n: Int) -> String {
+    gap = if n % 3 == 0 { "\t\n" } else if n % 3 == 1 { " " } else { "\r\n\r\n" }
+    "{n}" + gap + "é".repeat(n % 5)
+}
+
+check("")
+check("   ")
+check("one")
+check(" two words ")
+check("sixteen letters!")
+check("sixteen letters! and then some more of them, past two blocks\tof sixteen")
+check("a\nb\r\nc\n")
+check("\n\n")
+check("é ü ß x y\tz")
+check((0..100).map(spaced).to_list().join(" "))
+
+many = "ab-".repeat(40)
+print(many.replace("-", ""))
+print(many.replace("ab", "abc").length())
+print(many.replace("b-a", "").length())
+print("aaaa".replace("aa", "b"))
+print("same".replace("x", "y"))

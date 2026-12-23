@@ -889,13 +889,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     pub(super) fn new_profile(&mut self) -> PointerValue<'ctx> {
         let i64_type = self.context.i64_type();
         let pointer_type = self.context.ptr_type(inkwell::AddressSpace::default());
-        // runs, average, depth limit, and the order of an in-order run.
+        // runs, average, depth limit, the order of an in-order run, and how
+        // long runs take on the pool and in order.
         let profile_type = self.context.struct_type(
             &[
                 i64_type.into(),
                 i64_type.into(),
                 i64_type.into(),
                 pointer_type.into(),
+                i64_type.into(),
+                i64_type.into(),
             ],
             false,
         );

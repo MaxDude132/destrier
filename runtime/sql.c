@@ -1618,6 +1618,88 @@ static void prepared_keep(Sqlite *sqlite, uint64_t hash, const char *statement,
 // `vector_decimal`, reading a number of a vector's text, is in runtime.c
 // (`to_float` reads with it too).
 
+// How many of eight characters are digits before the first that is not, and
+// what they write (`eight` is them, the first in its lowest byte).
+static inline int leading_digits(uint64_t eight, uint64_t *value) {
+    eight ^= UINT64_C(0x3030303030303030);
+    // The high bit of each byte that is no digit, right for the first.
+    uint64_t others =
+        ((eight + UINT64_C(0x7676767676767676)) | eight) & UINT64_C(0x8080808080808080);
+    int count = others == 0 ? 8 : __builtin_ctzll(others) / 8;
+    // The digits alone, zeros before them; then pairs, fours, eight. In two
+    // steps, as all 64 bits go when there is none.
+    eight = eight << ((8 - count) * 4) << ((8 - count) * 4);
+    eight = (eight * 2561) >> 8;
+    eight = ((eight & UINT64_C(0x00FF00FF00FF00FF)) * 6553601) >> 16;
+    *value = ((eight & UINT64_C(0x0000FFFF0000FFFF)) * UINT64_C(42949672960001)) >> 32;
+    return count;
+}
+
+// Reads what most of a vector's numbers are, `[-]d.d...` with at most 19
+// digits after the point: false for another shape, and near the end of the
+// text, which `vector_decimal` then reads. Rounded as `strtod` rounds (see
+// `decimal_quotient`). The sign and the number of digits change from one
+// number to the next, which a processor guesses badly, so nothing branches
+// on them but the digits past the sixteenth.
+static inline bool vector_short_decimal(const char *text, size_t length, size_t *used,
+                                        double *out) {
+#if defined(__SIZEOF_INT128__) && defined(__BYTE_ORDER__) && \
+    __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    static const uint64_t powers[] = {1,      10,      100,      1000,     10000,
+                                      100000, 1000000, 10000000, 100000000};
+    if (length < 24) {
+        return false;
+    }
+    size_t negative = text[0] == '-';
+    size_t at = negative;
+    uint64_t mantissa = (uint64_t)(unsigned char)text[at] - '0';
+    if (mantissa > 9 || text[at + 1] != '.') {
+        return false;
+    }
+    at += 2;
+    uint64_t first;
+    uint64_t second;
+    memcpy(&first, text + at, sizeof first);
+    memcpy(&second, text + at + 8, sizeof second);
+    int digits = leading_digits(first, &first);
+    // Where the first eight end the number, the others are not its digits:
+    // a comma, which is no digit, is read in place of them.
+    second = digits == 8 ? second : (uint64_t)',';
+    mantissa = mantissa * powers[digits] + first;
+    int more = leading_digits(second, &second);
+    mantissa = mantissa * powers[more] + second;
+    digits += more;
+    char next = text[at + (size_t)digits];
+    while (digits >= 16 && next >= '0' && next <= '9') {
+        // Nineteen digits in all, those before the point too, stay below
+        // 2^64.
+        if (digits == 19 || mantissa > UINT64_C(999999999999999999)) {
+            return false;
+        }
+        mantissa = mantissa * 10 + (uint64_t)(next - '0');
+        digits++;
+        next = text[at + (size_t)digits];
+    }
+    double value;
+    if (digits == 0 || next == 'e' || next == 'E' || mantissa == 0 ||
+        !decimal_quotient(mantissa, digits, &value)) {
+        return false;
+    }
+    uint64_t bits;
+    memcpy(&bits, &value, sizeof bits);
+    bits |= (uint64_t)negative << 63;
+    memcpy(out, &bits, sizeof bits);
+    *used = at + (size_t)digits;
+    return true;
+#else
+    (void)text;
+    (void)length;
+    (void)used;
+    (void)out;
+    return false;
+#endif
+}
+
 // The numbers of a vector's text, `[1,2.5,3]`, into `numbers` (of `*room`
 // numbers, grown as needed): their count, or -1 when the text is not a
 // vector.
@@ -1642,7 +1724,8 @@ static int64_t vector_numbers_in(const char *text, size_t length, double **numbe
         size_t start = at;
         size_t used = 0;
         double number;
-        bool read = vector_decimal(text + at, length - at, &used, &number);
+        bool read = vector_short_decimal(text + at, length - at, &used, &number) ||
+                    vector_decimal(text + at, length - at, &used, &number);
         if (read) {
             at += used;
             while (at < length && isspace((unsigned char)text[at])) {

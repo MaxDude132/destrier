@@ -237,6 +237,39 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 return result;
             }
 
+            // `text.words().length()` counts: no list of the words.
+            if field.name == "length"
+                && arguments.is_empty()
+                && let ExpressionKind::Call {
+                    callee: cutting,
+                    arguments: none,
+                } = &object.kind
+                && none.is_empty()
+                && let ExpressionKind::Field {
+                    object: text,
+                    field: pieces,
+                } = &cutting.kind
+                && matches!(pieces.name.as_str(), "words" | "lines")
+                && matches!(
+                    self.checked.expression_types.get(&text.span),
+                    Some(Type::String)
+                )
+            {
+                let (receiver, owned) = self.lower_operand(text)?;
+                if receiver.ty == CType::Never {
+                    return Ok(receiver);
+                }
+                let function = format!("destrier_string_count_{}", pieces.name);
+                let count = self
+                    .call_runtime_value(&function, &[receiver.value])?
+                    .into_int_value();
+                self.done_with(&receiver, owned)?;
+                return Ok(Value {
+                    value: self.int_from_count(count)?.into(),
+                    ty: CType::Int,
+                });
+            }
+
             let (receiver, owned) = self.lower_operand(object)?;
             if receiver.ty == CType::Never {
                 return Ok(receiver);
