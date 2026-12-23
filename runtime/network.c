@@ -239,11 +239,21 @@ static int net_bind(const char *host, const char *port, int type, char **error) 
     }
     int fd = -1, problem = EADDRNOTAVAIL;
     for (struct addrinfo *each = found; each != NULL && fd < 0; each = each->ai_next) {
+#ifdef SOCK_CLOEXEC
         fd = socket(each->ai_family, each->ai_socktype | SOCK_CLOEXEC, each->ai_protocol);
+#else
+        fd = socket(each->ai_family, each->ai_socktype, each->ai_protocol);
+#endif
         if (fd < 0) {
             problem = errno;
             continue;
         }
+#ifndef SOCK_CLOEXEC
+        // Apple's systems: no SOCK_CLOEXEC, and SIGPIPE turned off per socket.
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        int quiet = 1;
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &quiet, sizeof quiet);
+#endif
 #ifndef DESTRIER_WINDOWS
         // (On Windows this would let two programs share the port.)
         int on = 1;
