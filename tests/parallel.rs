@@ -79,6 +79,8 @@ fn run(executable: &Path, work: &Work, threads: usize, stats: bool) -> Run {
         .current_dir(&work.0)
         .env("DESTRIER_CHECK_LEAKS", "1")
         .env("DESTRIER_THREADS", threads.to_string())
+        // Text as wide on every machine.
+        .env("DESTRIER_SYSTEM_FONTS", "0")
         .stdin(Stdio::null());
     if stats {
         command.env("DESTRIER_STATS", "1");
