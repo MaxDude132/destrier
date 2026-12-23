@@ -708,16 +708,33 @@ static inline int socket_blocking(int fd, int blocking) {
 // POSIX systems the first to reach `_exit` wins, but on Windows a second
 // `exit` can end the process with its own code while the first runs the
 // `atexit` work. Later ones here wait for the process to end instead.
+//
+// `_cexit` runs the `atexit` work, last registered first. What the C
+// libraries registered before the program started (the pthread library's
+// end, thread variables) comes after the runtime's own, while the pool's
+// threads still run: about 1 program in 4000 then crashed at its end
+// (0xC0000409). `destrier_win_leave`, registered before any other work of
+// the runtime, ends the process between the two.
 #include <process.h>
+static volatile LONG destrier_win_leaving = 0;
+static UINT destrier_win_code = 0;
+static inline void destrier_win_leave(void) {
+    // Reached without `destrier_win_exit` (a library's own `exit`): the code
+    // is not known here, and the C library goes on as it does.
+    if (destrier_win_leaving != 0) {
+        fflush(NULL);
+        TerminateProcess(GetCurrentProcess(), destrier_win_code);
+    }
+}
 static inline _Noreturn void destrier_win_exit(int code) {
-    static volatile LONG leaving = 0;
-    if (InterlockedCompareExchange(&leaving, 1, 0) != 0) {
+    if (InterlockedCompareExchange(&destrier_win_leaving, 1, 0) != 0) {
         for (;;) {
             Sleep(INFINITE);
         }
     }
-    // The `atexit` work and flushing, then the end with this code: through
-    // `ExitProcess`, threads still running could end it with another.
+    destrier_win_code = (UINT)code;
+    // Through `ExitProcess`, threads still running could end the process
+    // with another code.
     _cexit();
     TerminateProcess(GetCurrentProcess(), (UINT)code);
     for (;;) {
