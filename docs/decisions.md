@@ -233,5 +233,8 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Type arguments and type parameters may end with a comma | 2026-12-23 | [item 345](spec-questions.md#item-345) |
 | `dst graph` shows the code that compiler-written code stands for | 2026-12-23 | [item 346](spec-questions.md#item-346) |
 | MySQL, MariaDB and MongoDB are gone from the language: databases are SQLite, Postgres and Redis; importing `mysql`, `mariadb` or `mongo`, or a `mysql://`, `mariadb://` or `mongodb://` address, is a compile error saying so | 2026-12-23 | [item 347](spec-questions.md#item-347) |
+| `encode` writes MP3 and Ogg Vorbis files, with encoders of its own | 2026-12-23 | [item 348](spec-questions.md#item-348) |
+| Middleware runs for every file the server sends | 2026-12-23 | [item 349](spec-questions.md#item-349) |
+| A `Color` is compared, printed and sorted | 2026-12-23 | [item 350](spec-questions.md#item-350) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

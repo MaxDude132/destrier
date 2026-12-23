@@ -93,6 +93,40 @@ class Color {
         all = if self.alpha < 1.0 { parts + [byte(self.alpha)] } else { parts }
         "#" + (Bytes.from_list(all) ?? "".to_bytes()).to_hex()
     }
+
+    // As `to_hex`: `Color.hex("{color}")` is the color again, to the
+    // nearest 255th.
+    fun to_string() -> String {
+        self.to_hex()
+    }
+
+    // The same four parts, exactly.
+    fun equals(other: Color) -> Bool {
+        self.red == other.red &&
+            self.green == other.green &&
+            self.blue == other.blue &&
+            self.alpha == other.alpha
+    }
+
+    // By red, then green, blue and alpha: an order for sets, map keys and
+    // `sort`, which says nothing of how colors look.
+    fun compare(other: Color) -> Int {
+        fun order(first: Float, second: Float) -> Int {
+            if first < second { -1 } else { if first > second { 1 } else { 0 } }
+        }
+        red = order(self.red, other.red)
+        green = order(self.green, other.green)
+        blue = order(self.blue, other.blue)
+        if red != 0 {
+            red
+        } else if green != 0 {
+            green
+        } else if blue != 0 {
+            blue
+        } else {
+            order(self.alpha, other.alpha)
+        }
+    }
 }
 
 // A point in a 2D scene, in logical pixels from the top left corner.

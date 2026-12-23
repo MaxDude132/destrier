@@ -1,0 +1,21 @@
+// Samples written as MP3 files (issue #376): as many bytes a second as
+// asked, whatever they hold. tests/sound.rs listens to them.
+from sound import encode, AudioFormat
+
+fun wave(index: Int) -> Float {
+    (index.to_float() * 0.0627).sine() * 0.5
+}
+
+fun shown(name: String, bytes: Bytes) -> Unit {
+    print("{name}: {bytes.length()} bytes, {bytes.slice(0, 4).to_hex()}")
+}
+
+second = (0..44100).to_list().map(wave)
+shown("192 thousand bits", encode(second, format = AudioFormat.Mp3))
+shown("64", encode(second, format = AudioFormat.Mp3, bitrate = 64))
+shown("the nearest to 1000", encode(second, format = AudioFormat.Mp3, bitrate = 1000))
+shown("two channels", encode(second, 22050, 2, AudioFormat.Mp3, 96))
+shown("a slow rate", encode(second, 8000, format = AudioFormat.Mp3, bitrate = 1))
+shown("nothing", encode([], format = AudioFormat.Mp3))
+// Other formats have no use for a bitrate.
+print(encode(second, bitrate = 8) == encode(second))

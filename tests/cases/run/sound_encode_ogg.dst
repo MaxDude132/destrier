@@ -1,0 +1,35 @@
+// Samples written as Ogg Vorbis files (issue #376): the samples whole, at
+// any rate, in one to eight channels. tests/sound.rs listens to them.
+from sound import encode, AudioFormat
+
+fun wave(index: Int) -> Float {
+    // Two notes and a hiss: a simple sound takes less than what is asked.
+    hiss = (index * 7919 % 2003).to_float() / 1001.5 - 1.0
+    (index.to_float() * 0.0627).sine() * 0.3 + (index.to_float() * 0.31).sine() * 0.1 + hiss * 0.2
+}
+
+// How many samples a channel holds, as the file's last page says.
+fun ends(bytes: Bytes) -> Int {
+    fun starts(place: Int) -> Bool {
+        bytes.slice(place, place + 4).to_hex() == "4f676753"
+    }
+    fun part(byte: Int) -> Int {
+        page = (0..bytes.length()).to_list().filter(starts).last() ?? panic("no page")
+        (bytes.get(page + 6 + byte) ?? 0) * (1 << 8 * byte)
+    }
+    (0..4).to_list().map(part).sum()
+}
+
+// About `bitrate`: the tables at the start add 2 KB, much for
+// a short sound.
+fun shown(name: String, bytes: Bytes, seconds: Float, bitrate: Float) -> Unit {
+    size = bytes.length().to_float() * 8.0 / 1000.0 / seconds / bitrate
+    print("{name}: {bytes.slice(0, 4).to_hex()}, {ends(bytes)} samples, {size > 0.9 && size < 1.2}")
+}
+
+many = (0..88200).to_list().map(wave)
+shown("one channel", encode(many, format = AudioFormat.Ogg, bitrate = 96), 2.0, 96.0)
+shown("two", encode(many, channels = 2, format = AudioFormat.Ogg, bitrate = 128), 1.0, 128.0)
+shown("six, slower", encode(many, 14700, 6, AudioFormat.Ogg, 160), 1.0, 160.0)
+print(ends(encode([], format = AudioFormat.Ogg)))
+print(ends(encode([0.5], format = AudioFormat.Ogg)))

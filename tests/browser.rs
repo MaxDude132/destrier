@@ -1559,6 +1559,88 @@ fn a_server_renders_a_deep_link_with_its_content() {
 }
 
 #[test]
+fn middleware_runs_for_the_frontend() {
+    if !tools() {
+        return;
+    }
+    let work = work("watched");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    copy(
+        &root().join("tests/browser/blog.dst"),
+        &work.join("web/blog.dst"),
+    );
+    let program = BLOG_SERVER
+        .replace("text_response,", "text_response, security_headers,")
+        .replace("import Response", "import Request, Response")
+        .replace(
+            "app = Server(frontend = \"web/blog.dst\")",
+            r#"app = Server(frontend = "web/blog.dst", middleware = [security_headers()])
+
+@app.middleware
+fun watch(request: Request, next: (Request) -> Response) -> Response {
+    response = next(request)
+    response.with(headers = response.headers.with("x-saw", "{response.status}"))
+}"#,
+        );
+    std::fs::write(work.join("site.dst"), program).unwrap();
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut child = Command::new(work.join("site"))
+        .current_dir(&work)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the server starts");
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let first = lines.next().expect("a line").expect("text");
+    let port: u16 = first
+        .rsplit(':')
+        .next()
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("no port in `{first}`"));
+    // A page rendered for the request, with its own status.
+    for (path, code, text) in [
+        ("/blog/hello", 200, "<p>the text of hello</p>"),
+        ("/blog/gone", 404, "<h1>Not found</h1>"),
+    ] {
+        let (status, head, body) = get_html_head(port, path);
+        let head = head.to_lowercase();
+        assert!(status.contains(&code.to_string()), "{status}");
+        assert!(head.contains(&format!("x-saw: {code}")), "{head}");
+        assert!(head.contains("x-frame-options: deny"), "{head}");
+        // The default policy would keep the page's program from starting.
+        assert!(!head.contains("content-security-policy"), "{head}");
+        assert!(!head.contains("x-destrier-file"), "{head}");
+        let page = bare(&String::from_utf8_lossy(&body));
+        assert!(page.contains(text), "{page}");
+    }
+    let (status, head, _) = get_html_head(port, "/blog/old");
+    let head = head.to_lowercase();
+    assert!(status.contains("301"), "{status}");
+    assert!(head.contains("location: /blog/new"), "{head}");
+    assert!(head.contains("x-saw: 301"), "{head}");
+    // Its program, and a route's answer.
+    let (status, head, body) = get(port, "/blog.wasm");
+    assert!(
+        status.contains("200") && head.contains("x-saw: 200"),
+        "{head}"
+    );
+    assert_eq!(&body[..4], b"\0asm");
+    let (_, head, body) = get(port, "/api/posts/hello");
+    let head = head.to_lowercase();
+    assert!(head.contains("x-saw: 200"), "{head}");
+    assert!(head.contains("content-security-policy"), "{head}");
+    assert_eq!(body, b"the text of hello");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[test]
 fn a_static_build_renders_paths_from_a_data_folder() {
     if !tools() {
         return;

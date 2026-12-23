@@ -430,6 +430,8 @@ static Adapter1 web_request_adapter;
 static DestrierTlsServer *web_tls;
 static int web_stop[2] = {-1, -1};
 static WebFields web_mounts;   // alternating: path, folder
+// Whether the app has middleware: its files then go through it.
+static bool web_layered = false;
 static WebFields web_caches;   // alternating: path, `cache-control`
 static WebFields web_sockets;  // websocket paths, by index
 static size_t web_body_limit = WEB_BODY_LIMIT;
@@ -451,6 +453,18 @@ typedef struct WebMessage {
     struct WebMessage *next;
 } WebMessage;
 
+// A file found for the middleware: what it answers with, kept until the
+// middleware has seen its head (see web_state_file).
+typedef struct WebFound {
+    int status;
+    WebText head;  // as HTTP writes it
+    // Its body: an open file, or bytes of the program, or bytes of its own.
+    int descriptor;  // -1 for none
+    const char *bytes;
+    char *owned;
+    long long length;
+} WebFound;
+
 typedef struct WebConnection {
     int socket;
     DestrierTls *tls;
@@ -466,6 +480,9 @@ typedef struct WebConnection {
     bool http10;
     bool head_only;
     bool stream_started;
+    // Set while a file is looked up for the middleware: what would be sent
+    // goes there.
+    WebFound *holding;
     // The files of the request's uploads, deleted once it is answered.
     char **uploads;
     size_t upload_count;
@@ -886,6 +903,10 @@ static bool web_send(WebConnection *connection, const char *bytes, size_t length
 }
 
 static bool web_send_text(WebConnection *connection, WebText *text) {
+    if (connection->holding != NULL) {
+        web_add(&connection->holding->head, text->bytes, text->length);
+        return true;
+    }
     return web_send(connection, text->bytes, text->length);
 }
 
@@ -2464,6 +2485,8 @@ static void web_delete_test_uploads(void) {
 // What the `server` module asks of the runtime, by operation: rate limits,
 // the memory session store, and reading forms and basic auth for `app.test`.
 // Arguments and results are fields.
+static void web_state_file(char *call, bool pages, WebText *out);
+
 String *destrier_server_state(String *operation, String *arguments) {
     char *items[3];
     size_t lengths[3];
@@ -2476,7 +2499,11 @@ String *destrier_server_state(String *operation, String *arguments) {
         }
         return web_jobs_state(name, arguments);
     }
-    if (strcmp(name, "rate") == 0) {
+    if (strcmp(name, "file") == 0) {
+        web_state_file(items[0], items[1][0] == '1', &out);
+    } else if (strcmp(name, "layered") == 0) {
+        web_layered = true;
+    } else if (strcmp(name, "rate") == 0) {
         // A bucket of `limit` requests, filling again over `window`
         // milliseconds. Gives whether this one may go, how many are left,
         // the seconds until it is full and until the next may go.
@@ -3544,6 +3571,12 @@ static int web_page(WebConnection *connection, WebRequest *request, bool keep_al
     web_add(&reply, "\r\n", 2);
     bool sent = web_send_text(connection, &reply);
     free(reply.bytes);
+    if (connection->holding != NULL) {
+        connection->holding->owned = body.bytes;
+        connection->holding->bytes = body.bytes;
+        connection->holding->length = (long long)body.length;
+        return status;
+    }
     if (sent && !connection->head_only) {
         web_send(connection, body.bytes, body.length);
     }
@@ -3599,8 +3632,11 @@ static int web_send_embedded(WebConnection *connection, WebRequest *request,
         embedded = packed;
         file.length = (long long)packed->length;
     }
-    if (web_send_file_head(connection, request, &file, keep_alive) && file.status != 304 &&
-        !connection->head_only) {
+    bool sent = web_send_file_head(connection, request, &file, keep_alive);
+    if (connection->holding != NULL) {
+        connection->holding->bytes = (const char *)embedded->bytes;
+        connection->holding->length = file.length;
+    } else if (sent && file.status != 304 && !connection->head_only) {
         web_send(connection, (const char *)embedded->bytes, embedded->length);
     }
     return file.status;
@@ -3799,6 +3835,20 @@ static int web_frontend_file(WebConnection *connection, WebRequest *request, boo
 }
 #endif
 
+// Sends what is left of an open file.
+static void web_send_open_file(WebConnection *connection, int descriptor) {
+    char chunk[65536];
+    for (;;) {
+        ssize_t got = read(descriptor, chunk, sizeof chunk);
+        if (got < 0 && errno == EINTR) {
+            continue;
+        }
+        if (got <= 0 || !web_send(connection, chunk, (size_t)got)) {
+            break;
+        }
+    }
+}
+
 // Serves a file from a folder given in `files`, when the path is under one
 // and the file exists. Otherwise the app answers.
 static bool web_static(WebConnection *connection, WebRequest *request, bool keep_alive,
@@ -3898,17 +3948,14 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
     bool sent = web_send_file_head(connection, request, &sending, keep_alive) &&
                 sending.status != 304;
     free(file.bytes);
+    if (connection->holding != NULL) {
+        connection->holding->descriptor = descriptor;
+        connection->holding->length = sending.length;
+        *status = sending.status;
+        return true;
+    }
     if (sent && !connection->head_only) {
-        char chunk[65536];
-        for (;;) {
-            ssize_t got = read(descriptor, chunk, sizeof chunk);
-            if (got < 0 && errno == EINTR) {
-                continue;
-            }
-            if (got <= 0 || !web_send(connection, chunk, (size_t)got)) {
-                break;
-            }
-        }
+        web_send_open_file(connection, descriptor);
     }
     close(descriptor);
     *status = sending.status;
@@ -4385,6 +4432,9 @@ typedef struct WebCall {
     String *reason;
     Map *headers;
     String *body;
+    // The file the app was told of, sent if its response still is the file's.
+    bool found;
+    WebFound held;
 } WebCall;
 
 static WebCall *web_call_of(int64_t word) {
@@ -4425,7 +4475,19 @@ static void web_call_query(WebCall *call) {
     }
 }
 
+static void web_let_go(WebCall *call) {
+    if (call->found) {
+        free(call->held.head.bytes);
+        free(call->held.owned);
+        if (call->held.descriptor >= 0) {
+            close(call->held.descriptor);
+        }
+        call->found = false;
+    }
+}
+
 static void web_call_free(WebCall *call) {
+    web_let_go(call);
     free(call->parts.bytes);
     for (size_t index = 0; index < call->query_count; index++) {
         destrier_release(call->query[index]);
@@ -4593,16 +4655,138 @@ String *destrier_server_reply(int64_t word, int64_t status_word, String *reason,
     return destrier_string_new("", 0);
 }
 
+// The header that marks a response as a file's (see web_state_file): never
+// sent.
+#define WEB_FILE_MARK "x-destrier-file"
+
+// Whether the response's headers still have the mark.
+static bool web_marked(const MapNode *node) {
+    if (node == NULL) {
+        return false;
+    }
+    const String *name = *(String *const *)node->entry;
+    return (name->length == sizeof WEB_FILE_MARK - 1 &&
+            memcmp(name->bytes, WEB_FILE_MARK, sizeof WEB_FILE_MARK - 1) == 0) ||
+           web_marked(node->left) || web_marked(node->right);
+}
+
 // The headers of a `Map<String, String>`, in key order, into the head.
 static void web_head_map(WebHead *head, const MapNode *node, int64_t offset) {
     while (node != NULL) {
         web_head_map(head, node->left, offset);
         String *name = *(String *const *)node->entry;
         String *value = *(String *const *)(node->entry + offset);
-        web_head_header(head, name->bytes, (size_t)name->length, value->bytes,
-                        (size_t)value->length);
+        if (name->length != sizeof WEB_FILE_MARK - 1 ||
+            memcmp(name->bytes, WEB_FILE_MARK, sizeof WEB_FILE_MARK - 1) != 0) {
+            web_head_header(head, name->bytes, (size_t)name->length, value->bytes,
+                            (size_t)value->length);
+        }
         node = node->right;
     }
+}
+
+static void web_state_field(WebText *out, const char *bytes, size_t length) {
+    web_add_length(out, length);
+    web_add(out, bytes, length);
+}
+
+// `server_state("file", call, pages)`: the file served at the request's
+// path, for the app's middleware to see before it is sent. `pages` looks
+// for the frontend's pages, once no route answered; else for its other
+// files and those of `files` and the media folder. Writes its status,
+// reason and headers as fields, or nothing. Its body stays here: a large
+// file is never read into the program.
+static void web_state_file(char *call_text, bool pages, WebText *out) {
+    WebCall *call = (WebCall *)(intptr_t)strtoll(call_text, NULL, 10);
+    if (call == NULL) {
+        return;
+    }
+    web_let_go(call);
+    WebConnection *connection = call->connection;
+    call->held = (WebFound){.descriptor = -1};
+    connection->holding = &call->held;
+    int status = 0;
+    if (!pages) {
+        if (!web_static(connection, call->request, true, &status)) {
+            status = 0;
+        }
+    }
+#ifdef DESTRIER_FRONTEND
+    else {
+        status = web_frontend_file(connection, call->request, true, true);
+        if (status == 0) {
+            status = web_page_route(connection, call->request, true);
+        }
+    }
+#endif
+    connection->holding = NULL;
+    call->found = true;
+    if (status == 0) {
+        web_let_go(call);
+        return;
+    }
+    call->held.status = status;
+    char number[16];
+    snprintf(number, sizeof number, "%d", status);
+    web_state_field(out, number, strlen(number));
+    // The head's first line ends with the reason, after "HTTP/1.1 200 ".
+    // The server writes some of the others itself.
+    static const char *const own[] = {"content-length", "date", "server", "connection"};
+    const char *at = call->held.head.bytes;
+    const char *end = at + call->held.head.length;
+    const char *line = memmem(at, (size_t)(end - at), "\r\n", 2);
+    web_state_field(out, at + 13, (size_t)(line - at) - 13);
+    while ((at = memmem(at, (size_t)(end - at), "\r\n", 2)) != NULL) {
+        at += 2;
+        const char *colon = memchr(at, ':', (size_t)(end - at));
+        const char *stop = memmem(at, (size_t)(end - at), "\r\n", 2);
+        if (colon == NULL || stop == NULL || colon > stop) {
+            break;
+        }
+        bool mine = false;
+        for (size_t index = 0; index < sizeof own / sizeof own[0]; index++) {
+            mine = mine || (strlen(own[index]) == (size_t)(colon - at) &&
+                            memcmp(own[index], at, (size_t)(colon - at)) == 0);
+        }
+        if (!mine) {
+            web_state_field(out, at, (size_t)(colon - at));
+            web_state_field(out, colon + 2, (size_t)(stop - colon - 2));
+        }
+        at = stop;
+    }
+}
+
+// Sends the file found, with the status and headers the app answered.
+static int web_send_held(WebConnection *connection, WebCall *call, bool keep_alive) {
+    WebFound *held = &call->held;
+    WebHead head;
+    web_head_start(&head, call->status, call->reason->bytes, (size_t)call->reason->length);
+    web_head_map(&head, call->headers->root, value_offset(call->headers->key_type));
+    WebText *text = &head.text;
+    int status = head.status;
+    bool bodiless = status < 200 || status == 204 || status == 304;
+    if (!bodiless) {
+        web_add_format(text, "content-length: %lld\r\n", held->length);
+    }
+    if (head.has_server) {
+        web_add_date(text);
+        web_add_c(text, keep_alive ? "connection: keep-alive\r\n" : "connection: close\r\n");
+    } else {
+        web_add_common_headers(text, keep_alive);
+    }
+    web_add(text, "\r\n", 2);
+    bool sent = web_send(connection, text->bytes, text->length);
+    if (!text->borrowed) {
+        free(text->bytes);
+    }
+    if (sent && !bodiless && !connection->head_only) {
+        if (held->descriptor >= 0) {
+            web_send_open_file(connection, held->descriptor);
+        } else {
+            web_send(connection, held->bytes, (size_t)held->length);
+        }
+    }
+    return status;
 }
 
 // Sends the response `server_reply` kept. Gives its status.
@@ -4665,7 +4849,8 @@ static void web_flush_output(void) {
 // clears `keep_alive` when the connection must close after it.
 static int web_answer_request(WebConnection *connection, WebRequest *request, bool *keep_alive) {
     int status = 0;
-    if (web_static(connection, request, *keep_alive, &status)) {
+    // With middleware, the app asks for the file itself (web_state_file).
+    if (!web_layered && web_static(connection, request, *keep_alive, &status)) {
         return status;
     }
     web_turn_begin();
@@ -4701,12 +4886,22 @@ static int web_answer_request(WebConnection *connection, WebRequest *request, bo
         destrier_release(response);
     } else {
         destrier_release(response);
+        // Not when the app changed the status: a refusal must not send the
+        // file with it.
+        if (call.found && call.body->length == 0 && call.status == call.held.status &&
+            web_marked(call.headers->root)) {
+            status = web_send_held(connection, &call, *keep_alive);
+            web_call_free(&call);
+            web_turn_end();
+            web_delete_uploads(connection);
+            return status;
+        }
 #ifdef DESTRIER_FRONTEND
         int page_status = 0;
-        if (call.status == 404) {
+        if (call.status == 404 && !web_layered) {
             page_status = web_frontend_file(connection, request, *keep_alive, true);
         }
-        if (page_status == 0 && call.status == 404) {
+        if (page_status == 0 && call.status == 404 && !web_layered) {
             page_status = web_page_route(connection, request, *keep_alive);
         }
         if (page_status != 0) {

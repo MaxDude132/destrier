@@ -560,6 +560,112 @@ fn files_are_compressed_and_not_sent_again_unchanged() {
     assert_eq!((code, printed.as_str()), (0, "server: stopping\n"));
 }
 
+/// A folder's files on a server whose middleware sees every request.
+const WATCHED_FILES: &str = r#"from server import Server, cors
+from http import Request, Response
+
+app = Server(
+    files = Map("/static" -> "public"),
+    middleware = [cors(["https://other.example"])],
+)
+
+@app.middleware
+fun watch(request: Request, next: (Request) -> Response) -> Response {
+    if request.url.starts_with("/static/sub") && !request.headers.contains_key("x-member") {
+        return Response(403, "Forbidden", Map(), "members only".to_bytes())
+    }
+    response = next(request)
+    if request.url == "/static/hidden.txt" {
+        return response.with(status = 410)
+    }
+    if request.url == "/static/other.txt" {
+        return response.with(body = "in its place".to_bytes(), headers = Map())
+    }
+    response.with(headers = response.headers.with("x-saw", "{response.status}"))
+}
+
+@app.get("/hello")
+fun hello() -> String {
+    "hello"
+}
+
+app.serve(port = 0)!
+"#;
+
+#[test]
+fn middleware_runs_for_files() {
+    let served = Served::start_program("watched", WATCHED_FILES, &[]);
+    let big: Vec<u8> = (0..3_000_000u32)
+        .map(|at| (at.wrapping_mul(at) >> 7) as u8)
+        .collect();
+    std::fs::write(served.work.join("public/big.bin"), &big).unwrap();
+    for name in ["other.txt", "hidden.txt", "index.html.gz"] {
+        std::fs::write(served.work.join("public").join(name), "the file").unwrap();
+    }
+    // One connection for every request: each answer ends where it says.
+    let mut stream = BufReader::new(served.connect());
+    let mut ask = |request: &str, headers: &str| {
+        let asked = format!("{request} HTTP/1.1\r\nHost: test\r\n{headers}\r\n");
+        stream.get_mut().write_all(asked.as_bytes()).unwrap();
+        let mut head = String::new();
+        while !head.ends_with("\r\n\r\n") {
+            assert!(stream.read_line(&mut head).unwrap() > 0, "{head}");
+        }
+        let head = head.to_lowercase();
+        let length: usize = head
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .map_or(0, |length| length.parse().unwrap());
+        let sent = !request.starts_with("HEAD") && !head.starts_with("http/1.1 304");
+        let mut body = vec![0; if sent { length } else { 0 }];
+        stream.read_exact(&mut body).unwrap();
+        assert!(!head.contains("x-destrier-file"), "{head}");
+        (head, length, body)
+    };
+    let (head, _, body) = ask("GET /static/", "Origin: https://other.example\r\n");
+    assert!(head.starts_with("http/1.1 200"), "{head}");
+    assert!(head.contains("x-saw: 200"), "{head}");
+    assert!(head.contains("content-type: text/html"), "{head}");
+    assert!(
+        head.contains("access-control-allow-origin: https://other.example"),
+        "{head}"
+    );
+    assert!(head.contains("vary: accept-encoding, origin"), "{head}");
+    assert_eq!(body, b"<h1>hi</h1>\n");
+    let tag = head
+        .lines()
+        .find_map(|line| line.strip_prefix("etag: "))
+        .expect("a tag")
+        .to_string();
+    let (head, _, _) = ask("GET /static/", &format!("If-None-Match: {tag}\r\n"));
+    assert!(head.starts_with("http/1.1 304"), "{head}");
+    assert!(head.contains("x-saw: 304"), "{head}");
+    let (head, length, _) = ask("HEAD /static/big.bin", "");
+    assert!(head.contains("x-saw: 200"), "{head}");
+    assert_eq!(length, big.len());
+    let (_, _, body) = ask("GET /static/big.bin", "");
+    assert!(body == big, "a large file goes through whole");
+    // What a middleware refuses is not sent, and what it puts in a file's
+    // place is.
+    let (head, _, body) = ask("GET /static/sub/style.css", "");
+    assert!(head.starts_with("http/1.1 403"), "{head}");
+    assert_eq!(body, b"members only");
+    let (head, _, _) = ask("GET /static/sub/style.css", "X-Member: yes\r\n");
+    assert!(head.contains("content-type: text/css"), "{head}");
+    let (head, _, body) = ask("GET /static/hidden.txt", "");
+    assert!(head.starts_with("http/1.1 410"), "{head}");
+    assert_eq!(body, b"");
+    let (_, _, body) = ask("GET /static/other.txt", "");
+    assert_eq!(body, b"in its place");
+    // Routes and missing files as before.
+    let (head, _, body) = ask("GET /hello", "");
+    assert!(head.contains("x-saw: 200"), "{head}");
+    assert_eq!(body, b"hello");
+    let (head, _, _) = ask("GET /static/none.txt", "");
+    assert!(head.starts_with("http/1.1 404"), "{head}");
+    assert!(head.contains("x-saw: 404"), "{head}");
+}
+
 #[test]
 fn a_panic_is_a_500_and_undoes_the_handler() {
     let served = Served::start("panic", false);
