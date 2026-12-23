@@ -77,6 +77,8 @@ pub fn written_span(source: Span) -> Span {
 }
 
 fn fresh(source: Span) -> Span {
+    // Written for code that was written itself: what that one stands for.
+    let source = source_of(source);
     let start = NEXT_SPAN.fetch_add(1, Ordering::Relaxed);
     WRITTEN
         .lock()

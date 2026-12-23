@@ -44,7 +44,14 @@ from device import Preferences,
     Photo,
     PhotoError,
     PushError
-from device import located, photographed, push_token, Work, beside, work_asked, work_done
+from device import located,
+    photographed,
+    push_token,
+    save_answer,
+    Work,
+    beside,
+    work_asked,
+    work_done
 
 // ----- HTML ----------------------------------------------------------------
 
@@ -2788,7 +2795,7 @@ enum Command<M> {
         done: (Fetched) -> M
     }
     After { milliseconds: Int, message: M }
-    Save { key: String, value: String }
+    Save { key: String, value: String, done: ((() ! String) -> M)? = none }
     Load { key: String, done: (String?) -> M }
     Remove { key: String }
     // Asks the browser to keep the site's data for good (`ask`), or reads
@@ -2931,9 +2938,11 @@ fun after<M>(milliseconds: Int, message: M) -> Command<M> {
     Command.After(milliseconds, message)
 }
 
-// Keeps `value` in the browser's local storage under `key`.
-fun save<M>(key: String, value: String) -> Command<M> {
-    Command.Save(key, value)
+// Keeps `value` in the browser's local storage under `key`. `done` is told
+// whether it was kept, or why not: a browser gives a site about 5 MB, and
+// may give it none (`save("notes", text, done = Msg.Saved)`).
+fun save<M>(key: String, value: String, done: ((() ! String) -> M)? = none) -> Command<M> {
+    Command.Save(key, value, done)
 }
 
 // What local storage holds under `key`, or none.
@@ -3224,8 +3233,18 @@ class Page<S, M> {
 
     // The page without a browser, for tests: send it messages and look at
     // its state and HTML. It starts at `/`; `open` goes to another URL.
-    fun test() -> PageTest<S, M> {
-        PageTest(self, self.state, [], locate(self.routes, "/"))
+    // `storage` is what `save` kept before, which `load` answers (the
+    // page's own `run` too); with `storage_full`, `save` fails, as when the
+    // browser's storage is full.
+    fun test(storage: Map<String, String> = Map(), storage_full: Bool = false) -> PageTest<S, M> {
+        PageTest(
+            self,
+            self.state,
+            [],
+            locate(self.routes, "/"),
+            storage = storage,
+            storage_full = storage_full,
+        ).stored(self.run)
     }
 }
 
@@ -3432,11 +3451,41 @@ class PageTest<S, M> {
     location: Location
     // What the pointer is doing to each drawing, by its `id`.
     pointings: Map<String, Pointing<M>> = Map()
+    // What `save` kept, by key, and whether there is no room for more.
+    storage: Map<String, String> = Map()
+    storage_full: Bool = false
 
-    // The page after `update` handled `message`.
+    // The page after `update` handled `message`. What `save`, `load` and
+    // `remove` ask is done, and their messages handled.
     fun send(message: M) -> PageTest<S, M> {
         step = self.page.update(self.state, message)
-        self.with(state = step.state, run = step.run)
+        self.with(state = step.state, run = step.run).stored(step.run)
+    }
+
+    // The page after the storage commands of `run`: `run` then holds the
+    // commands their messages gave too.
+    fun stored(run: List<Command<M>>) -> PageTest<S, M> {
+        fun told(sofar: PageTest<S, M>, message: M) -> PageTest<S, M> {
+            next = sofar.send(message)
+            next.with(run = sofar.run + next.run)
+        }
+        fun serve(sofar: PageTest<S, M>, command: Command<M>) -> PageTest<S, M> {
+            match command {
+                Command.Save { key, value, done } => {
+                    kept = if sofar.storage_full {
+                        sofar
+                    } else {
+                        sofar.with(storage = sofar.storage.with(key, value))
+                    }
+                    problem = if sofar.storage_full { "the storage is full" } else { "" }
+                    done? { told(kept, done(save_answer(problem))) } else { kept }
+                }
+                Command.Load { key, done } => told(sofar, done(sofar.storage.get(key)))
+                Command.Remove { key } => sofar.with(storage = sofar.storage.without(key))
+                _ => sofar
+            }
+        }
+        run.fold(self, serve)
     }
 
     // The page after its script told a drawing (a graphics `canvas`) of an
@@ -3471,8 +3520,7 @@ class PageTest<S, M> {
         match self.page.opened {
             none => self.with(run = [], location = at)
             make => {
-                step = self.page.update(self.state, make(at))
-                self.with(state = step.state, run = step.run, location = at)
+                self.with(location = at).send(make(at))
             }
         }
     }
@@ -3967,6 +4015,14 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
                 _ => none
             }
         }
+        // "saved id", then "1", or "0" and why it was not kept.
+        "saved" => match running.waiting.get(number) {
+            Command.Save { done, .. } => {
+                problem = if rest.get(0) ?? "" == "1" { "" } else { rest.skip(1).join("\n") }
+                done? { done(save_answer(problem)) } else { none }
+            }
+            _ => none
+        }
         "worked" => match running.waiting.get(number) {
             Command.Apart { work } => work_done(number, work)
             _ => none
@@ -4051,6 +4107,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
     answered = kind == "fetched" ||
         kind == "timer" ||
         kind == "loaded" ||
+        kind == "saved" ||
         kind == "worked" ||
         kind == "persisted" ||
         kind == "fullscreen" ||
@@ -4302,8 +4359,13 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
                 "milliseconds" -> number_json(milliseconds.to_float()),
             ],
         )
-        Command.Save { key, value } => object(
-            ["do" -> text_json("save"), "key" -> text_json(key), "value" -> text_json(value)],
+        Command.Save { key, value, .. } => object(
+            [
+                "do" -> text_json("save"),
+                "id" -> number,
+                "key" -> text_json(key),
+                "value" -> text_json(value),
+            ],
         )
         Command.Load { key, done } => object(
             ["do" -> text_json("load"), "id" -> number, "key" -> text_json(key)],

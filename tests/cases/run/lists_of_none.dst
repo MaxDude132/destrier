@@ -1,0 +1,27 @@
+// Issue #390: lists some of whose items are absent, or all of them, where
+// the place they go says what the items are.
+fun options(volume: Int) -> List<String?> {
+    [if volume == 100 { none } else { "--volume {volume}" }]
+}
+
+fun count(items: List<Int?>) -> Int {
+    items.length()
+}
+
+print(options(60).present())
+print(options(100).present())
+print(options(100).length())
+
+nothing: List<String?> = [none]
+print(nothing.length())
+print(count([none, none]))
+print(count([none] + [1]))
+three = 3
+print(count(if three == 3 { [none] } else { [1, 2] }))
+print([if three == 1 { none } else { "a" }, if three == 3 { none }].length())
+nested: List<List<Int?>> = [[none], [1]]
+print(nested.length())
+
+// Plain items fit too.
+plain = [1, 2]
+print(count(plain))

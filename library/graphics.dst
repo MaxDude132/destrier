@@ -45,7 +45,7 @@ from device import Preferences,
     Photo,
     PhotoError,
     DeviceProblem
-from device import Push, PushError, located, photographed, push_token, pushed
+from device import Push, PushError, located, photographed, push_token, pushed, save_answer
 from device import Work, beside, work_asked, work_done
 
 // ----- Colors and points ---------------------------------------------------------
@@ -2198,8 +2198,9 @@ enum Command<M> {
     Send { message: M }
     // Plays or stops sounds (`play`, `stop` and `volume` of `sound`).
     Sound { sound: SoundCommand }
-    // Keeps `value` under `key` between runs (see `save`).
-    Save { key: String, value: String }
+    // Keeps `value` under `key` between runs, and tells `done` whether it
+    // was (see `save`).
+    Save { key: String, value: String, done: ((() ! String) -> M)? = none }
     // Reads what is kept under `key` and sends `done` of it (see `load`).
     Load { key: String, done: (String?) -> M }
     // Forgets what is kept under `key`.
@@ -2320,9 +2321,11 @@ fun scroll_to<M>(id: String, x: Float? = none, y: Float? = none) -> Command<M> {
 
 // Keeps `value` under `key` between runs: in a page, in the browser's
 // local storage, as `browser`'s `save` does; on the desktop, in a file of
-// the app's data folder, written whole or not at all.
-fun save<M>(key: String, value: String) -> Command<M> {
-    Command.Save(key, value)
+// the app's data folder, written whole or not at all. `done` is told
+// whether it was kept, or why not: the disk is full, or the 5 MB or so a
+// browser gives a site (`save("game", text, done = Msg.Saved)`).
+fun save<M>(key: String, value: String, done: ((() ! String) -> M)? = none) -> Command<M> {
+    Command.Save(key, value, done)
 }
 
 // Reads what `save` kept under `key` and sends `done` of it (`none` when
@@ -2907,7 +2910,8 @@ class App<S, M> {
     // before, its clock at `now`, `persistent` as what `persist` and
     // `persisted` answer, `safe_area` as its window's (a phone's),
     // `notifications` as whether notifications are allowed, and `secrets`
-    // as what `save_secret` kept before.
+    // as what `save_secret` kept before. With `storage_full`, `save` fails,
+    // as when the disk or the browser's storage is full.
     fun test(
         storage: Map<String, String> = Map(),
         now: Instant = Instant(0),
@@ -2916,6 +2920,7 @@ class App<S, M> {
         notifications: Bool = false,
         secrets: Map<String, String> = Map(),
         panels: Bool = false,
+        storage_full: Bool = false,
     ) -> AppTest<S, M> {
         size = told_size(self, self.width.to_float(), self.height.to_float(), safe_area)
         first = self.run + start_messages(self, size)
@@ -2933,6 +2938,7 @@ class App<S, M> {
                 notifications = notifications,
                 secrets = secrets,
                 windowing = windowing,
+                storage_full = storage_full,
             ),
         )
     }
@@ -2986,6 +2992,8 @@ class AppTest<S, M> {
     pointer_locked: Bool = false
     // What `preferences` answers (see `prefer`).
     preferences: Preferences = Preferences()
+    // There is no room left for `save`.
+    storage_full: Bool = false
 
     // The app after it no longer fills the screen because the person left
     // it (`on_fullscreen`).
@@ -3452,7 +3460,23 @@ private fun evented<S, M>(test: AppTest<S, M>, event: String) -> AppTest<S, M> {
 private fun served<S, M>(test: AppTest<S, M>) -> AppTest<S, M> {
     fun serve(sofar: AppTest<S, M>, command: Command<M>) -> AppTest<S, M> {
         match command {
-            Command.Save { key, value } => sofar.with(storage = sofar.storage.with(key, value))
+            Command.Save { key, value, done } => {
+                kept = if sofar.storage_full {
+                    sofar
+                } else {
+                    sofar.with(storage = sofar.storage.with(key, value))
+                }
+                problem = if sofar.storage_full { "the storage is full" } else { "" }
+                done? {
+                    step = settle(
+                        kept.app,
+                        Step(kept.state, [Command.Send(done(save_answer(problem)))]),
+                    )
+                    served(kept.with(state = step.state, run = kept.run + step.run))
+                } else {
+                    kept
+                }
+            }
             Command.Remove { key } => sofar.with(storage = sofar.storage.without(key))
             Command.Apart { work } => {
                 here = work.here
@@ -3707,7 +3731,8 @@ private class Running<S, M> {
     size: Size
     run: List<Command<M>>
     waiting: Map<Int, Command<M>> = Map()
-    next_id: Int = 0
+    // From 1: 0 is a request nobody waits for an answer to.
+    next_id: Int = 1
     // The milliseconds of the repeating timers the runtime runs.
     periods: List<Int> = []
     // What the pointer is doing to the drawings, and the scene last shown
@@ -4365,9 +4390,18 @@ private fun requests<S, M>(running: Running<S, M>) -> Requests<S, M> {
     fun add(sofar: Requests<S, M>, command: Command<M>) -> Requests<S, M> {
         at = sofar.running.next_id
         match command {
-            Command.Save { key, value } => sofar.with(
-                text = sofar.text + request("save", 0, key, value),
-            )
+            Command.Save { key, value, done } => {
+                asked = request("save", done? { at } else { 0 }, key, value)
+                done? {
+                    waiting = sofar.running.waiting.with(at, command)
+                    Requests(
+                        sofar.running.with(waiting = waiting, next_id = at + 1),
+                        sofar.text + asked,
+                    )
+                } else {
+                    sofar.with(text = sofar.text + asked)
+                }
+            }
             Command.Remove { key } => sofar.with(text = sofar.text + request("remove", 0, key, ""))
             Command.Copy { text, done } => {
                 waiting = sofar.running.waiting.with(at, command)
@@ -5069,6 +5103,14 @@ private fun react_to<S, M>(
             Command.Persist { done, .. } => done(lines.get(2) ?? "" == "1")
             _ => none
         }
+        // "saved number", then "1", or "0" and why it was not kept.
+        "saved" => match running.waiting.get((lines.get(1) ?? "").to_int() ?? -1) {
+            Command.Save { done, .. } => {
+                problem = if lines.get(2) ?? "" == "1" { "" } else { lines.skip(3).join("\n") }
+                done? { done(save_answer(problem)) } else { none }
+            }
+            _ => none
+        }
         // "loaded number found value": what `load` (or `load_secret`)
         // asked for.
         "loaded" => {
@@ -5226,6 +5268,7 @@ private fun react_to<S, M>(
     // A socket waits for its events until it closes.
     socket_closed = kind == "socket" && lines.get(2) ?? "" == "closed"
     answer = kind == "loaded" ||
+        kind == "saved" ||
         kind == "clock" ||
         kind == "timer" ||
         kind == "worked" ||

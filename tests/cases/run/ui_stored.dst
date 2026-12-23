@@ -1,0 +1,48 @@
+// Issues #396 and #397: an app's test answers `load` and keeps what `save`
+// and `remove` do, and `save` tells whether the value was kept.
+from ui import App, Ui, Step, Command, column, text, button, save, load, remove
+
+enum Msg {
+    Loaded { value: String? }
+    Write { text: String }
+    Saved { answer: () ! String }
+    Forget
+}
+
+fun update(state: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Loaded { value } => Step(value ?? "nothing yet")
+        Msg.Write { text } => Step(text, [save("notes", text, done = Msg.Saved)])
+        Msg.Saved { answer } => match answer {
+            Failure(problem) => Step("not saved: {problem}")
+            _ => Step("{state}, saved")
+        }
+        Msg.Forget => Step(state, [remove("notes"), load("notes", Msg.Loaded)])
+    }
+}
+
+fun view(state: String) -> Ui<Msg> {
+    column {
+        text(state)
+        button("Write", on_click = Msg.Write("hello"))
+    }
+}
+
+app = App("", view, update, run = [load("notes", Msg.Loaded)])
+print(app.test().state)
+found = app.test(storage = Map("notes" -> "from last time"))
+print(found.state)
+written = found.click("Write")
+print(written.state)
+print(written.storage)
+print(written.send(Msg.Forget).state)
+full = app.test(storage = Map("notes" -> "old"), storage_full = true).click("Write")
+print(full.state)
+print(full.storage)
+
+// In a window too.
+window = found.window().send(Msg.Write("typed"))
+print(window.state())
+print(window.storage)
+print(window.send(Msg.Forget).state())
+print(app.test(storage_full = true).window().send(Msg.Write("typed")).state())

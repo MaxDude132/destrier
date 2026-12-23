@@ -602,6 +602,41 @@ Images from URLs are read the same way: whole URLs as they are, paths of the sit
 
 `app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `type_into(target, text)`, `submit(target)`, `check(target)`, `choose(target, option)` and `slide(target, value)` fill in the input whose `id` or label is `target`. `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline), `html()` (the web build's HTML) and `head_html()` (the head it writes) show the result; `click_drawing(x, y)` clicks the first drawing at a point of its scene, and `pointer(pointer)`, `pointer_out()`, `key_down(key)`, `key_up(key)` and `frame(seconds)` send a drawing its events, the first that takes them or the one whose `id` is `drawing`. `press(press)` sends `on_key`, and `fullscreen_changed(on)`, `pointer_lock_changed(on)` and `prefer(preferences)` what the person changed.
 
+A test has a storage of its own: `app.test(storage = Map("notes" -> "Buy milk"))` answers `load` from it, those of the app's `run` too, `save` and `remove` change it, and `storage` shows it. With `storage_full = true`, `save` fails (see [When there is no room](graphics.md#when-there-is-no-room)). `run` lists these commands like the others.
+
+```destrier
+from ui import App, Ui, Step, column, text, button, save, load
+
+enum Msg {
+    Loaded { value: String? }
+    Add
+}
+
+fun view(notes: String) -> Ui<Msg> {
+    column {
+        text(notes)
+        button("Add", on_click = Msg.Add)
+    }
+}
+
+fun update(notes: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Loaded { value } => Step(value ?? "")
+        Msg.Add => Step(notes + ", bread", [save("notes", notes + ", bread")])
+    }
+}
+
+app = App("", view, update, run = [load("notes", Msg.Loaded)])
+page = app.test(storage = Map("notes" -> "Buy milk"))
+print(page.state)
+print(page.click("Add").storage)
+```
+
+```text output
+Buy milk
+Map("notes" -> "Buy milk, bread")
+```
+
 For the desktop, `window_text(width, height)` gives what the window shows at that size (960 by 720 by default), each drawing a line as graphics' `scene_text` writes them, and `click_at(x, y, width, height)` clicks where a widget is drawn:
 
 ```destrier

@@ -1,0 +1,27 @@
+// Issue #396: `save` tells whether the value was kept.
+from graphics import App, Color, Scene, Step, scene, save
+
+enum Msg {
+    Write
+    Saved { answer: () ! String }
+}
+
+fun update(state: String, message: Msg) -> Step<String, Msg> {
+    match message {
+        Msg.Write => Step(state, [save("score", "12", done = Msg.Saved)])
+        Msg.Saved { answer } => match answer {
+            Failure(problem) => Step("not saved: {problem}")
+            _ => Step("saved")
+        }
+    }
+}
+
+fun view(state: String) -> Scene<Msg> {
+    scene(Color(0.0, 0.0, 0.0)) {}
+}
+
+app = App("", view, update)
+kept = app.test().send(Msg.Write)
+print(kept.state)
+print(kept.storage)
+print(app.test(storage_full = true).send(Msg.Write).state)

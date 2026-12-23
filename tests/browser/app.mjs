@@ -131,7 +131,11 @@ globalThis.requestAnimationFrame = (callback) => frameQueue.push(callback);
 const stored = new Map(Object.entries(JSON.parse(process.env.APP_STORAGE ?? "{}")));
 globalThis.localStorage = {
   getItem: (key) => (stored.has(key) ? stored.get(key) : null),
-  setItem: (key, value) => stored.set(key, String(value)),
+  // Full after 5 MB, as in a browser.
+  setItem(key, value) {
+    if (String(value).length > 5_000_000) throw new DOMException("the quota was exceeded", "QuotaExceededError");
+    stored.set(key, String(value));
+  },
   removeItem: (key) => stored.delete(key),
 };
 globalThis.GPUTextureUsage = { RENDER_ATTACHMENT: 16, COPY_SRC: 1, TEXTURE_BINDING: 4 };

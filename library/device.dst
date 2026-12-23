@@ -164,6 +164,14 @@ private fun device_problem(name: String) -> DeviceProblem {
     }
 }
 
+// What `save` is told: kept, or `problem` when
+// there is one.
+fun save_answer(problem: String) -> () ! String {
+    if problem != "" {
+        fail problem
+    }
+}
+
 // The position of a "position" answer's lines (after its number).
 fun located(lines: List<String>) -> Position ! PositionError {
     if lines.get(0) ?? "" != "1" {

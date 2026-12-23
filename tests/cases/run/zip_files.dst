@@ -1,0 +1,57 @@
+// The `zip` module (issue #395): archives written, read back and refused,
+// and the CRC-32.
+from zip import ZipFile, zip_bytes, unzip, crc32
+
+fun shown(archive: Bytes, most: Int = 1000000) -> String {
+    match unzip(archive, most = most) {
+        Failure(problem) => "refused: {problem}"
+        files => files.map(line).join(", ")
+    }
+}
+
+fun line(file: ZipFile) -> String {
+    "{file.name} {file.bytes.length()} {crc32(file.bytes)}"
+}
+
+fun hex(text: String) -> Bytes {
+    Bytes.from_hex(text) ?? "".to_bytes()
+}
+
+print(crc32("123456789"))
+print(crc32(""))
+
+text = "the quick brown fox ".repeat(500)
+files = [
+    ZipFile("notes/été.txt", text.to_bytes()),
+    ZipFile("short.bin", hex("00ff10")),
+    ZipFile("empty", "".to_bytes()),
+]
+archive = zip_bytes(files)
+print(shown(archive))
+print(archive.length() < 500)
+print(zip_bytes(files, compress = false).length() > 10000)
+print(shown(zip_bytes(files, compress = false)))
+print(zip_bytes(files) == archive)
+print(shown("before it".to_bytes() + archive))
+print(shown(zip_bytes([])) == "")
+
+// What cannot be read, or should not be.
+print(shown("hello".to_bytes()))
+print(shown(archive.slice(0, 200)))
+print(shown(archive, most = 100))
+print(shown(zip_bytes([ZipFile("a/../../passwords", hex("00"))])))
+print(shown(zip_bytes([ZipFile("C:\\file", hex("00"))])))
+damaged = Bytes.join([archive.slice(0, 60), hex("ffff"), archive.slice(62, archive.length())])
+print(shown(damaged))
+
+// A file made elsewhere (Python's zipfile), with a folder and a name in the
+// characters of the first PCs.
+made = [
+    "504b030414000000000000002100000000000000000000000000040000006469722f504b03041400",
+    "0000080000002100038a62ac060000003200000008000000636166822e747874aba820150000504b",
+    "01021403140000000000000021000000000000000000000000000400000000000000000000008001",
+    "000000006469722f504b0102140314000000080000002100038a62ac060000003200000008000000",
+    "0000000000000000800122000000636166822e747874504b05060000000002000200680000004e00",
+    "00000000",
+].join("")
+print(shown(hex(made)))
