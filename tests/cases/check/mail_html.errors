@@ -1,0 +1,15 @@
+error: expected `ui.Ui<mail.Mail>?`, found `String`
+  --> check/mail_html.dst:12:67
+   |
+12 | old = Message("a@example.com", ["b@example.com"], "Hello", html = "<p>Hello</p>")
+   |                                                                   ^^^^^^^^^^^^^^ field `html`
+   = help: an email is written with widgets of the `ui` module, not HTML: `html = column { heading("Welcome") }`
+
+error: expected `ui.Ui<mail.Mail>?`, found `ui.Ui<Msg>`
+  --> check/mail_html.dst:13:71
+   |
+13 | clicked = Message("a@example.com", ["b@example.com"], "Hello", html = counter())
+   |                                                                       ^^^^^^^^^ field `html`
+   = help: nothing in an email sends a message to the program (no `on_click`); a component for pages and emails alike takes any message: `fun card<M>(...) -> Ui<M>`
+
+2 errors found in check/mail_html.dst

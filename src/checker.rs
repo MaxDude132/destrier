@@ -4907,6 +4907,21 @@ impl Checker {
         for help in self.mismatch_help(actual, expected) {
             diagnostic = diagnostic.with_help(help);
         }
+        // An email's `html` was text until it took widgets (spec item 379).
+        if matches!(
+            self.display(expected).as_str(),
+            "ui.Ui<mail.Mail>" | "ui.Ui<mail.Mail>?"
+        ) {
+            if matches!(actual, Type::String) {
+                diagnostic = diagnostic.with_help(
+                    "an email is written with widgets of the `ui` module, not HTML: `html = column { heading(\"Welcome\") }`",
+                );
+            } else if self.display(actual).starts_with("ui.Ui<") {
+                diagnostic = diagnostic.with_help(
+                    "nothing in an email sends a message to the program (no `on_click`); a component for pages and emails alike takes any message: `fun card<M>(...) -> Ui<M>`",
+                );
+            }
+        }
         // A server's `media` was a folder's path until it took a folder or
         // a bucket (spec item 135): `dst fix` writes `Folder(...)` around
         // it (and the import, see fix.rs).

@@ -224,7 +224,7 @@ fn sends_over_tls_starttls_and_plain() {
                 "Content-Type: text/plain; charset=utf-8\r\n",
                 "Content-Type: text/html; charset=utf-8\r\n",
                 "\r\nLine one\r\n..starts with a dot\r\nCaf=C3=A9\r\n",
-                "<p>Caf=C3=A9</p>",
+                "Caf=C3=A9</p>",
             ] {
                 assert!(data.contains(line), "{mode}: no {line:?} in\n{data}");
             }
@@ -424,7 +424,8 @@ def show(part, depth=0):
             show(each, depth + 1)
         return
     content = part.get_payload(decode=True)
-    print(line, part.get_content_disposition(), part.get_filename(), part["Content-ID"], len(content), content[:9])
+    size = "HTML" if part.get_content_type() == "text/html" else len(content)
+    print(line, part.get_content_disposition(), part.get_filename(), part["Content-ID"], size, content[:9])
 show(email.message_from_bytes(sys.stdin.buffer.read(), policy=email.policy.default))
 "#;
     let mut read = String::new();
@@ -453,7 +454,7 @@ show(email.message_from_bytes(sys.stdin.buffer.read(), policy=email.policy.defau
   multipart/related
     multipart/alternative
       text/plain None None None 15 b'See the r'
-      text/html None None None 40 b'<img src='
+      text/html None None None HTML b'<!DOCTYPE'
     image/png inline logo.png <logo.png> 6 b'\x00\x01\x02\xfa\xfb\xff'
   text/csv attachment report.csv None 1492 b'row 1\nrow'
   application/x-thing attachment Été "1".bin None 6 b'\x00\x01\x02\xfa\xfb\xff'

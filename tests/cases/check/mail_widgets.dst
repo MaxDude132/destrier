@@ -1,0 +1,59 @@
+from mail import Mailer, Message, Mail
+from ui import Ui, column, row, text, link, button, text_field, video, dialog, stack, tabs
+
+enum Msg {
+    Add
+}
+
+fun counter() -> Ui<Msg> {
+    button("Add", on_click = Msg.Add)
+}
+
+// Fine for a page, not for an email: `asked` uses it.
+fun question<M>(value: String, on_change: ((String) -> M)? = none) -> Ui<M> {
+    column {
+        text("Your name?")
+        text_field(value, on_change = on_change)
+    }
+}
+
+// Never in an email.
+fun page_only<M>() -> Ui<M> {
+    video("/film.mp4")
+}
+
+fun welcome(name: String) -> Ui<Mail> {
+    column {
+        text("Welcome, {name}")
+        button("Open")
+    }
+}
+
+class Letter {
+    fun body<M>() -> Ui<M> {
+        fun part(name: String) -> Ui<M> {
+            stack {
+                text(name)
+            }
+        }
+        column(items = ["a", "b"].map(part))
+    }
+}
+
+fun written(html: Ui<Mail>) -> Message {
+    Message("a@example.com", ["b@example.com"], "Hello", html = html)
+}
+
+asked = written(question(""))
+closing = dialog {
+    text("Bye")
+}
+said = written(
+    row {
+        link("Read", "https://example.com")
+        closing
+    },
+)
+letter = written(Letter().body())
+again = letter.with(html = tabs("a", ["a"]))
+fine = written(text("Hello"))

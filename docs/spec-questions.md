@@ -2674,3 +2674,16 @@ Build step 5 (the thread pool) needed these.
     - **`dst graph` does the same. `dst run` and `dst build` do not:** the file they are given is the program, and its folder is the project's.
     - **`dst test` counts such a clash too** when it picks its folder.
     - **Tests:** `a_module_is_checked_as_its_program_sees_it` in `tests/testing.rs`.
+
+379. **Emails written with widgets.** Decided by Maxime on 2026-12-23: "I would like to use widgets instead of a string for emails", so that the format is safe for emails and components are shared with pages.
+    - **A widget an email cannot show is a compile error (Maxime's choice)**, over a plain stand-in for it or a failure of `send`. Two things find them. `Message.html` is a `Ui<Mail>`, and no program has a `Mail` to send, so `on_click` and `on_change` do not fit by their type. The widgets that need no message to be wrong (`text_field("")`, `video`...) are found by `src/mail_widgets.rs`, which follows the widgets given where a `Ui<Mail>` is wanted through the functions and bindings that make them. What it cannot follow, `send` refuses.
+    - The rest is how it was built, easily changed:
+    - **HTML of its own**, not the page's: tables, every style on its element, no classes or variables, colors made opaque, 600 pixels wide. Styles that only some mail programs show are left out, without an error: they change how a message looks, not what it says.
+    - **`narrow` and `wide` are left out too.** They need a style sheet, which some programs drop.
+    - **`text` is made from the widgets** when not given.
+    - **`site` and `theme` are the `Mailer`'s**, as they are the same for all of a program's messages. A path without `site`, a `data:` image or a `cid:` that is not attached fails before sending.
+    - **No way to send HTML as text any more.** `html = "<p>..."` is an error that says what to write; nothing converts it, as the HTML of emails is rarely that of a page.
+    - **`button` is refused also without `on_click`**: it would do nothing. A `link` with a style looks the same.
+    - **Cost:** `mail` now imports `ui`, so for a small program that only sends plain text, `dst check` takes about half a second more (0.1 s to 0.6 s) and building again after an edit about a second and a half more (0.4 s to 2 s).
+    - **Not checked** in real mail programs: the HTML was looked at in Chromium only.
+    - **Tests:** `mail_widgets.dst` and `mail_html.dst` in `tests/cases/check`, `mail_widgets.dst` in `tests/cases/run`, `tests/mail.rs`.

@@ -332,6 +332,10 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
     if !diagnostics.is_empty() {
         return (checked, old_pages(pointed(diagnostics), sources));
     }
+    let refused = crate::mail_widgets::check(program, &checked);
+    if !refused.is_empty() {
+        return (checked, refused);
+    }
     if checked.block_parameters.is_empty() && checked.item_conversions.is_empty() {
         return (checked, diagnostics);
     }
