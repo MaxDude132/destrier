@@ -4780,6 +4780,12 @@ String *destrier_create_folder(String *path) {
             continue;
         }
         char saved = copy[index];
+#ifdef DESTRIER_WINDOWS
+        // A drive (`C:`) is there, and Windows refuses to make it.
+        if (index == 2 && copy[1] == ':') {
+            continue;
+        }
+#endif
         copy[index] = '\0';
         if (mkdir(copy, 0777) == 0) {
             if (current_group != NULL) {
