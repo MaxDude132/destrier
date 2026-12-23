@@ -1215,13 +1215,44 @@ impl Types {
         let methods = info
             .methods
             .iter()
-            .map(|method| self.substitute_signature(method, &bindings))
+            .map(|method| self.fill_method(method, &bindings))
             .collect();
         let target = &mut self.classes[id];
         target.fields = fields;
         target.methods = methods;
         target.static_methods = info.static_methods.clone();
         target.exposed = info.exposed.clone();
+    }
+
+    /// A method of a filled-in generic class or enum. Type parameters of the
+    /// method's own (`fun map<R>(...)`) stay, for each call to bind, under a
+    /// name of their own (`R'`): in the `Box<R>` that `map` gives, `R` is the
+    /// class's argument, not the method's. A class filled in with such a name
+    /// only stands in a signature until a call replaces it, so its methods
+    /// need none (and `Box<R'>` does not ask for `Box<R''>`, and so on).
+    fn fill_method(&mut self, method: &Signature, bindings: &[(String, Type)]) -> Signature {
+        let mut named = Vec::new();
+        self.parameters_in_signature(method, &mut named);
+        named.retain(|own| !bindings.iter().any(|(name, _)| *name == own.name));
+        if named.is_empty() {
+            return self.substitute_signature(method, bindings);
+        }
+        let mut given = Vec::new();
+        for (_, ty) in bindings {
+            self.parameters_in(ty, &mut given);
+        }
+        if given.iter().any(|parameter| parameter.name.ends_with('\'')) {
+            return self.substitute_signature(method, bindings);
+        }
+        let mut bindings = bindings.to_vec();
+        for own in named {
+            let renamed = TypeParameter {
+                name: format!("{}'", own.name),
+                bound: own.bound.clone(),
+            };
+            bindings.push((own.name.clone(), Type::Parameter(Arc::new(renamed))));
+        }
+        self.substitute_signature(method, &bindings)
     }
 
     /// Marks every template's fields and methods as known, and fills in
@@ -1346,7 +1377,7 @@ impl Types {
         let methods = info
             .methods
             .iter()
-            .map(|method| self.substitute_signature(method, &bindings))
+            .map(|method| self.fill_method(method, &bindings))
             .collect();
         self.enums[id].methods = methods;
         self.enums[id].static_methods = info.static_methods.clone();

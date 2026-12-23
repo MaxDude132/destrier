@@ -1,7 +1,10 @@
 // Files and folders. The functions reading and writing them (`read_file`,
 // `write_file`, `append_file`, `delete_file`, `file_exists`, `list_folder`,
-// `create_folder`, `delete_folder`) are part of the compiler, which orders
-// their effects by path; this module adds what is written in Destrier.
+// `create_folder`, `delete_folder`, `copy_file`, `move_file`) are part of the
+// compiler, which orders their effects by path; this module adds what is
+// written in Destrier.
+
+from time import Instant
 
 // A folder of its own in the system's temporary folder, deleted with
 // everything in it when its `with` block ends:
@@ -29,4 +32,74 @@ class TemporaryFolder {
 // it is deleted at the end.
 fun temporary_folder() -> TemporaryFolder ! FileError {
     TemporaryFolder(temporary_folder_path()!)
+}
+
+// What the system knows of a file or folder, from `file_info`.
+class FileInfo {
+    // Its size in bytes; 0 for a folder.
+    size: Int
+    // When its contents last changed.
+    modified: Instant
+    is_folder: Bool
+}
+
+// The size of a file, when it last changed, and whether it is a folder.
+fun file_info(path: String) -> FileInfo ! FileError {
+    facts = file_facts(path)!.split(" ")
+    FileInfo(
+        (facts.get(0) ?? "").to_int() ?? 0,
+        Instant((facts.get(1) ?? "").to_int() ?? 0),
+        facts.get(2) == "d",
+    )
+}
+
+// Whether there is a folder at `path`: `false` for a file, and when there
+// is nothing.
+fun is_folder(path: String) -> Bool {
+    match file_facts(path) {
+        Failure(_) => false
+        facts => facts.ends_with("d")
+    }
+}
+
+// A text file's lines, without their line breaks, read as the program goes
+// through them: a file of any size takes little memory. When the file
+// cannot be read, or a line is not UTF-8, that item is the failure and the
+// last one read:
+//
+//     for line in read_lines("big.log") {
+//         print(line!)
+//     }
+fun read_lines(path: String) -> Generator<String ! FileError> {
+    // A file that cannot be read has one part: its failure.
+    size = match file_facts(path) {
+        Failure(_) => 1
+        facts => (facts.split(" ").get(0) ?? "").to_int() ?? 0
+    }
+    pieces = for index in 0..(size + part_size() - 1).shift_right(16) {
+        piece_at(path, index * part_size())
+    }
+    fun line_of(piece: Bytes) -> String ! FileError {
+        rest = piece.slice(1, piece.length())
+        text = match rest.to_text() {
+            Failure(error) => fail FileError(path, "a line is {error}")
+            text => text
+        }
+        if piece.slice(0, 1) == "e".to_bytes() {
+            fail FileError(path, text)
+        }
+        text
+    }
+    piece_lines(pieces).map(line_of)
+}
+
+private fun part_size() -> Int { 65536 }
+
+// A part of a file as `piece_lines` takes it: "d" and its bytes, or "e" and
+// why it cannot be read.
+private fun piece_at(path: String, start: Int) -> Bytes {
+    match file_part(path, start, part_size()) {
+        Failure(error) => "e".to_bytes() + error.message.to_bytes()
+        bytes => "d".to_bytes() + bytes
+    }
 }

@@ -186,7 +186,16 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 32] = [
         true,
     ),
     ("files", &FILE_FUNCTIONS, false),
-    ("files", &["temporary_folder_path"], true),
+    (
+        "files",
+        &[
+            "temporary_folder_path",
+            "file_facts",
+            "file_part",
+            "piece_lines",
+        ],
+        true,
+    ),
     ("system", &SYSTEM_FUNCTIONS, false),
     (
         "system",
@@ -283,7 +292,7 @@ pub fn library_module(name: &str) -> Option<&'static str> {
 /// The functions of the built-in `files` module. They are part of the
 /// compiler, which orders their effects by path; importing one gives its
 /// full name, `files.read_file`.
-pub const FILE_FUNCTIONS: [&str; 9] = [
+pub const FILE_FUNCTIONS: [&str; 11] = [
     "read_file",
     "read_bytes",
     "write_file",
@@ -293,6 +302,8 @@ pub const FILE_FUNCTIONS: [&str; 9] = [
     "list_folder",
     "create_folder",
     "delete_folder",
+    "copy_file",
+    "move_file",
 ];
 
 /// The functions of the built-in `system` module: the program's

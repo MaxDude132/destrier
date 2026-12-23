@@ -6367,6 +6367,19 @@ impl Checker {
                 (vec![path()], fallible(Type::Unit))
             }
             "temporary_folder_path" => (Vec::new(), fallible(Type::String)),
+            "copy_file" | "move_file" => (
+                vec![path(), ("to".to_string(), Type::String)],
+                fallible(Type::Unit),
+            ),
+            "file_facts" => (vec![path()], fallible(Type::String)),
+            "file_part" => (
+                vec![
+                    path(),
+                    ("start".to_string(), Type::Int),
+                    ("count".to_string(), Type::Int),
+                ],
+                fallible(Type::Bytes),
+            ),
             "file_exists" => (vec![path()], Type::Bool),
             "system_seed" => (Vec::new(), Type::Int),
             "arguments" => (Vec::new(), Type::List(Box::new(Type::String))),

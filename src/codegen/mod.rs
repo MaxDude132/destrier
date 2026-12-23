@@ -1711,6 +1711,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             "destrier_read_file"
             | "destrier_read_bytes"
+            | "destrier_file_facts"
+            | "destrier_copy_file"
+            | "destrier_move_file"
             | "destrier_write_file"
             | "destrier_append_file" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_temporary_folder" => pointer_return.fn_type(&[pointer], false),
@@ -1792,6 +1795,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 false,
             ),
             "destrier_zone_data" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
+            "destrier_file_part" => {
+                pointer_return.fn_type(&[pointer, i64_type, i64_type, pointer], false)
+            }
             "destrier_list_folder" => pointer_return.fn_type(&[pointer, pointer, pointer], false),
             "destrier_sql_run" => pointer_return.fn_type(&[pointer; 9], false),
             "destrier_sql_batch_new" => pointer_return.fn_type(&[pointer, i64_type], false),
@@ -2781,7 +2787,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// What the type parameters of an instance's class stand for, read
     /// from its concrete fields.
-    fn instance_type_arguments(&self, instance: InstanceId) -> Vec<(String, CType)> {
+    pub(super) fn instance_type_arguments(&self, instance: InstanceId) -> Vec<(String, CType)> {
         if let Some(bindings) = self.instance_arguments.get(&instance) {
             return bindings.clone();
         }

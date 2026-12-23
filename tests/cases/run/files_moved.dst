@@ -1,0 +1,73 @@
+// Copying, moving, asking about files, and reading a file line by line.
+from files import copy_file, create_folder, file_exists, file_info, is_folder, move_file, read_file, read_lines, temporary_folder, write_file
+
+with folder = temporary_folder()! {
+    first = folder.file("first.txt")
+    second = folder.file("second.txt")
+    third = folder.file("inner/third.txt")
+    write_file(first, "one\r\ntwo\n\nlast")!
+    copy_file(first, second)!
+    create_folder(folder.file("inner"))!
+    move_file(second, third)!
+    print("{file_exists(second)} {file_exists(third)}")
+    info = file_info(third)!
+    print("{info.size} {info.is_folder} {info.modified.unix_seconds() > 1700000000}")
+    print("{is_folder(folder.file("inner"))} {is_folder(third)} {is_folder("nowhere")}")
+    for line in read_lines(third) {
+        print("[{line!}]")
+    }
+    // Reading waits for the write above, and the write below for the loop.
+    write_file(third, "changed")!
+    print(read_file(third)!)
+
+    // A whole folder moves too.
+    move_file(folder.file("inner"), folder.file("other"))!
+    print(read_file(folder.file("other/third.txt"))!)
+
+    // Many lines, over several parts of the file.
+    fun line_of(number: Int) -> String { "line {number} é" }
+    write_file(first, (0..30000).map(line_of).to_list().join("\n"))!
+    fun length_of(line: String ! FileError) -> Int {
+        match line {
+            Failure(_) => -1
+            text => text.length()
+        }
+    }
+    fun add(a: Int, b: Int) -> Int { a + b }
+    print(read_lines(first).map(length_of).fold(0, add))
+
+    // In a group: all of it or nothing.
+    fun swap() -> Unit ! String {
+        atomic {
+            match move_file(first, second) {
+                Failure(error) => fail error.message
+                _ => print("moved {file_exists(first)} {file_exists(second)}")
+            }
+            fail "undone"
+        }
+    }
+    match swap() {
+        Failure(problem) => print(problem)
+        _ => print("kept")
+    }
+    print("{file_exists(first)} {file_exists(second)}")
+}!
+
+for line in read_lines("nowhere.txt") {
+    match line {
+        Failure(error) => print(error)
+        text => print(text)
+    }
+}
+match file_info("nowhere.txt") {
+    Failure(error) => print(error)
+    info => print(info.size)
+}
+match copy_file("nowhere.txt", "other.txt") {
+    Failure(error) => print(error)
+    _ => print("copied")
+}
+match move_file("nowhere.txt", "other.txt") {
+    Failure(error) => print(error)
+    _ => print("moved")
+}

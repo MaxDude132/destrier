@@ -2423,7 +2423,18 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::Web(url, web_use));
                     return value;
                 }
-                "http_stream" | "http_head" | "piece_lines" => {
+                "piece_lines" => {
+                    // Reads its source where the program loops over it.
+                    if let Some(source) = argument_values.first() {
+                        value.value.deferred.extend(source.deferred.clone());
+                    }
+                    if name.starts_with("http.") {
+                        let url = FilePath::Computed;
+                        value.effects.insert(Target::Web(url, FileUse::Read));
+                    }
+                    return value;
+                }
+                "http_stream" | "http_head" => {
                     // A streamed answer: the request starts at once, and
                     // its body is read where the program loops over it.
                     let url = match arguments.get(1).filter(|_| short == "http_stream") {
@@ -2484,7 +2495,7 @@ impl<'a> Analyzer<'a> {
                 }
                 short @ ("read_file" | "read_bytes" | "write_file" | "append_file"
                 | "delete_file" | "file_exists" | "list_folder" | "create_folder"
-                | "delete_folder") => {
+                | "delete_folder" | "file_facts" | "file_part") => {
                     let parameters = ["path".to_string(), "contents".to_string()];
                     let path = match line_up(&parameters, arguments)[0] {
                         Some(index) => self.path_of(&arguments[index].value),
@@ -2492,13 +2503,35 @@ impl<'a> Analyzer<'a> {
                     };
                     let file_use = if matches!(
                         short,
-                        "read_file" | "read_bytes" | "file_exists" | "list_folder"
+                        "read_file"
+                            | "read_bytes"
+                            | "file_exists"
+                            | "list_folder"
+                            | "file_facts"
+                            | "file_part"
                     ) {
                         FileUse::Read
                     } else {
                         FileUse::Write
                     };
                     value.effects.insert(Target::File(path, file_use));
+                    return value;
+                }
+                "copy_file" | "move_file" => {
+                    let parameters = ["path".to_string(), "to".to_string()];
+                    let lined = line_up(&parameters, arguments);
+                    let named = |index: Option<usize>| match index {
+                        Some(index) => self.path_of(&arguments[index].value),
+                        None => FilePath::Computed,
+                    };
+                    let (from, to) = (named(lined[0]), named(lined[1]));
+                    let from_use = if short == "copy_file" {
+                        FileUse::Read
+                    } else {
+                        FileUse::Write
+                    };
+                    value.effects.insert(Target::File(from, from_use));
+                    value.effects.insert(Target::File(to, FileUse::Write));
                     return value;
                 }
                 "exit" => {

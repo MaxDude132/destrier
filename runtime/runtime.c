@@ -4482,6 +4482,188 @@ String *destrier_delete_file(String *path) {
     return NULL;
 }
 
+// What `file_info` tells: "size nanoseconds f" (or "d" for a folder), the
+// nanoseconds since 1970 of the last change; NULL with `*error` set when
+// there is no such file.
+String *destrier_file_facts(String *path, String **error) {
+    const char *opened = path->bytes;
+    Staged *staged = staged_file(path->bytes);
+    if (staged != NULL && staged->deleted) {
+        *error = string_from_c(strerror(ENOENT));
+        return NULL;
+    }
+    if (staged != NULL) {
+        opened = staged->temporary;
+    }
+    struct stat information;
+    if (stat(opened, &information) != 0) {
+        *error = string_from_c(strerror(errno));
+        return NULL;
+    }
+    bool folder = S_ISDIR(information.st_mode);
+#if defined(__APPLE__)
+    int64_t fraction = information.st_mtimespec.tv_nsec;
+#elif defined(DESTRIER_WINDOWS)
+    int64_t fraction = 0;
+#else
+    int64_t fraction = information.st_mtim.tv_nsec;
+#endif
+    char text[96];
+    snprintf(text, sizeof text, "%lld %lld %c", folder ? 0LL : (long long)information.st_size,
+             (long long)information.st_mtime * 1000000000LL + (long long)fraction,
+             folder ? 'd' : 'f');
+    return string_from_c(text);
+}
+
+// At most `count` bytes of a file from byte `start` on, fewer at its end;
+// NULL with `*error` set when it cannot be read.
+int64_t destrier_int_clamp(int64_t word);
+
+String *destrier_file_part(String *path, int64_t start, int64_t count, String **error) {
+    int64_t from = destrier_int_clamp(start);
+    int64_t most = destrier_int_clamp(count);
+    const char *opened = path->bytes;
+    Staged *staged = staged_file(path->bytes);
+    if (staged != NULL && staged->deleted) {
+        *error = string_from_c(strerror(ENOENT));
+        return NULL;
+    }
+    if (staged != NULL) {
+        opened = staged->temporary;
+    }
+    FILE *file = fopen(opened, "rb");
+    if (file == NULL) {
+        *error = string_from_c(strerror(errno));
+        return NULL;
+    }
+    setvbuf(file, NULL, _IONBF, 0);
+#ifdef DESTRIER_WINDOWS
+    int moved = _fseeki64(file, from, SEEK_SET);
+#else
+    int moved = fseeko(file, (off_t)from, SEEK_SET);
+#endif
+    char *bytes = allocate_bytes((size_t)most + 1);
+    size_t length = moved == 0 ? fread(bytes, 1, (size_t)most, file) : 0;
+    bool failed = moved != 0 || ferror(file) != 0;
+    int saved = errno;
+    fclose(file);
+    String *part = NULL;
+    if (failed) {
+        *error = string_from_c(strerror(saved));
+    } else {
+        part = destrier_string_new(bytes, (int64_t)length);
+    }
+    free(bytes);
+    return part;
+}
+
+// Whether two paths lead to one file.
+static bool same_file(const char *path, const char *other) {
+    char *first = normalized_path(path);
+    char *second = normalized_path(other);
+    bool same = strcmp(first, second) == 0;
+    free(first);
+    free(second);
+#ifndef DESTRIER_WINDOWS
+    struct stat one;
+    struct stat two;
+    same = same || (stat(path, &one) == 0 && stat(other, &two) == 0 && one.st_dev == two.st_dev &&
+                    one.st_ino == two.st_ino);
+#endif
+    return same;
+}
+
+// NULL on success, or an error message. Copies a file a piece at a time,
+// with its permissions; a file already at `to` is replaced.
+String *destrier_copy_file(String *path, String *to) {
+    if (current_group != NULL) {
+        // The copy is staged as any write is.
+        String *error = NULL;
+        String *contents = destrier_read_bytes(path, &error);
+        if (contents == NULL) {
+            return error;
+        }
+        error = destrier_write_file(to, contents);
+        destrier_release(contents);
+        return error;
+    }
+    struct stat information;
+    if (stat(path->bytes, &information) != 0) {
+        return string_from_c(strerror(errno));
+    }
+    if (S_ISDIR(information.st_mode)) {
+        return string_from_c(strerror(EISDIR));
+    }
+    if (same_file(path->bytes, to->bytes)) {
+        return NULL;
+    }
+    FILE *from = fopen(path->bytes, "rb");
+    if (from == NULL) {
+        return string_from_c(strerror(errno));
+    }
+    FILE *file = fopen(to->bytes, "wb");
+    if (file == NULL) {
+        int saved = errno;
+        fclose(from);
+        return string_from_c(strerror(saved));
+    }
+    enum { PIECE = 1 << 16 };
+    char *piece = allocate_bytes(PIECE);
+    size_t length;
+    int problem = 0;
+    while (problem == 0 && (length = fread(piece, 1, PIECE, from)) > 0) {
+        if (fwrite(piece, 1, length, file) != length) {
+            problem = errno != 0 ? errno : EIO;
+        }
+    }
+    if (problem == 0 && ferror(from)) {
+        problem = errno != 0 ? errno : EIO;
+    }
+    free(piece);
+    fclose(from);
+    if (fclose(file) != 0 && problem == 0) {
+        problem = errno;
+    }
+#if !defined(DESTRIER_WINDOWS) && !defined(DESTRIER_WEB)
+    if (problem == 0) {
+        chmod(to->bytes, information.st_mode & 0777);
+    }
+#endif
+    return problem == 0 ? NULL : string_from_c(strerror(problem));
+}
+
+// NULL on success, or an error message. Moves (or renames) a file or a
+// folder; a file already at `to` is replaced.
+String *destrier_move_file(String *path, String *to) {
+    if (current_group != NULL) {
+        struct stat information;
+        if (staged_file(path->bytes) == NULL && stat(path->bytes, &information) == 0 &&
+            S_ISDIR(information.st_mode)) {
+            return string_from_c("a folder cannot be moved inside an atomic block");
+        }
+        char *first = normalized_path(path->bytes);
+        char *second = normalized_path(to->bytes);
+        bool same = strcmp(first, second) == 0;
+        free(first);
+        free(second);
+        String *error = NULL;
+        if (same) {
+            return destrier_file_exists(path) ? NULL : string_from_c(strerror(ENOENT));
+        }
+        error = destrier_copy_file(path, to);
+        return error != NULL ? error : destrier_delete_file(path);
+    }
+    if (rename(path->bytes, to->bytes) == 0) {
+        return NULL;
+    }
+    if (errno != EXDEV) {
+        return string_from_c(strerror(errno));
+    }
+    // To another disk: copied, then deleted.
+    String *error = destrier_copy_file(path, to);
+    return error != NULL ? error : destrier_delete_file(path);
+}
+
 // NULL on success, or an error message. Creates the missing folders on the
 // way, like `mkdir -p`; a folder that is already there is fine.
 String *destrier_create_folder(String *path) {
@@ -12339,6 +12521,8 @@ typedef struct PieceLinesIterator {
     Iterator iterator;
     Iterator *source;
     Buffer partial;
+    size_t taken;     // bytes of `partial` already given as lines
+    size_t searched;  // bytes after those known to hold no line break
     String *failure;
     bool ended;
 } PieceLinesIterator;
@@ -12357,17 +12541,21 @@ static void piece_lines_iterator_drop(Object *object) {
 static bool piece_lines_next(Iterator *iterator, void *out) {
     PieceLinesIterator *lines = (PieceLinesIterator *)iterator;
     for (;;) {
-        char *bytes = lines->partial.bytes;
-        char *end = bytes == NULL ? NULL : memchr(bytes, '\n', lines->partial.length);
-        if (end != NULL || (lines->ended && lines->partial.length > 0)) {
-            size_t taken = end != NULL ? (size_t)(end - bytes) + 1 : lines->partial.length;
+        char *bytes = lines->partial.bytes == NULL ? NULL : lines->partial.bytes + lines->taken;
+        size_t length = lines->partial.length - lines->taken;
+        char *end = length == lines->searched
+                        ? NULL
+                        : memchr(bytes + lines->searched, '\n', length - lines->searched);
+        lines->searched = end != NULL ? 0 : length;
+        if (end != NULL || (lines->ended && length > 0)) {
+            size_t taken = end != NULL ? (size_t)(end - bytes) + 1 : length;
             size_t kept = end != NULL ? (size_t)(end - bytes) : taken;
             if (kept > 0 && bytes[kept - 1] == '\r') {
                 kept--;
             }
             String *line = http_piece('d', bytes, kept);
-            memmove(bytes, bytes + taken, lines->partial.length - taken);
-            lines->partial.length -= taken;
+            lines->taken += taken;
+            lines->searched = 0;
             memcpy(out, &line, sizeof line);
             return true;
         }
@@ -12379,6 +12567,11 @@ static bool piece_lines_next(Iterator *iterator, void *out) {
                 return true;
             }
             return false;
+        }
+        if (lines->taken > 0) {
+            memmove(lines->partial.bytes, bytes, length);
+            lines->partial.length = length;
+            lines->taken = 0;
         }
         String *piece = NULL;
         if (!destrier_iterator_next(lines->source, &piece)) {

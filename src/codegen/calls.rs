@@ -549,9 +549,31 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // arguments themselves are evaluated in the caller's bindings.
         let hint = self.result_hint.take();
         let from_result = self.bindings_from_result(&signature, span, hint.as_ref());
-        let frame = (!from_result.is_empty()).then(|| {
-            let mut frame = from_result;
-            frame.extend(self.type_arguments.last().cloned().unwrap_or_default());
+        // A generic class's method, or one with type parameters of its own,
+        // speaks of its own `T` and `R`, whatever the caller's stand for.
+        let of_receiver = match (callable, &receiver) {
+            (Callable::Method { has_self: true, .. }, Some((receiver, _))) => match &receiver.ty {
+                CType::Class(instance) => self.instance_type_arguments(*instance),
+                CType::Dynamic(id) => self.dynamic_arguments.get(id).cloned().unwrap_or_default(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        let mut own = Vec::new();
+        if matches!(callable, Callable::Method { .. }) {
+            self.checked
+                .types
+                .parameters_in_signature(&signature, &mut own);
+        }
+        let frame = (!from_result.is_empty() || !own.is_empty()).then(|| {
+            let mut frame = of_receiver;
+            frame.extend(from_result);
+            let around = self.type_arguments.last().cloned().unwrap_or_default();
+            frame.extend(
+                around
+                    .into_iter()
+                    .filter(|(name, _)| !own.iter().any(|own| own.name == *name)),
+            );
             frame
         });
         if let Some(frame) = &frame {
@@ -1312,10 +1334,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "temporary_folder_path" => Vec::new(),
             "environment" => vec!["name".into()],
             "read_file" | "read_bytes" | "delete_file" | "file_exists" | "list_folder"
-            | "create_folder" | "delete_folder" | "zone_data" => {
+            | "create_folder" | "delete_folder" | "zone_data" | "file_facts" => {
                 vec!["path".into()]
             }
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
+            "copy_file" | "move_file" => vec!["path".into(), "to".into()],
+            "file_part" => vec!["path".into(), "start".into(), "count".into()],
             "panic" => vec!["message".into()],
             "exit" => vec!["code".into()],
             "expect" => vec!["condition".into()],
@@ -1584,6 +1608,47 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     .into_pointer_value();
                 let failed = self.builder.build_is_null(contents, "")?;
                 self.file_result(path, CType::String, contents.into(), failed, slot, span)?
+            }
+            "file_facts" => {
+                let path = values[0].clone();
+                let slot = self.entry_alloca(&CType::String)?;
+                let facts = self
+                    .call_runtime_value("destrier_file_facts", &[path.value, slot.into()])?
+                    .into_pointer_value();
+                let failed = self.builder.build_is_null(facts, "")?;
+                self.file_result(path, CType::String, facts.into(), failed, slot, span)?
+            }
+            "file_part" => {
+                let [path, start, count] =
+                    <[Value<'ctx>; 3]>::try_from(values).expect("three arguments");
+                let slot = self.entry_alloca(&CType::String)?;
+                let part = self
+                    .call_runtime_value(
+                        "destrier_file_part",
+                        &[path.value, start.value, count.value, slot.into()],
+                    )?
+                    .into_pointer_value();
+                self.release(start.value, &CType::Int)?;
+                self.release(count.value, &CType::Int)?;
+                let failed = self.builder.build_is_null(part, "")?;
+                self.file_result(path, CType::Bytes, part.into(), failed, slot, span)?
+            }
+            "copy_file" | "move_file" => {
+                let path = values[0].clone();
+                let to = values[1].clone();
+                let function = if name == "copy_file" {
+                    "destrier_copy_file"
+                } else {
+                    "destrier_move_file"
+                };
+                let message = self
+                    .call_runtime_value(function, &[path.value, to.value])?
+                    .into_pointer_value();
+                self.release(to.value, &CType::String)?;
+                let failed = self.builder.build_is_not_null(message, "")?;
+                let slot = self.entry_alloca(&CType::String)?;
+                self.builder.build_store(slot, message)?;
+                self.file_result(path, CType::Unit, self.unit_value(), failed, slot, span)?
             }
             "read_bytes" => {
                 let path = values[0].clone();
