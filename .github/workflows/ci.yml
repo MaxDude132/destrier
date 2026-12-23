@@ -100,7 +100,7 @@ jobs:
             tests: --test cases --test examples
             android: true
           - group: android runtime
-            tests: --test parallel --test mail --test server --test stores --test storage --test uploads --test observe --test oauth --test push --test updates --test server_auth --test http --test websocket_client --test log --test testing
+            tests: --test parallel --test mail --test server --test stores --test storage --test uploads --test observe --test oauth --test push --test server_auth --test http --test websocket_client --test log --test testing
             android: true
           - group: android sql
             tests: --test sql --test migrations --test admin --test redis

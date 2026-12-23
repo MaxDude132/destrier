@@ -371,6 +371,26 @@ static inline void destrier_win_socket_errno(void) {
     }
 }
 
+// What went wrong with a socket, in the words other systems have: the C
+// library of Windows calls most of these an "Unknown error".
+static inline const char *destrier_win_strerror(int problem) {
+    switch (problem) {
+    case ECONNRESET:
+        return "Connection reset by peer";
+    case ECONNREFUSED:
+        return "Connection refused";
+    case ETIMEDOUT:
+        return "Connection timed out";
+    case EADDRINUSE:
+        return "Address already in use";
+    case EHOSTUNREACH:
+        return "No route to host";
+    default:
+        return strerror(problem);
+    }
+}
+#define strerror destrier_win_strerror
+
 // Winsock starts before the first socket (`destrier_main`).
 static inline void destrier_win_sockets_start(void) {
     WSADATA data;
