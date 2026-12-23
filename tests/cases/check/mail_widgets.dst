@@ -56,4 +56,9 @@ said = written(
 )
 letter = written(Letter().body())
 again = letter.with(html = tabs("a", ["a"]))
-fine = written(text("Hello"))
+fine = written(
+    column {
+        text("Hello")
+        button("Open", to = "/open")
+    },
+)

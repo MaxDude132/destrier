@@ -6,6 +6,7 @@
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 fn tool(name: &str) -> bool {
     Command::new(name)
@@ -335,12 +336,18 @@ fn a_failed_handler_sends_nothing() {
         "{data}"
     );
     assert!(data.contains("Subject: Contact from Ana\r\n"), "{data}");
-    let dropped = server
-        .entries()
-        .into_iter()
-        .filter(|entry| entry.get("dropped").is_some())
-        .count();
-    assert_eq!(dropped, 1);
+    let dropped = || {
+        (server.entries().iter())
+            .filter(|entry| entry.get("dropped").is_some())
+            .count()
+    };
+    // The server notes it once it sees the connection closed, which can be
+    // after the program has ended.
+    let limit = Instant::now() + Duration::from_secs(10);
+    while dropped() == 0 && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(dropped(), 1);
     let _ = std::fs::remove_dir_all(&work);
 }
 

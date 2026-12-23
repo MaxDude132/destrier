@@ -2683,7 +2683,7 @@ Build step 5 (the thread pool) needed these.
     - **`text` is made from the widgets** when not given.
     - **`site` and `theme` are the `Mailer`'s**, as they are the same for all of a program's messages. A path without `site`, a `data:` image or a `cid:` that is not attached fails before sending.
     - **No way to send HTML as text any more.** `html = "<p>..."` is an error that says what to write; nothing converts it, as the HTML of emails is rarely that of a page.
-    - **`button` is refused also without `on_click`**: it would do nothing. A `link` with a style looks the same.
+    - **`button(value, to = "/page")` is a link that looks like a button**, asked by Maxime the same day ("could a button used in an email automatically render to a link?"). It is the same on pages, in windows and in emails, so a component with one can be shared; `to` wins over `on_click`, and turned off it is a plain button, which opens nothing. **A `button` without `to` is still refused in emails**: there is nothing for its link to open. So is one that is turned off, or whose `to` turns out to be `none`, by `send`.
     - **Cost:** `mail` now imports `ui`, so for a small program that only sends plain text, `dst check` takes about half a second more (0.1 s to 0.6 s) and building again after an edit about a second and a half more (0.4 s to 2 s).
     - **Not checked** in real mail programs: the HTML was looked at in Chromium only.
-    - **Tests:** `mail_widgets.dst` and `mail_html.dst` in `tests/cases/check`, `mail_widgets.dst` in `tests/cases/run`, `tests/mail.rs`.
+    - **Tests:** `mail_widgets.dst` and `mail_html.dst` in `tests/cases/check`, `mail_widgets.dst` and `ui_link_button.dst` in `tests/cases/run`, `tests/mail.rs`.

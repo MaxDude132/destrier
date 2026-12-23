@@ -4,7 +4,8 @@
 //! The type already keeps out every widget that sends a message (`on_click`,
 //! `on_change`): no program has a `Mail` to send. What is left is the
 //! widgets that make no sense in an email whatever they send: a field, a
-//! button, a drawing, a video, a dialog. This pass follows the widgets given
+//! button that opens nothing (one with `to` is a link), a drawing, a video, a
+//! dialog. This pass follows the widgets given
 //! where a `Ui<Mail>` is wanted through the functions and the bindings that
 //! make them, and reports each of those where it is written.
 //!
@@ -25,7 +26,7 @@ use std::rc::Rc;
 const MAIL: &str = "ui.Ui<mail.Mail>";
 const WIDGET: &str = "ui.Ui<";
 
-const LINK: &str = "use a `link` to a page of the site; it looks like a button with a style: `link(\"Open\", \"/open\", style = Style(background = theme().primary, color = theme().on_primary, underline = false, padding = 12, corner = 6))`";
+const LINK: &str = "give it the page it opens: `button(\"Open\", to = \"/open\")` is a link that looks like a button";
 const PAGE: &str = "use a `link` to a page of the site that has it";
 const PLACE: &str = "write its content in place";
 const PICTURE: &str = "use an `image`";
@@ -134,6 +135,8 @@ struct Scope {
     calls: Vec<(Expression, Vec<Argument>)>,
     /// `name: Type = value`, by where the type is written.
     annotated: Vec<(Span, Expression)>,
+    /// Where a `button` with `to` is called: it is a link.
+    links: HashSet<Span>,
     bindings: HashMap<String, Vec<Expression>>,
     functions: HashMap<String, Vec<Function>>,
 }
@@ -185,6 +188,15 @@ impl Visitor for Scope {
                     .push((object.span, field.name.clone(), field.span));
             }
             ExpressionKind::Call { callee, arguments } => {
+                let named = |argument: &Argument| {
+                    (argument.name.as_ref()).is_some_and(|name| name.name == "to")
+                };
+                if arguments.iter().any(named) {
+                    self.links.insert(match &callee.kind {
+                        ExpressionKind::TypeApplied { name, .. } => name.span,
+                        _ => callee.span,
+                    });
+                }
                 self.calls.push(((**callee).clone(), arguments.clone()));
             }
             _ => {}
@@ -314,6 +326,9 @@ impl Pass<'_> {
         for (name, span) in &inside.names {
             let place = blame.unwrap_or(*span);
             if let Some(widget) = name.strip_prefix("ui.") {
+                if widget == "button" && inside.links.contains(span) {
+                    continue;
+                }
                 if let Some((_, instead)) = REFUSED.iter().find(|(known, _)| *known == widget) {
                     self.report(widget, instead, place);
                 }

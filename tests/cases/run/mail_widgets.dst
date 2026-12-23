@@ -19,6 +19,7 @@ from ui import Ui,
     rich_text,
     span,
     link,
+    button,
     image,
     divider,
     spacer,
@@ -57,6 +58,10 @@ fun action<M>(label: String, to: String) -> Ui<M> {
         corner = 6,
     )
     link(label, to, style = look)
+}
+
+fun open_button<M>(to: String?) -> Ui<M> {
+    button("Open", to = to)
 }
 
 fun number(value: Int) -> Ui<Mail> {
@@ -138,6 +143,17 @@ print(
         },
     ),
 )
+print(shown(open_button("/open")))
+print(
+    shown(
+        button(to = "/open", width = 200, style = Style(padding = 4, corner = 0)) {
+            image("/icon.png", "", width = 16, height = 16)
+            "Open"
+        },
+    ),
+)
+print(shown(open_button(none)))
+print(shown(button("Off", to = "/open", enabled = false)))
 print(shown(link("x", "about")))
 print(shown(image("data:image/png;base64,AAAA")))
 print(shown(image("cid:logo.png")))

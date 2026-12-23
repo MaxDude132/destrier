@@ -1,0 +1,38 @@
+// `button(to = ...)` is a link that looks like a button: an `a` with a
+// button's class on the web, and in a window a button that opens its page.
+from ui import App, Ui, Step, Style, column, button, link, text, ui_text
+
+enum Msg {
+    Never
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    column(padding = 0, gap = 0) {
+        button("Docs", to = "https://example.com/docs")
+        button("Wide", to = "/wide", width = 200, on_click = Msg.Never)
+        button("Off", to = "/off", enabled = false)
+        button("None", to = none)
+        button(to = "/block", style = Style(underline = true)) {
+            text("A")
+            text("B")
+        }
+        link("Plain", to = "/plain")
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    print("never sent")
+    Step(state)
+}
+
+print(ui_text(view(0)))
+app = App(0, view, update).test()
+print(app.html())
+window = app.window(300.0, 300.0)
+// A button is 40 high (24 of text, 8 of padding on each side), its padding
+// pressed as well.
+clicked = window.tap(4.0, 4.0)
+print(clicked.opened)
+print(clicked.tap(20.0, 100.0).opened)
+// As high as a button with `on_click`: the second starts at 40.
+print(window.tap(190.0, 44.0).url())
