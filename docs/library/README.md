@@ -32,7 +32,7 @@ Destrier's standard library comes in two parts.
 - [Mail](mail.md): the `mail` module (email through an SMTP server, over TLS or STARTTLS, with sign-in; messages with text and HTML bodies; held until an atomic block succeeds).
 - [Redis](redis.md): the `redis` module and `redis` blocks (values, counters, lists, sets, hashes and channels kept in a Redis server and shared by every process, written as JSON; channel handlers; writes held until an atomic block succeeds; stores kept in Redis).
 - [Buckets](storage.md): the `storage` module (files in S3-compatible buckets such as AWS S3, Cloudflare R2, Railway buckets and MinIO: put, get, delete and signed URLs; a server keeps its uploads there with `Server(media = bucket)`, or in a `Folder`).
-- [SQL databases](sql.md): the `sql` module and `database` declarations (SQLite, Postgres, MySQL and MariaDB: tables as classes of rows, conditions written in Destrier, many-to-many relations, translated columns, raw SQL the compiler reads, transactions, migrations).
+- [SQL databases](sql.md): the `sql` module and `database` declarations (SQLite, Postgres and Redis: tables as classes of rows, conditions written in Destrier, many-to-many relations, translated columns, raw SQL the compiler reads, transactions, migrations).
 - [System](system.md): the `system` module (the program's command-line arguments and environment variables).
 - [Command-line options](cli.md): the `cli` module (`parse_arguments<Options>(arguments())`: a class filled from the command line, with its `--help`).
 - [Logging](log.md): the `log` module (named loggers with levels and fields, text on a terminal and JSON lines elsewhere, to standard output, standard error or a file, held by atomic blocks like `print`; the server's line per request).

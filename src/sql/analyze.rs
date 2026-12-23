@@ -27,7 +27,7 @@ pub enum Kind {
     /// item 147).
     Uuid,
     /// A `Vector(n)` of `n` Floats: pgvector's `vector(n)` in Postgres,
-    /// `VECTOR(n)` in MySQL and MariaDB, `[1,2.5,3]` text in SQLite.
+    /// `[1,2.5,3]` text in SQLite.
     Vector(u32),
 }
 

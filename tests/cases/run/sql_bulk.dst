@@ -1,8 +1,8 @@
 from sql import sqlite, SqlError
 
-// Many rows inserted in one atomic block (MongoDB sends them together,
-// Redis holds them till the commit): all are there, with the ids one at a
-// time would give, and none when the block fails.
+// Many rows inserted in one atomic block (Redis holds them till the
+// commit): all are there, with the ids one at a time would give, and none
+// when the block fails.
 database Bulk on sqlite(":memory:") {
     table Owner {
         name: String

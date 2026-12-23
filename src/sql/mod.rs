@@ -376,6 +376,15 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         })
         .collect();
     let backends: Vec<Vec<&'static dyn Backend>> = backends;
+    for schema in &schemas {
+        if let Some((title, span)) = removed_address(&schema.location) {
+            errors.push(
+                Diagnostic::error(format!("Destrier no longer runs on {title}"), span)
+                    .with_label(format!("a {title} address"))
+                    .with_help(backend::INSTEAD),
+            );
+        }
+    }
     for (index, schema) in schemas.iter().enumerate() {
         if let [only] = backends[index][..]
             && !only.runs_sql()
@@ -588,7 +597,7 @@ fn add_indexes(creation: &mut String, schema: &Schema, derived: &[indexes::Index
 }
 
 /// Adds the section naming the vector columns with an index (`(index)`),
-/// a line `table column distance` each: on SQLite, MongoDB and Redis the
+/// a line `table column distance` each: on SQLite and Redis the
 /// running program keeps their index itself (runtime/vectors.c).
 fn add_vector_indexes(creation: &mut String, schema: &Schema) {
     let mut lines = Vec::new();
@@ -679,6 +688,32 @@ fn backends_of(location: &Expression) -> Vec<&'static dyn Backend> {
     BACKENDS.to_vec()
 }
 
+/// The address written in a `connect(...)` that is of a database Destrier no
+/// longer runs on, with that database's name. One the program is given when
+/// it runs fails there, saying the same (`unknown_address`, runtime/sql.c).
+fn removed_address(location: &Expression) -> Option<(&'static str, Span)> {
+    match &location.kind {
+        ExpressionKind::Call { callee, arguments } if matches!(&callee.kind, ExpressionKind::Name(name) if name == "sql.connect") => {
+            arguments
+                .iter()
+                .find_map(|argument| removed_address(&argument.value))
+        }
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Default,
+            left,
+            right,
+        } => removed_address(left).or_else(|| removed_address(right)),
+        ExpressionKind::String(parts) => match parts.first() {
+            Some(StringPart::Text(text)) => {
+                let (scheme, _) = text.split_once("://")?;
+                Some((backend::removed(scheme)?, location.span))
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// The function giving a database's location the first time, and the same
 /// one after.
 pub const KEPT_LOCATION: &str = "kept_location#";
@@ -700,8 +735,8 @@ fn stays(location: &Expression) -> bool {
         ExpressionKind::Call { callee, arguments } => {
             matches!(&callee.kind, ExpressionKind::Name(name) if matches!(
                 name.as_str(),
-                "sql.sqlite" | "sql.postgres" | "sql.mysql" | "sql.mariadb" | "sql.mongo"
-                    | "sql.connect" | "redis.redis" | "environment" | "system.environment"
+                "sql.sqlite" | "sql.postgres" | "sql.connect" | "redis.redis" | "environment"
+                    | "system.environment"
             )) && arguments.iter().all(|argument| stays(&argument.value))
         }
         _ => false,
@@ -1014,9 +1049,7 @@ impl Generator<'_> {
     /// Writes the database's class; gives its schema's text as the
     /// class holds it (where [`schema_marker`] is), once indexes are added.
     fn database(&mut self, index: usize, creation: &str) -> String {
-        // Raw SQL leaves MongoDB and Redis out of a database any backend
-        // may hold.
-        let only_mongo = matches!(self.backends[index][..], [only] if only.driver() == "mongo");
+        // Raw SQL leaves Redis out of a database any backend may hold.
         let raw = self.raw.iter().any(|statement| statement.schema == index);
         let owned;
         let mut creation = creation;
@@ -1175,22 +1208,6 @@ impl Generator<'_> {
                     );
                 }
             }
-        }
-        if only_mongo {
-            // `Shop.command("{...}")`: a MongoDB command, as JSON, giving
-            // the reply as JSON. It may touch any collection.
-            let touches: Vec<(String, Operation)> = self.schemas[index]
-                .tables
-                .iter()
-                .map(|table| (table.sql.clone(), Operation::Update))
-                .collect();
-            let tables = self.schemas[index].reach(&touches);
-            let call = self.run(index, &tables, "json", "[]");
-            let error = format!("{sql}.SqlError");
-            let _ = writeln!(
-                self.source,
-                "    fun command(json: String) -> String ! {error} {{\n        rows# = {call}!\n        reply# = rows#.cell(0, 0)\n        reply#.slice(1, reply#.length())\n    }}\n"
-            );
         }
         self.source.push_str("}\n\n");
         creation.to_string()
@@ -1509,18 +1526,10 @@ impl Generator<'_> {
         let sql = self.sql();
         let error = format!("{sql}.SqlError");
         let short = literal(&schema.short);
-        // A vector column is read as its text, whatever the database keeps.
         let columns: Vec<Value> = table
             .columns
             .iter()
-            .map(|column| {
-                let value = query::column(None, &column.name);
-                if matches!(column.kind, Kind::Vector(_)) {
-                    Value::VectorText(Box::new(value))
-                } else {
-                    value
-                }
-            })
+            .map(|column| query::column(None, &column.name))
             .collect();
         let by_id = |number: usize| {
             Condition::compare(
@@ -3188,25 +3197,20 @@ impl<'g, 'a> Rewriter<'g, 'a> {
         span: Span,
     ) -> Option<Expression> {
         let error = |message: &str, at: Span| Diagnostic::error(message.to_string(), at);
-        // A migration's `data` block may: MongoDB and Redis run the SQL
-        // that `dst migrations make` writes there.
+        // A migration's `data` block may: Redis runs the SQL that `dst
+        // migrations make` writes there.
         if !self.generator.historical[schema]
             && let [only] = self.generator.backends[schema][..]
             && !only.runs_sql()
         {
             let short = self.schemas()[schema].short.clone();
-            let help = if only.driver() == "mongo" {
-                format!("send a MongoDB command as JSON with `{short}.command(\"\\{{...}}\")`")
-            } else {
-                format!("send a Redis command with `{short}.run([...])`")
-            };
             self.errors.push(
                 error(
                     &format!("`{method}` runs SQL, which {} has not got", only.title()),
                     span,
                 )
                 .with_label(format!("this database is on {}", only.title()))
-                .with_help(help),
+                .with_help(format!("send a Redis command with `{short}.run([...])`")),
             );
             return None;
         }

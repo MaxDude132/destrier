@@ -24,7 +24,7 @@ The rest of the language follows from making that safe and pleasant:
 - **Types are shapes.** A type is the fields and methods a value must have, checked when the program is compiled. Any value with that shape fits, whatever class made it.
 - **No null, no exceptions.** A value that may be missing is a `T?`; a value that may have failed is a `T ! E`. The compiler makes you handle both, and there are no wrappers to write: a present value is just the value.
 - **Functional and object-oriented.** Classes with methods, enums whose variants are classes, generics, `match` that must cover every case, functions as values.
-- **Native and batteries included.** `dst` compiles through LLVM to a native program. The standard library has files, JSON, HTTP, time, SQLite, Postgres, MySQL and MariaDB with migrations, many-to-many relations and translated columns, a web server in the style of FastAPI with sign-in, uploads and websockets, pages compiled to WebAssembly with routes, an admin generated from the database, Redis, email and translations.
+- **Native and batteries included.** `dst` compiles through LLVM to a native program. The standard library has files, JSON, HTTP, time, SQLite and Postgres with migrations, many-to-many relations and translated columns, a web server in the style of FastAPI with sign-in, uploads and websockets, pages compiled to WebAssembly with routes, an admin generated from the database, Redis, email and translations.
 
 ## Where to start
 

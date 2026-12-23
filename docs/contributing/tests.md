@@ -4,7 +4,7 @@
 cargo test
 ```
 
-runs everything below. CI also runs `cargo fmt --check` and `cargo clippy -- -D warnings`. Building needs LLVM 18's development files (`sudo apt install llvm-18-dev libpolly-18-dev libzstd-dev` on Ubuntu) and a C compiler. The browser tests also need `clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32` and `DESTRIER_WEB_CC=clang-18` when the default `clang` is another version, and the SQL tests run on Postgres, MySQL and MariaDB too when `DESTRIER_POSTGRES_URL`, `DESTRIER_MYSQL_URL` (`mysql://user:password@127.0.0.1:3306/name`) and `DESTRIER_MARIADB_URL` (`mariadb://...`) are set, as in CI. The MySQL and MariaDB tests drop and create again the database their URL names. The Redis tests run when `DESTRIER_REDIS_URL` names a Redis server whose database they may empty (`redis://localhost:6379/15`, as in CI).
+runs everything below. CI also runs `cargo fmt --check` and `cargo clippy -- -D warnings`. Building needs LLVM 18's development files (`sudo apt install llvm-18-dev libpolly-18-dev libzstd-dev` on Ubuntu) and a C compiler. The browser tests also need `clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32` and `DESTRIER_WEB_CC=clang-18` when the default `clang` is another version, and the SQL tests run on Postgres too when `DESTRIER_POSTGRES_URL` is set, as in CI. The Redis tests run when `DESTRIER_REDIS_URL` names a Redis server whose database they may empty (`redis://localhost:6379/15`, as in CI).
 
 The cases run on one worker per core (`DESTRIER_CASES_JOBS=1` runs them one at a time); those whose source names `/tmp` run one after another, since two of them may write the same file.
 
@@ -40,7 +40,7 @@ cargo test --test cases -- match           # run only the cases whose path conta
 | `tests/format.rs` | Formatting keeps the syntax tree and comments of every case, and formatting twice changes nothing |
 | `tests/lsp.rs` | The language server, driven as an editor would |
 | `tests/redis.rs` | Redis keys, channels and stores kept in Redis against a real server (two server processes sharing keys); skipped without `DESTRIER_REDIS_URL` |
-| `tests/sql.rs`, `tests/migrations.rs` | Databases and migrations; with `DESTRIER_POSTGRES_URL`, `DESTRIER_MYSQL_URL` or `DESTRIER_MARIADB_URL` set, the SQL cases run on that server too |
+| `tests/sql.rs`, `tests/migrations.rs` | Databases and migrations; with `DESTRIER_POSTGRES_URL` or `DESTRIER_REDIS_URL` set, the SQL cases run on that server too |
 | `tests/server.rs`, `tests/server_auth.rs`, `tests/uploads.rs`, `tests/http.rs` | The web server (upload validation included) and the HTTP client, against local servers |
 | `tests/browser.rs` | Pages built for the browser, run in Node with a small DOM (`tests/browser/page.mjs`): events, commands, routes, forms, the head, pages rendered ahead, and servers carrying a page. Needs `node`, a clang that targets WebAssembly and wasi-libc |
 | `tests/admin.rs` | The admin: its API, mistakes in its settings, accounts added with `dst admin user add`, and its page served at `/admin` |

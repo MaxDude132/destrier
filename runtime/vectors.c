@@ -1,13 +1,14 @@
 // ----- Vector indexes kept by the program ------------------------------------------------
 //
 // Included in sql.c. `embedding: Vector(64) (index)` asks for an approximate
-// index for `order_by(T.embedding.distance(v)).limit(n)`. Postgres and
-// MariaDB keep one themselves (HNSW, VECTOR INDEX). SQLite, MongoDB and
-// Redis have none the runtime can count on, so the program keeps one: an
-// HNSW graph (Malkov and Yashunin, "Efficient and robust approximate nearest
-// neighbor search using Hierarchical Navigable Small World graphs") of each
-// indexed column, in memory, built in the background when the program opens
-// the database and kept up to date from the changes the database records (see each driver below).
+// index for `order_by(T.embedding.distance(v)).limit(n)`. Postgres keeps
+// one itself (pgvector's HNSW). SQLite and Redis have none the runtime can
+// count on, so the program keeps one: an HNSW graph (Malkov and Yashunin,
+// "Efficient and robust approximate nearest neighbor search using
+// Hierarchical Navigable Small World graphs") of each indexed column, in
+// memory, built in the background when the program opens the database and
+// kept up to date from the changes the database records (see each driver
+// below).
 //
 // The graph only proposes rows: a search asks it for the `ef` nearest
 // (`VECTOR_EF`, more when the query wants more), then the database runs the
@@ -645,15 +646,12 @@ typedef struct VectorIndex {
     pthread_rwlock_t lock;
     // Whether the graph was built (from every row), and the last change
     // it took in, as the driver counts changes (a sequence number on
-    // SQLite, a stream entry on Redis, a resume token on MongoDB).
+    // SQLite, a stream entry on Redis).
     bool built;
     int64_t seen;
     char *seen_text;
     Hnsw graph;
-    // MongoDB: a connection of the index's own, reading the collection's
-    // change stream through `cursor`, one search at a time (`syncing`).
-    void *stream;
-    int64_t cursor;
+    // Held while the graph is built or takes in changes, one at a time.
     pthread_mutex_t syncing;
     // Whether a thread is building the graph (`vector_index_build_later`,
     // sql.c), holding `syncing`.
@@ -962,7 +960,7 @@ static char *vector_search_narrowed(const char *statement, const VectorSearch *s
 
 // ----- Running a search ----------------------------------------------------------------
 
-// MongoDB, Redis: the rows the graph proposes, for `destrier_nearest(id)`
+// Redis: the rows the graph proposes, for `destrier_nearest(id)`
 // in the statement narrowed (see `vector_search_run`).
 static _Thread_local const int64_t *vector_nearest = NULL;
 static _Thread_local size_t vector_nearest_count = 0;

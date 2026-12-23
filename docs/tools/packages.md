@@ -91,7 +91,7 @@ feeds = { git = "github.com/someone/feeds", version = "0.3.1", allow = ["network
 | `console` | `print`, `eprint`, `read_line`, the `log` module |
 | `files` | the `files` module, `read_translations` of `i18n`, `Folder` of `storage`, and a page's `save`, `load`, `remove` |
 | `network` | `get`, `post`, `put`, `delete`, `send` and `Client` of `http`, `Server`, `Admin`, `Bucket`, a page's `fetch` and `upload` |
-| `database` | `connect`, `sqlite`, `postgres`, `mysql`, `mariadb` of `sql`, and `Admin` |
+| `database` | `connect`, `sqlite`, `postgres` of `sql`, and `Admin` |
 | `mail` | `Mailer` and `MailSession` of `mail` |
 | `environment` | the `system` module: `arguments`, `environment`, `run`, `run_all`, `exit` |
 | `foreign` | [`foreign` blocks](../language/foreign.md): C code, which can do anything, so allow it only to a package you trust as much as your own code |
