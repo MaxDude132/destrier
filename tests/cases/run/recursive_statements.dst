@@ -1,0 +1,91 @@
+// A block of a recursive function whose statements call it again runs either
+// on the pool or, in a second copy, one statement after the other: the same
+// answer either way.
+class Range {
+    low: Int
+    high: Int
+
+    fun width() -> Int {
+        if self.high - self.low < 2 {
+            self.high - self.low
+        } else {
+            middle = (self.low + self.high) / 2
+            left = Range(self.low, middle).width()
+            right = Range(middle, self.high).width()
+            left + right
+        }
+    }
+}
+
+fun leaves(depth: Int, path: String) -> List<String> {
+    if depth == 0 {
+        [path]
+    } else {
+        left = leaves(depth - 1, path + "l")
+        right = leaves(depth - 1, path + "r")
+        left + right
+    }
+}
+
+// The second call waits for the first.
+fun chained(n: Int) -> Int {
+    if n < 2 { return 1 }
+    first = chained(n - 1)
+    second = chained(first % 2)
+    first + second
+}
+
+// Three calls, one of them of what another gave.
+fun three(n: Int) -> Int {
+    if n < 3 { return n }
+    a = three(n - 1)
+    b = three(n - 2)
+    c = three(a % 3) + b
+    a + b + c
+}
+
+// A block that ends in a binding, and one that may leave.
+fun safe(n: Int) -> Int ! String {
+    if n < 0 { fail "below zero" }
+    if n < 2 { return n }
+    a = safe(n - 1)!
+    b = safe(n - 2)!
+    a + b
+}
+
+print(Range(3, 5003).width())
+print(leaves(3, "").join(" "))
+print(chained(12))
+print(three(16))
+fun shown(n: Int) -> String {
+    match safe(n) {
+        Failure(error) => error
+        value => "{value}"
+    }
+}
+print(shown(15))
+print(shown(-1))
+
+// The last items first, short texts of every length, and a loop over a map.
+numbers = [1, 2, 3, 4, 5]
+print(numbers.reversed().take(2))
+print(numbers.reversed().take(0))
+print(numbers.reversed().take(-1))
+print(numbers.reversed().take(9))
+print(["a", "b{1}", "ccc"].reversed().take(2))
+fun mixed(n: Int) -> String {
+    "é".repeat(n % 7) + "a".repeat(n) + "日".repeat(n % 3)
+}
+fun long(n: Int) -> Int {
+    mixed(n).length()
+}
+print((0..20).map(long).to_list())
+fun put(map: Map<String, Int>, n: Int) -> Map<String, Int> {
+    map.with("k{n}", n)
+}
+start: Map<String, Int> = Map()
+entries = (0..1000).fold(start, put)
+fun walked(entries: Map<String, Int>) -> List<Int> {
+    (for entry in entries { entry.first.length() * entry.second }).to_list()
+}
+print(walked(entries).sum())

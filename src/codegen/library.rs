@@ -862,6 +862,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 value: self.call_runtime_value("destrier_list_reversed", &[list])?,
                 ty: list_type,
             },
+            // `items.reversed().take(count)` (see `lower_call`).
+            "last#reversed" => {
+                let Some(values) = self.arguments_of(&["count"], &[CType::Int], arguments, span)?
+                else {
+                    return Ok(Some(self.never_value()));
+                };
+                let count = self.plain_number(&values[0])?;
+                Value {
+                    value: self
+                        .call_runtime_value("destrier_list_last_reversed", &[list, count.into()])?,
+                    ty: list_type,
+                }
+            }
             "slice" | "take" | "skip" => {
                 let (names, count): (&[&str], usize) = match name {
                     "slice" => (&["start", "end"], 2),

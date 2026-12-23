@@ -43,6 +43,11 @@
 //! - the statement has at least two such calls, so that they can overlap.
 //!
 //! Statements inside `atomic` blocks are left alone: those run in order.
+//!
+//! A block of a recursive function that already has its calls apart
+//! (`left = tree(n - 1)`, `right = tree(n - 1)`, `left + right`) is given
+//! the same choice ([`Splitter::gate_block`]): the block, or its statements
+//! one after the other.
 
 use crate::checker::Checked;
 use crate::graph::ProgramGraph;
@@ -71,6 +76,9 @@ pub struct Split {
     pub checked: Checked,
     /// The span of each gate's condition, and that of the block it guards.
     pub gates: HashMap<Span, Span>,
+    /// The blocks whose statements run in order: the other copy of a gated
+    /// block (see [`Splitter::gate_block`]).
+    pub in_order: HashSet<Span>,
 }
 
 /// The program with its statements split, and the checked information
@@ -109,6 +117,8 @@ pub fn split(program: &Program, checked: &Checked, graph: &ProgramGraph) -> Opti
         next_name: 0,
         changed: false,
         gates: HashMap::default(),
+        in_order: HashSet::default(),
+        current: String::new(),
         expression_types: &checked.expression_types,
     };
     let mut program = program.clone();
@@ -117,12 +127,14 @@ pub fn split(program: &Program, checked: &Checked, graph: &ProgramGraph) -> Opti
         match item {
             // Parts of a top-level statement go just before it.
             Item::Statement(statement) => {
+                splitter.current.clear();
                 let mut statements = vec![statement];
                 splitter.statements(&mut statements);
                 items.extend(statements.into_iter().map(Item::Statement));
             }
             Item::Function(mut function) => {
                 if !kept_whole(&function.name.name) {
+                    splitter.current = function.name.name.clone();
                     splitter.block(&mut function.body);
                 }
                 items.push(Item::Function(function));
@@ -131,6 +143,7 @@ pub fn split(program: &Program, checked: &Checked, graph: &ProgramGraph) -> Opti
                 let interface = crate::modules::is_interface_name(&class.name.name);
                 for method in &mut class.methods {
                     if !interface && !written_by_the_compiler(&method.name.name) {
+                        splitter.current = format!("{}.{}", class.name.name, method.name.name);
                         splitter.block(&mut method.body);
                     }
                 }
@@ -149,6 +162,7 @@ pub fn split(program: &Program, checked: &Checked, graph: &ProgramGraph) -> Opti
         program,
         checked,
         gates: splitter.gates,
+        in_order: splitter.in_order,
     })
 }
 
@@ -188,6 +202,11 @@ struct Splitter<'a> {
     changed: bool,
     /// The condition of each gate, and the block of parts it guards.
     gates: HashMap<Span, Span>,
+    /// See [`Split::in_order`].
+    in_order: HashSet<Span>,
+    /// The function whose body is looked at, as named in `bodies`; empty
+    /// for the statements of the script.
+    current: String,
 }
 
 impl Splitter<'_> {
@@ -201,7 +220,125 @@ impl Splitter<'_> {
     }
 
     fn block(&mut self, block: &mut Block) {
+        // The copies made of a block below: one runs in order, and the other
+        // was looked at already.
+        if self.in_order.contains(&block.span) {
+            return;
+        }
+        if !self.gates.values().any(|gated| *gated == block.span) {
+            self.gate_block(block);
+        }
         self.statements(&mut block.statements);
+    }
+
+    /// Turns the statements of a block into
+    /// `if split#wanted() { statements } else { statements }` when two or
+    /// more of them call the function they are in and do not wait for each
+    /// other. The second copy runs in order, as plain code: a recursion's
+    /// block costs a call of the runtime, which finds each time that the
+    /// work is too small, and that was most of the time of a recursion with
+    /// a short body.
+    fn gate_block(&mut self, block: &mut Block) {
+        if self.current.is_empty() || block.statements.len() < 2 {
+            return;
+        }
+        // The names each statement waits for, with those these wait for.
+        let mut waits: HashMap<&str, HashSet<String>> = HashMap::default();
+        let mut recursive: Vec<(HashSet<String>, Option<&str>)> = Vec::new();
+        for statement in &block.statements {
+            let (name, expression) = match statement {
+                Statement::Binding { name, value, .. } => (Some(name.name.as_str()), value),
+                Statement::Expression(expression) => (None, expression),
+                Statement::Function(_) => return,
+            };
+            if has_blocks(expression) || !stays(expression) {
+                return;
+            }
+            let mut pure = true;
+            let mut calls_itself = false;
+            let mut before = HashSet::default();
+            super::parallel::visit(expression, &mut |inner| match &inner.kind {
+                ExpressionKind::Call { .. } => {
+                    pure &= self.pure.contains(&inner.span);
+                    calls_itself |= self.callee_of(inner).as_deref() == Some(&self.current);
+                }
+                ExpressionKind::Name(used) => {
+                    if let Some(further) = waits.get(used.as_str()) {
+                        before.insert(used.clone());
+                        before.extend(further.iter().cloned());
+                    }
+                }
+                _ => {}
+            });
+            if !pure {
+                return;
+            }
+            if calls_itself {
+                recursive.push((before.clone(), name));
+            }
+            if let Some(name) = name {
+                waits.insert(name, before);
+            }
+        }
+        let apart = recursive.iter().enumerate().any(|(index, (before, _))| {
+            recursive[..index]
+                .iter()
+                .any(|(_, name)| name.is_some_and(|name| !before.contains(name)))
+        });
+        if !apart {
+            return;
+        }
+        let ty = match block.statements.last() {
+            Some(Statement::Expression(last)) => match self.type_of(last.span) {
+                Some(Type::Never) | None => return,
+                Some(ty) => ty,
+            },
+            _ => Type::Unit,
+        };
+        self.changed = true;
+        let statements = std::mem::take(&mut block.statements);
+        let chosen = self.either(statements.clone(), statements, ty);
+        block.statements.push(Statement::Expression(chosen));
+    }
+
+    /// `if split#wanted() { parts } else { plain }`, of type `ty`.
+    fn either(&mut self, parts: Vec<Statement>, plain: Vec<Statement>, ty: Type) -> Expression {
+        let condition = self.fresh_span();
+        self.types.insert(condition, Type::Bool);
+        let then_span = self.fresh_span();
+        let else_span = self.fresh_span();
+        let else_block = self.fresh_span();
+        self.types.insert(else_span, ty.clone());
+        let if_span = self.fresh_span();
+        self.types.insert(if_span, ty);
+        self.gates.insert(condition, then_span);
+        self.in_order.insert(else_block);
+        Expression {
+            kind: ExpressionKind::If {
+                condition: Box::new(Expression {
+                    kind: ExpressionKind::Call {
+                        callee: Box::new(Expression {
+                            kind: ExpressionKind::Name(GATE.to_string()),
+                            span: condition,
+                        }),
+                        arguments: Vec::new(),
+                    },
+                    span: condition,
+                }),
+                then_block: Block {
+                    statements: parts,
+                    span: then_span,
+                },
+                else_branch: Some(Box::new(Expression {
+                    kind: ExpressionKind::Block(Block {
+                        statements: plain,
+                        span: else_block,
+                    }),
+                    span: else_span,
+                })),
+            },
+            span: if_span,
+        }
     }
 
     fn statements(&mut self, statements: &mut [Statement]) {
@@ -325,41 +462,7 @@ impl Splitter<'_> {
         // The parts may split in turn (`f(g(a), g(b)) + f(c)`).
         self.statements(&mut parts);
         parts.push(Statement::Expression(rest));
-        let condition = self.fresh_span();
-        self.types.insert(condition, Type::Bool);
-        let then_span = self.fresh_span();
-        let else_span = self.fresh_span();
-        let else_block = self.fresh_span();
-        self.types.insert(else_span, ty.clone());
-        let if_span = self.fresh_span();
-        self.types.insert(if_span, ty);
-        self.gates.insert(condition, then_span);
-        *expression = Expression {
-            kind: ExpressionKind::If {
-                condition: Box::new(Expression {
-                    kind: ExpressionKind::Call {
-                        callee: Box::new(Expression {
-                            kind: ExpressionKind::Name(GATE.to_string()),
-                            span: condition,
-                        }),
-                        arguments: Vec::new(),
-                    },
-                    span: condition,
-                }),
-                then_block: Block {
-                    statements: parts,
-                    span: then_span,
-                },
-                else_branch: Some(Box::new(Expression {
-                    kind: ExpressionKind::Block(Block {
-                        statements: vec![Statement::Expression(original)],
-                        span: else_block,
-                    }),
-                    span: else_span,
-                })),
-            },
-            span: if_span,
-        };
+        *expression = self.either(parts, vec![Statement::Expression(original)], ty);
     }
 
     /// Collects, in evaluation order, the spans of the calls to take out.

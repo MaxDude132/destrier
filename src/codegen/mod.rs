@@ -184,6 +184,7 @@ pub fn generate_for<'ctx, 'program>(
         generator.unmade = unmade;
         if let Some(split) = &split {
             generator.split_gates = split.gates.clone();
+            generator.in_order = split.in_order.clone();
         }
         if threads {
             generator.define_probe_globals(mode.zip(lines.take()));
@@ -387,6 +388,8 @@ pub struct Generator<'ctx, 'program> {
     /// and that of the block of parts it guards, and the profile the gate
     /// made for that block.
     split_gates: HashMap<Span, Span>,
+    /// The blocks that run in order (see [`split::Split::in_order`]).
+    in_order: HashSet<Span>,
     /// Compiling for the browser or a page's renderer: `ui`'s desktop part
     /// is left out.
     windowless: bool,
@@ -650,6 +653,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             pending: Vec::new(),
             source: None,
             split_gates: HashMap::default(),
+            in_order: HashSet::default(),
             windowless: false,
             unmade: HashSet::default(),
             made_after_all: Vec::new(),
@@ -2086,6 +2090,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .context
                 .f64_type()
                 .fn_type(&[f64_type, f64_type, i64_type], false),
+            "destrier_list_last_reversed" => pointer_return.fn_type(&[pointer, i64_type], false),
             "destrier_list_reversed" => pointer_return.fn_type(&[pointer], false),
             "destrier_list_equal" | "destrier_map_equal" => {
                 bool_type.fn_type(&[pointer, pointer, pointer], false)

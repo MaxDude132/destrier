@@ -150,7 +150,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     ) -> Result<Option<Value<'ctx>>> {
         // Working out a return type compiles into a scratch function, and
         // the debugger runs statements in order.
-        if self.debugging() || matches!(self.state().returns.base(), Returns::Inferring(_)) {
+        if self.debugging()
+            || self.in_order.contains(&span)
+            || matches!(self.state().returns.base(), Returns::Inferring(_))
+        {
             return Ok(None);
         }
         let Some(plan) = self.plans.get(&span).cloned() else {
@@ -166,10 +169,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return Ok(None);
         }
         // An interface module's code works on one widget at a time: a block
-        // of it that acts on nothing runs in order, compiled into its
-        // function (drawing a page of rows ran a million such blocks).
+        // of it with nothing to wait for runs in order, compiled into its
+        // function (drawing a page of rows ran a million such blocks). What
+        // the functions given to it do (the app's way to draw or measure)
+        // counts as nothing to wait for.
         let name = self.state().function.get_name().to_string_lossy();
-        if crate::modules::is_interface_name(&name) && plan.nodes.iter().all(|node| node.pure) {
+        if crate::modules::is_interface_name(&name)
+            && plan.nodes.iter().all(|node| {
+                node.effects
+                    .iter()
+                    .all(|target| matches!(target, Target::Argument(_) | Target::Any))
+            })
+        {
             return Ok(None);
         }
         let tail = self.state().tail;
