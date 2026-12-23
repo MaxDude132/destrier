@@ -1,6 +1,6 @@
 //! Statements and expressions.
 
-use super::calls::Consumable;
+use super::calls::{Consumable, is_constant};
 use super::types::CType;
 use super::{Closing, CodegenError, Generator, Result, Returns, Value};
 use crate::source::Span;
@@ -8,7 +8,7 @@ use crate::syntax::*;
 use inkwell::AddressSpace;
 use inkwell::basic_block::BasicBlock;
 use inkwell::module::Linkage;
-use inkwell::types::BasicType;
+use inkwell::types::{BasicType, BasicTypeEnum};
 use inkwell::values::{BasicValueEnum, IntValue, PointerValue};
 use inkwell::{FloatPredicate, IntPredicate};
 use std::rc::Rc;
@@ -1017,6 +1017,46 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .into_pointer_value())
     }
 
+    /// A list whose items are all constants (`["a", "b"]`): one constant
+    /// that every evaluation gives, as an object of constants is.
+    fn constant_list(
+        &mut self,
+        element: &CType,
+        items: &[BasicValueEnum<'ctx>],
+    ) -> Result<Option<PointerValue<'ctx>>> {
+        let array = match self.llvm_type(element) {
+            BasicTypeEnum::IntType(ty) => {
+                let items: Vec<_> = items.iter().map(|item| item.into_int_value()).collect();
+                ty.const_array(&items)
+            }
+            BasicTypeEnum::FloatType(ty) => {
+                let items: Vec<_> = items.iter().map(|item| item.into_float_value()).collect();
+                ty.const_array(&items)
+            }
+            BasicTypeEnum::PointerType(ty) => {
+                let items: Vec<_> = items.iter().map(|item| item.into_pointer_value()).collect();
+                ty.const_array(&items)
+            }
+            BasicTypeEnum::StructType(ty) => {
+                let items: Vec<_> = items.iter().map(|item| item.into_struct_value()).collect();
+                ty.const_array(&items)
+            }
+            _ => return Ok(None),
+        };
+        let i64_type = self.context.i64_type();
+        let info = self.type_info(element)?;
+        let length = i64_type.const_int(items.len() as u64, false);
+        // As `list_struct` lays it out. No numbers of eight bytes keep the
+        // items at byte 32 where a pointer takes four, too.
+        let align = i64_type.const_array(&[]);
+        let fields: [BasicValueEnum<'ctx>; 4] =
+            [length.into(), info.into(), align.into(), array.into()];
+        let mut types = self.header_types().to_vec();
+        types.extend(fields.iter().map(|field| field.get_type()));
+        let layout = self.context.struct_type(&types, false);
+        Ok(Some(self.constant_object(layout, &fields)))
+    }
+
     /// A copy of a list (owned, released here) with each item converted
     /// to `to`: a list of `Command<Never>` given where `Command<Msg>` goes.
     pub(super) fn convert_list(
@@ -1208,9 +1248,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         {
             element = hint.clone();
         }
-        let list = self.new_list(&element, values.len() as u64)?;
-        for (index, (value, item_span)) in values.into_iter().enumerate() {
-            let converted = self.convert(value, &element, item_span)?;
+        let mut converted = Vec::with_capacity(values.len());
+        for (value, item_span) in values {
+            converted.push(self.convert(value, &element, item_span)?);
+        }
+        if converted.iter().all(|item| is_constant(*item))
+            && let Some(list) = self.constant_list(&element, &converted)?
+        {
+            return Ok(Value {
+                value: list.into(),
+                ty: CType::List(Rc::new(element)),
+            });
+        }
+        let list = self.new_list(&element, converted.len() as u64)?;
+        for (index, converted) in converted.into_iter().enumerate() {
             let index = self.context.i64_type().const_int(index as u64, false);
             let pointer = self.element_pointer(list, &element, index)?;
             self.builder.build_store(pointer, converted)?;
@@ -1270,6 +1321,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             BinaryOperator::Pair => return self.lower_pair(left, right, span, None),
             BinaryOperator::And | BinaryOperator::Or => {
                 return self.lower_logic(operator, left, right);
+            }
+            BinaryOperator::Add => {
+                // A long text written over several lines.
+                if let (Some(mut text), Some(rest)) = (literal_text(left), literal_text(right)) {
+                    text.push_str(&rest);
+                    return Ok(Value {
+                        value: self.string_literal(&text).into(),
+                        ty: CType::String,
+                    });
+                }
             }
             _ => {}
         }
@@ -3603,4 +3664,27 @@ pub(super) fn is_desktop_test(condition: &Expression) -> bool {
     arguments.is_empty()
         && matches!(&callee.kind, ExpressionKind::Name(name) if name == "ui_target" || name.ends_with(".ui_target"))
         && matches!(right.kind, ExpressionKind::Integer(0))
+}
+
+/// The text of a literal, or of literals added up; `None` for anything else.
+fn literal_text(expression: &Expression) -> Option<String> {
+    match &expression.kind {
+        ExpressionKind::String(parts) => parts
+            .iter()
+            .map(|part| match part {
+                StringPart::Text(text) => Some(text.as_str()),
+                StringPart::Interpolation(_) => None,
+            })
+            .collect(),
+        ExpressionKind::Binary {
+            operator: BinaryOperator::Add,
+            left,
+            right,
+        } => {
+            let mut text = literal_text(left)?;
+            text.push_str(&literal_text(right)?);
+            Some(text)
+        }
+        _ => None,
+    }
 }

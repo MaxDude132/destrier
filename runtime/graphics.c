@@ -5269,34 +5269,45 @@ int64_t destrier_graphics_frame(List *list, List *files, double width, double he
 // under the pointer, to follow the looks of its widgets, then to draw it
 // (`ui_kept` in Destrier). The last ones are kept, by the app and the desk
 // they were made for: those never change, and are held with the layout, so
-// that their addresses name them.
+// that their addresses name them. So are the last views, by the app, its
+// state and its location: most events leave all three as they were.
 
 typedef struct GraphicsKept {
-    void *app, *desk;
+    void *app, *desk, *place;
     List *made;
 } GraphicsKept;
 
 #define GRAPHICS_KEPT 2
 
-static GraphicsKept graphics_kept[GRAPHICS_KEPT];
-static size_t graphics_kept_next = 0;
+// Of layouts (whose place is the desk itself), then of views.
+static GraphicsKept graphics_kept[2][GRAPHICS_KEPT];
+static size_t graphics_kept_next[2];
 
 static void graphics_kept_drop(GraphicsKept kept) {
     if (kept.made != NULL) {
         destrier_release(kept.made);
+        destrier_release(kept.place);
         destrier_release(kept.desk);
         destrier_release(kept.app);
     }
 }
 
-List *destrier_ui_kept(void *app, void *desk, Closure *make, Adapter0 adapter) {
+// What `make` gives, kept unless `desk` is NULL: a state that is no object.
+List *destrier_ui_kept(void *app, void *desk, void *place, Closure *make, Adapter0 adapter) {
     List *made = NULL;
+    if (desk == NULL) {
+        adapter(make, &made);
+        return made;
+    }
+    int kind = place == desk ? 0 : 1;
     GRAPHICS_SHARED_LOCK();
     for (size_t index = 0; index < GRAPHICS_KEPT; index++) {
-        if (graphics_kept[index].made != NULL && graphics_kept[index].app == app &&
-            graphics_kept[index].desk == desk) {
-            made = graphics_kept[index].made;
+        GraphicsKept *kept = &graphics_kept[kind][index];
+        if (kept->made != NULL && kept->app == app && kept->desk == desk &&
+            kept->place == place) {
+            made = kept->made;
             destrier_retain(made);
+            break;
         }
     }
     GRAPHICS_SHARED_UNLOCK();
@@ -5305,12 +5316,14 @@ List *destrier_ui_kept(void *app, void *desk, Closure *make, Adapter0 adapter) {
     }
     adapter(make, &made);
     destrier_retain(made);
+    destrier_retain(place);
     destrier_retain(desk);
     destrier_retain(app);
     GRAPHICS_SHARED_LOCK();
-    GraphicsKept before = graphics_kept[graphics_kept_next];
-    graphics_kept[graphics_kept_next] = (GraphicsKept){.app = app, .desk = desk, .made = made};
-    graphics_kept_next = (graphics_kept_next + 1) % GRAPHICS_KEPT;
+    size_t next = graphics_kept_next[kind];
+    GraphicsKept before = graphics_kept[kind][next];
+    graphics_kept[kind][next] = (GraphicsKept){app, desk, place, made};
+    graphics_kept_next[kind] = (next + 1) % GRAPHICS_KEPT;
     GRAPHICS_SHARED_UNLOCK();
     graphics_kept_drop(before);
     return made;
@@ -5318,9 +5331,10 @@ List *destrier_ui_kept(void *app, void *desk, Closure *make, Adapter0 adapter) {
 
 #ifndef DESTRIER_WEB
 static void graphics_kept_clear(void) {
-    for (size_t index = 0; index < GRAPHICS_KEPT; index++) {
-        graphics_kept_drop(graphics_kept[index]);
-        graphics_kept[index] = (GraphicsKept){0};
+    for (size_t index = 0; index < 2 * GRAPHICS_KEPT; index++) {
+        GraphicsKept *kept = &graphics_kept[index / GRAPHICS_KEPT][index % GRAPHICS_KEPT];
+        graphics_kept_drop(*kept);
+        *kept = (GraphicsKept){0};
     }
 }
 

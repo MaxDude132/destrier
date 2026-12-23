@@ -4820,10 +4820,12 @@ static void web_log(WebConnection *connection, const char *method, const char *p
     message[method_length] = ' ';
     memcpy(message + method_length + 1, path, path_length + 1);
     char status_text[16];
-    snprintf(status_text, sizeof status_text, "%d", status);
+    status_text[whole_digits(status_text, status)] = '\0';
     char duration_text[32];
-    snprintf(duration_text, sizeof duration_text, "%lld.%d", (long long)(tenths / 10),
-             (int)(tenths % 10));
+    size_t whole = whole_digits(duration_text, tenths / 10);
+    duration_text[whole] = '.';
+    duration_text[whole + 1] = (char)('0' + tenths % 10);
+    duration_text[whole + 2] = '\0';
     LogField fields[] = {
         {"status", status_text, true},
         {"milliseconds", duration_text, true},

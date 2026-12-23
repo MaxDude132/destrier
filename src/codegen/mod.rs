@@ -1847,6 +1847,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 bool_type.fn_type(&[pointer, i64_type, pointer], false)
             }
             "destrier_sql_version" => self.context.i64_type().fn_type(&[pointer, pointer], false),
+            "destrier_sql_numbered" => pointer_return.fn_type(&[pointer, i64_type], false),
+            "destrier_sql_places" => pointer_return.fn_type(&[i64_type, i64_type], false),
             "destrier_sql_text" => pointer_return.fn_type(&[pointer, i64_type], false),
             "destrier_place_keep" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_store_get" => pointer_return.fn_type(&[pointer, i64_type, pointer], false),
@@ -1895,7 +1897,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_graphics_images" => void.fn_type(&[pointer], false),
             "destrier_graphics_requests" => void.fn_type(&[pointer], false),
             "destrier_sound_kind" => self.context.i64_type().fn_type(&[pointer], false),
-            "destrier_ui_kept" => pointer_return.fn_type(&[pointer; 4], false),
+            "destrier_ui_kept" => pointer_return.fn_type(&[pointer; 5], false),
             "destrier_ui_target" => self.context.i64_type().fn_type(&[], false),
             "destrier_sound_run" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_sound_ready" => pointer_return.fn_type(&[], false),
