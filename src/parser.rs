@@ -125,6 +125,8 @@ struct Parser {
     /// The statements that go after the one just parsed: a value taken apart
     /// gives several.
     following: Vec<Statement>,
+    /// How many values were taken apart so far: it names the next one.
+    taken_apart: usize,
     /// The names of the fields and methods declared `private`.
     private_members: Vec<Span>,
 }
@@ -139,6 +141,7 @@ impl Parser {
             resolve_enums: true,
             lower_items: true,
             following: Vec::new(),
+            taken_apart: 0,
             private_members: Vec::new(),
         }
     }
@@ -3497,7 +3500,8 @@ impl Parser {
         if !self.lower_items {
             return Ok(crate::apart::as_written(pattern, value));
         }
-        let mut statements = crate::apart::lower(pattern, value)?.into_iter();
+        self.taken_apart += 1;
+        let mut statements = crate::apart::lower(pattern, value, self.taken_apart)?.into_iter();
         let first = statements.next().expect("the value's own binding");
         self.following.extend(statements);
         Ok(first)

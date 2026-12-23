@@ -6,8 +6,6 @@
 //! x#, .. } => x# }`. The checker's rules for patterns then apply as they
 //! are. The formatter keeps the statement as written (see [`as_written`]).
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-
 use crate::diagnostic::Diagnostic;
 use crate::items::written_span;
 use crate::source::Span;
@@ -18,8 +16,6 @@ use crate::syntax::{
 
 /// What the hidden names holding the values taken apart start with.
 const TAKEN: &str = "taken#";
-
-static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 /// Whether `subject` is a value being taken apart outside `match`.
 pub fn is_taken(subject: &Expression) -> bool {
@@ -69,8 +65,12 @@ pub fn written(statement: &Statement) -> Option<(&Pattern, &Expression)> {
     }
 }
 
-/// The statements for `pattern = value`.
-pub fn lower(pattern: Pattern, value: Expression) -> Result<Vec<Statement>, Diagnostic> {
+/// The statements for `pattern = value`, the file's `number`th.
+pub fn lower(
+    pattern: Pattern,
+    value: Expression,
+    number: usize,
+) -> Result<Vec<Statement>, Diagnostic> {
     let mut names = Vec::new();
     bound(&pattern, &mut names);
     if names.is_empty() {
@@ -80,7 +80,7 @@ pub fn lower(pattern: Pattern, value: Expression) -> Result<Vec<Statement>, Diag
                 .with_help("name what to take: `Point { x, .. } = point`"),
         );
     }
-    let hidden = format!("{TAKEN}{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let hidden = format!("{TAKEN}{number}");
     let value_span = value.span;
     let mut statements = vec![Statement::Binding {
         name: Identifier {
