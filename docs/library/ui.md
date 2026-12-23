@@ -96,6 +96,7 @@ Inputs are kept in the state, as everything else is: `value` comes from the stat
 | `checkbox(checked, on_change, label)` | A box to tick; `on_change` gets the new `Bool` | `label` around `input type="checkbox"` |
 | `choice(selected, options, on_change, label, names, look)` | One of `options`, as round buttons, or as a row of buttons with `look = ChoiceLook.Buttons`; `names` maps an option to the text shown for it | `fieldset` of `input type="radio"` |
 | `slider(value, on_change, minimum = 0, maximum = 100, step = 1, label)` | A number set by dragging or with the arrow keys; `on_change` gets the `Float` | `input type="range"` |
+| `date_field(value, on_change, label, first, last, error)` | A day: `value` is a `Date?`, and `on_change` gets the day chosen, or `none` when it was cleared. Days before `first` or after `last` cannot be chosen | `input type="date"`: the browser's calendar |
 
 ```destrier check
 from ui import App, Ui, Step, FieldKind, column, text_field, checkbox, choice, slider, button
@@ -177,6 +178,8 @@ fun update(part: String, message: String) -> Step<String, String> {
 App("Verse", view, update)
 ```
 
+A date field's calendar, on the desktop, has the month's and the days' names in the app's language (its head's `language`), and starts the week on the day it starts there. Its arrows turn the month; with the focus, the arrow keys go to the next day or week, Backspace clears the field and Enter opens the calendar.
+
 On the desktop the inputs are drawn by Destrier and work as text boxes do elsewhere: a click puts the caret, Tab and Shift+Tab move the focus from input to input (and to buttons and links, which Enter and Space then press), Escape lets go of it. In a text field the arrows, Home and End move the caret (with Shift they select), Backspace and Delete erase, letters come as the keyboard layout makes them (accents and capitals included), and Ctrl+A, Ctrl+C, Ctrl+X and Ctrl+V (Command on a Mac) select all, copy, cut and paste with the system clipboard. The arrows also move a focused slider or choice.
 
 ## Collections and overlays
@@ -248,6 +251,60 @@ fun update(files: Files, message: Msg) -> Step<Files, Msg> {
 
 App(Files(), view, update)
 ```
+
+### Tabs and progress
+
+`tabs(selected, options, on_change, names)` shows one of several parts: a row of names, the one shown underlined, over the content of its block. The app keeps which one, as for a `choice`; for a keyboard and a screen reader it is a choice too. `option_style` and `chosen_style` change the names' look.
+
+`progress(value, maximum = 1.0, label)` says how far something is; without a `value`, only that work goes on.
+
+```destrier
+from ui import App, Ui, Step, column, text, tabs, progress, date_field
+from time import Date
+
+class State {
+    tab: String = "trip"
+    day: Date? = none
+}
+
+enum Msg {
+    Shown { tab: String }
+    Picked { day: Date? }
+}
+
+fun view(state: State) -> Ui<Msg> {
+    tabs(state.tab, ["trip", "files"], on_change = Msg.Shown, names = Map("trip" -> "Your trip", "files" -> "Files")) {
+        match state.tab {
+            "files" => column(gap = 12) {
+                progress(3.0, maximum = 8.0, label = "Sending 8 files")
+                progress(label = "Checking")
+            }
+            _ => date_field(state.day, on_change = Msg.Picked, label = "Leaving", first = Date(2026, 6, 1))
+        }
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Shown { tab } => Step(state.with(tab = tab))
+        Msg.Picked { day } => Step(state.with(day = day))
+    }
+}
+
+app = App(State(), view, update)
+test = app.test().pick_date("Leaving", Date(2026, 7, 14))
+print(test.state.day is none)
+print(test.choose("", "files").state.tab)
+```
+
+Output:
+
+```text
+false
+files
+```
+
+Charts are widgets as well: see [charts](charts.md).
 
 ## Rich content
 

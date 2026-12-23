@@ -2556,3 +2556,10 @@ Build step 5 (the thread pool) needed these.
     - **Tests:** `tests/observe.rs`, with a collector of its own, and `metrics_and_spans.dst` in `tests/cases/run`.
 
 360. **Compressed answers are middleware.** Built on 2026-12-23: `compress()` in `server`, on `gzip` and `gunzip`, new in `zip`. It is chosen by the program, not on by default, because the size of a compressed answer can tell a secret it holds (the BREACH attack).
+
+361. **Dates, tabs, progress and charts as widgets.** Built on 2026-12-23.
+    - **`date_field`** is the browser's own field in a page, with its calendar and its keys; a window draws a calendar, with names and first day of the week from the app's language.
+    - **`tabs`** and **`progress`** are made of the widgets there were. The app keeps which tab is shown, as for a `choice`, and to a screen reader tabs are one.
+    - **`charts`** is a module of its own: columns, lines and rings made of widgets, so that text, tooltips and themes work as elsewhere. One axis, colors in a fixed order, values readable as a table.
+    - **A drawing without a background** now shows the page behind it on the web, as it did in a window, and `max_width` holds for a row's growing widgets in a window, as in a page.
+    - **Tests:** `ui_dates_tabs.dst` and `ui_charts.dst` in `tests/cases/run`.

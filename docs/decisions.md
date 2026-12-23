@@ -246,5 +246,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Mail attachments, `post_form` for forms with files, and the `csv` module | 2026-12-23 | [item 358](spec-questions.md#item-358) |
 | The server counts its requests once `metrics` is imported; traces are turned on by the standard `OTEL_` variables | 2026-12-23 | [item 359](spec-questions.md#item-359) |
 | Route answers are compressed by `compress()`, middleware the program chooses | 2026-12-23 | [item 360](spec-questions.md#item-360) |
+| Dates, tabs and progress bars are widgets of `ui`; charts are a module of widgets, `charts` | 2026-12-23 | [item 361](spec-questions.md#item-361) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

@@ -43,10 +43,11 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 36] = [
+const LIBRARY: [(&str, &str); 37] = [
     ("admin", include_str!("../library/admin.dst")),
     ("bignum", include_str!("../library/bignum.dst")),
     ("browser", include_str!("../library/browser.dst")),
+    ("charts", include_str!("../library/charts.dst")),
     ("cli", include_str!("../library/cli.dst")),
     ("csv", include_str!("../library/csv.dst")),
     ("decimal", include_str!("../library/decimal.dst")),
@@ -266,7 +267,7 @@ pub fn is_library_name(name: &str) -> bool {
 /// compiled to be small, which builds much faster: statements are not split
 /// for the thread pool (`codegen/split.rs`) and references are counted by a
 /// call (`codegen/inline.rs`).
-const INTERFACE: [&str; 5] = ["ui", "graphics", "browser", "device", "admin"];
+const INTERFACE: [&str; 6] = ["ui", "charts", "graphics", "browser", "device", "admin"];
 
 /// The other library modules a program is built around rather than calls in
 /// its loops: big, the same after each edit, and optimized apart from the

@@ -1,0 +1,247 @@
+column
+  column
+    text "Money"
+    row
+      row
+        stack
+        text "Sales"
+      row
+        stack
+        text "Costs"
+    row
+      column
+        text "20.0 $"
+        text "10.0 $"
+        text "0.0 $"
+      column
+        stack
+          column
+            stack
+              stack
+            stack
+              stack
+            stack
+              stack
+          row
+            column
+              row
+                stack
+                stack
+            column
+              row
+                stack
+                stack
+            column
+              row
+                stack
+                stack
+        row
+          text "Jan"
+          text "Feb"
+          text "Mar"
+  column
+    row
+      column
+        text "4"
+        text "2"
+        text "0"
+        text "-2"
+      column
+        stack
+          column
+            stack
+              stack
+            stack
+              stack
+            stack
+              stack
+            stack
+              stack
+          row
+            column
+              column
+                row
+                  stack
+              column
+            column
+              column
+              column
+                row
+                  stack
+            column
+              column
+              column
+        row
+          text "a"
+          text "b"
+          text "c"
+  column
+    text "Over time"
+    row
+      row
+        stack
+        text "Sales"
+      row
+        stack
+        text "Costs"
+    row
+      column
+        text "20"
+        text "10"
+        text "0"
+      column
+        stack
+          column
+            stack
+              stack
+            stack
+              stack
+            stack
+              stack
+          stack
+            fitted drawing
+            row
+              stack
+              stack
+              stack
+        row
+          text "Jan"
+          text "Feb"
+          text "Mar"
+  column
+    text "Spending"
+    row
+      stack
+        fitted drawing
+      column
+        row
+          stack
+          text "Rent"
+          spacer
+          text "900"
+          text "75%"
+        row
+          stack
+          text "Food"
+          spacer
+          text "300"
+          text "25%"
+  table
+    header_cell ""
+    header_cell "Sales"
+    header_cell "Costs"
+    cell
+      text "Jan"
+    cell
+      text "12.0 $"
+    cell
+      text "8.0 $"
+    cell
+      text "Feb"
+    cell
+      text "19.0 $"
+    cell
+      text "9.0 $"
+    cell
+      text "Mar"
+    cell
+      text "7.0 $"
+    cell
+      text "–"
+scene #ffffff
+  text "Money" at 10,10 width 53.047 size 16 line height 1.5 color #1d2030
+  text "Money" at 10.667,10 width 53.047 size 16 line height 1.5 color #1d2030
+  rectangle 10,46.75 10x10 corners 2 fill #338ced
+  text "Sales" at 26,42 width 34.601 size 13 line height 1.5 color #5c6370
+  rectangle 76.601,46.75 10x10 corners 2 fill #e76624
+  text "Costs" at 92.601,42 width 35.674 size 13 line height 1.5 color #5c6370
+  text "20.0 $" at 10,69.5 width 38.168 size 12 right line height 1.33 color #5c6370
+  text "10.0 $" at 10,119.5 width 38.168 size 12 right line height 1.33 color #5c6370
+  text "0.0 $" at 17.635,169.5 width 30.533 size 12 right line height 1.33 color #5c6370
+  rectangle 56.168,77.5 353.832x1 fill #8080802e
+  rectangle 56.168,127.5 353.832x1 fill #8080802e
+  rectangle 56.168,177.5 353.832x1 fill #80808073
+  rectangle 90.14,117.5 24x60 corners 3 fill #338ced
+  rectangle 116.14,137.5 24x40 corners 3 fill #e76624
+  rectangle 208.084,82.5 24x95 corners 3 fill #338ced
+  rectangle 234.084,132.5 24x45 corners 3 fill #e76624
+  rectangle 326.028,142.5 24x35 corners 3 fill #338ced
+  text "Jan" at 56.168,181.5 width 117.944 size 12 center line height 1.5 color #5c6370
+  text "Feb" at 174.112,181.5 width 117.944 size 12 center line height 1.5 color #5c6370
+  text "Mar" at 292.056,181.5 width 117.944 size 12 center line height 1.5 color #5c6370
+  text "4" at 14.33,217.5 width 7.635 size 12 right line height 1.33 color #5c6370
+  text "2" at 14.33,250.5 width 7.635 size 12 right line height 1.33 color #5c6370
+  text "0" at 14.33,284.5 width 7.635 size 12 right line height 1.33 color #5c6370
+  text "-2" at 10,317.5 width 11.965 size 12 right line height 1.33 color #5c6370
+  rectangle 29.965,225.5 380.035x1 fill #8080802e
+  rectangle 29.965,258.5 380.035x1 fill #8080802e
+  rectangle 29.965,292.5 380.035x1 fill #80808073
+  rectangle 29.965,325.5 380.035x1 fill #80808073
+  rectangle 81.304,250.5 24x42 corners 3 fill #338ced
+  rectangle 207.982,292.5 24x17 corners 3 fill #338ced
+  text "a" at 29.965,329.5 width 126.678 size 12 center line height 1.5 color #5c6370
+  text "b" at 156.643,329.5 width 126.678 size 12 center line height 1.5 color #5c6370
+  text "c" at 283.322,329.5 width 126.678 size 12 center line height 1.5 color #5c6370
+  text "Over time" at 10,365.5 width 79.719 size 16 line height 1.5 color #1d2030
+  text "Over time" at 10.667,365.5 width 79.719 size 16 line height 1.5 color #1d2030
+  rectangle 10,406.25 14x2 corners 1 fill #338ced
+  text "Sales" at 30,397.5 width 34.601 size 13 line height 1.5 color #5c6370
+  rectangle 80.601,406.25 14x2 corners 1 fill #e76624
+  text "Costs" at 100.601,397.5 width 35.674 size 13 line height 1.5 color #5c6370
+  text "20" at 10,425 width 15.27 size 12 right line height 1.33 color #5c6370
+  text "10" at 10,475 width 15.27 size 12 right line height 1.33 color #5c6370
+  text "0" at 17.635,525 width 7.635 size 12 right line height 1.33 color #5c6370
+  rectangle 33.27,433 376.73x1 fill #8080802e
+  rectangle 33.27,483 376.73x1 fill #8080802e
+  rectangle 33.27,533 376.73x1 fill #80808073
+  clip 33.27,433 376.73x100
+    group at 33.27,433
+      polygon 62.788,100 62.788,40 188.365,5 313.942,65 313.942,100 fill #338ced1f
+      line 62.788,40 188.365,5 313.942,65 width 2 color #338ced
+      polygon 62.788,100 62.788,60 188.365,55 188.365,100 fill #e766241f
+      line 62.788,60 188.365,55 width 2 color #e76624
+  text "Jan" at 33.27,537 width 125.577 size 12 center line height 1.5 color #5c6370
+  text "Feb" at 158.846,537 width 125.577 size 12 center line height 1.5 color #5c6370
+  text "Mar" at 284.423,537 width 125.577 size 12 center line height 1.5 color #5c6370
+  text "Spending" at 10,573 width 75.195 size 16 line height 1.5 color #1d2030
+  text "Spending" at 10.667,573 width 75.195 size 16 line height 1.5 color #1d2030
+  clip 10,609 100x100
+    group at 10,609
+      polygon 51,0.01 53.792,0.144 56.572,0.434 59.331,0.878 62.062,1.477 64.754,2.226 67.401,3.126 69.993,4.171 72.523,5.36 74.982,6.688 77.363,8.152 79.659,9.747 81.862,11.467 83.966,13.307 85.963,15.263 72.297,28.463 70.342,26.608 68.233,24.929 65.987,23.44 63.619,22.152 61.149,21.074 58.594,20.215 55.975,19.581 53.31,19.177 50.62,19.006 fill #338ced
+      polygon 85.824,15.119 87.717,17.176 89.492,19.334 91.144,21.589 92.667,23.933 94.057,26.358 95.31,28.857 96.42,31.422 97.386,34.045 98.203,36.717 98.87,39.432 99.385,42.179 99.744,44.951 99.949,47.739 99.997,50.533 80.998,50.331 80.91,47.637 80.588,44.961 80.034,42.323 79.254,39.743 78.253,37.241 77.038,34.835 75.618,32.544 74.005,30.385 72.211,28.374 fill #338ced
+      polygon 99.999,50.333 99.902,53.127 99.649,55.91 99.242,58.676 98.68,61.414 97.966,64.116 97.102,66.774 96.091,69.38 94.936,71.926 93.641,74.402 92.209,76.803 90.645,79.12 88.955,81.345 87.142,83.473 85.214,85.496 71.832,72.008 73.662,70.028 75.312,67.897 76.771,65.631 78.027,63.247 79.072,60.762 79.897,58.196 80.496,55.568 80.864,52.899 80.999,50.207 fill #338ced
+      polygon 85.355,85.355 83.324,87.276 81.189,89.08 78.957,90.762 76.634,92.316 74.228,93.738 71.746,95.024 69.196,96.168 66.586,97.169 63.924,98.022 61.219,98.725 58.479,99.276 55.712,99.673 52.927,99.914 50.133,100 50.083,81 52.775,80.876 55.446,80.518 58.077,79.929 60.646,79.115 63.134,78.08 65.524,76.833 67.796,75.383 69.933,73.741 71.92,71.92 fill #338ced
+      polygon 50.333,99.999 47.539,99.939 44.752,99.724 41.982,99.353 39.236,98.828 36.525,98.15 33.855,97.322 31.236,96.346 28.676,95.225 26.182,93.962 23.762,92.563 21.425,91.03 19.177,89.369 17.025,87.585 14.976,85.684 28.285,72.124 30.289,73.926 32.442,75.548 34.727,76.977 37.128,78.201 39.626,79.213 42.203,80.003 44.839,80.567 47.513,80.9 50.207,80.999 fill #338ced
+      polygon 15.119,85.824 13.037,83.671 11.088,81.398 9.278,79.012 7.614,76.522 6.102,73.937 4.748,71.266 3.556,68.519 2.531,65.705 1.675,62.835 0.994,59.919 0.488,56.967 0.16,53.991 0.01,51 19.006,50.62 19.176,53.296 19.576,55.947 20.204,58.554 21.054,61.097 22.122,63.557 23.398,65.916 24.872,68.155 26.535,70.259 28.374,72.211 fill #338ced
+      polygon 0.01,49 0.157,46.045 0.478,43.104 0.973,40.186 1.639,37.304 2.474,34.465 3.477,31.681 4.642,28.962 5.965,26.316 7.443,23.752 9.071,21.281 10.841,18.91 12.748,16.649 14.786,14.504 28.168,27.992 26.155,30.19 24.363,32.572 22.808,35.114 21.504,37.794 20.464,40.587 19.696,43.467 19.209,46.407 19.006,49.38 fill #e76624
+      polygon 14.645,14.645 16.786,12.626 19.043,10.736 21.407,8.982 23.87,7.371 26.424,5.907 29.059,4.596 31.767,3.443 34.538,2.451 37.363,1.623 40.232,0.963 43.134,0.474 46.06,0.155 49,0.01 49.38,19.006 46.422,19.207 43.497,19.69 40.631,20.45 37.851,21.48 35.182,22.771 32.649,24.311 30.274,26.086 28.08,28.08 fill #e76624
+  rectangle 10,738.5 10x10 corners 2 fill #338ced
+  text "Rent" at 28,733 width 32.074 size 14 line height 1.5 color #1d2030
+  text "900" at 339.278,733 width 26.722 size 14 line height 1.5 color #1d2030
+  text "900" at 339.862,733 width 26.722 size 14 line height 1.5 color #1d2030
+  text "75%" at 374,733 width 36 size 14 right line height 1.5 color #5c6370
+  rectangle 10,765.5 10x10 corners 2 fill #e76624
+  text "Food" at 28,760 width 33.571 size 14 line height 1.5 color #1d2030
+  text "300" at 339.278,760 width 26.722 size 14 line height 1.5 color #1d2030
+  text "300" at 339.862,760 width 26.722 size 14 line height 1.5 color #1d2030
+  text "25%" at 374,760 width 36 size 14 right line height 1.5 color #5c6370
+  text "" at 22,799 width 50.891 size 14 line height 1.5 color #5c6370
+  text "" at 22.583,799 width 50.891 size 14 line height 1.5 color #5c6370
+  text "Sales" at 96.891,799 width 50.891 size 14 line height 1.5 color #5c6370
+  text "Sales" at 97.474,799 width 50.891 size 14 line height 1.5 color #5c6370
+  text "Costs" at 171.781,799 width 50.891 size 14 line height 1.5 color #5c6370
+  text "Costs" at 172.365,799 width 50.891 size 14 line height 1.5 color #5c6370
+  rectangle 10,827 224.672x1 fill #d0d4dc
+  text "Jan" at 22,836 width 24.664 size 16 line height 1.5 color #1d2030
+  text "12.0 $" at 96.891,836 width 50.891 size 16 line height 1.5 color #1d2030
+  text "8.0 $" at 171.781,836 width 40.711 size 16 line height 1.5 color #1d2030
+  rectangle 10,867 224.672x1 fill #d0d4dc
+  text "Feb" at 22,876 width 28.328 size 16 line height 1.5 color #1d2030
+  text "19.0 $" at 96.891,876 width 50.891 size 16 line height 1.5 color #1d2030
+  text "9.0 $" at 171.781,876 width 40.711 size 16 line height 1.5 color #1d2030
+  rectangle 10,907 224.672x1 fill #d0d4dc
+  text "Mar" at 22,916 width 30.188 size 16 line height 1.5 color #1d2030
+  text "7.0 $" at 96.891,916 width 40.711 size 16 line height 1.5 color #1d2030
+  text "–" at 171.781,916 width 8 size 16 line height 1.5 color #1d2030
+  rectangle 10,947 224.672x1 fill #d0d4dc
+

@@ -1894,7 +1894,7 @@ async function webGpuDrawer(canvas, art = null) {
   let depth = null;
   const resize = (pixelWidth, pixelHeight) => {
     pixels = [pixelWidth, pixelHeight];
-    context.configure({ device, format, alphaMode: "opaque" });
+    context.configure({ device, format, alphaMode: "premultiplied" });
     if (color) color.destroy();
     if (depth) depth.destroy();
     const texture = (textureFormat) =>
@@ -1995,7 +1995,9 @@ async function webGpuDrawer(canvas, art = null) {
             resolveTarget: shown ? undefined : view,
             loadOp: index === 0 ? "clear" : "load",
             storeOp: "store",
-            clearValue: { r: clear[0], g: clear[1], b: clear[2], a: clear[3] },
+            // (Colors are kept multiplied by their alpha, as blending leaves
+            // them: a canvas without a background shows the page.)
+            clearValue: { r: clear[0] * clear[3], g: clear[1] * clear[3], b: clear[2] * clear[3], a: clear[3] },
           }],
           depthStencilAttachment: {
             view: shown ? shown.depth.createView() : depth.createView(),
@@ -2249,7 +2251,7 @@ void main() {
 // lights and atlas, each segment one draw call. Null without WebGL2. With
 // `art`, as `webGpuDrawer`.
 function webGl2Drawer(canvas, art = null) {
-  const gl = canvas.getContext("webgl2", { alpha: false, antialias: true, depth: true });
+  const gl = canvas.getContext("webgl2", { alpha: true, premultipliedAlpha: true, antialias: true, depth: true });
   if (!gl) return null;
   const shader = (kind, source) => {
     const made = gl.createShader(kind);
@@ -2422,7 +2424,7 @@ function webGl2Drawer(canvas, art = null) {
           gl.useProgram(program);
           target();
         }
-        if (index === 0) gl.clearColor(clear[0], clear[1], clear[2], clear[3]);
+        if (index === 0) gl.clearColor(clear[0] * clear[3], clear[1] * clear[3], clear[2] * clear[3], clear[3]);
         gl.clear(index === 0 ? gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT : gl.DEPTH_BUFFER_BIT);
         gl.enable(gl.SCISSOR_TEST);
       }
