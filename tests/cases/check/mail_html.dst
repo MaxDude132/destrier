@@ -1,0 +1,13 @@
+from mail import Message, Mail
+from ui import Ui, button, text
+
+enum Msg {
+    Add
+}
+
+fun counter() -> Ui<Msg> {
+    button("Add", on_click = Msg.Add)
+}
+
+old = Message("a@example.com", ["b@example.com"], "Hello", html = "<p>Hello</p>")
+clicked = Message("a@example.com", ["b@example.com"], "Hello", html = counter())

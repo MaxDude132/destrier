@@ -8,14 +8,41 @@
 //         to = ["me@example.com"],
 //         subject = "Hello",
 //         text = "Sent from Destrier.",
-//     ))?
+//     ))!
+//
+// A message that is more than plain text is written with the widgets of the
+// `ui` module, as a page is:
+//
+//     fun welcome(name: String) -> Ui<Mail> {
+//         column(gap = 16, padding = 24) {
+//             heading("Welcome, {name}")
+//             paragraph("Your account is ready.")
+//             link("Open it", "/account")
+//         }
+//     }
+//
+//     mailer.send(Message(sender, [address], "Welcome", html = welcome(name)))!
 //
 // Mail keeps its source order: a send waits for the sends written above it,
 // and runs alongside everything else. All of it is native: the SMTP client,
 // TLS (the bundled Mbed TLS) and the message's MIME encoding.
 
+from graphics import Color
 from path import media_type
 from time import Duration
+from ui import Ui,
+    Kind,
+    Role,
+    Layer,
+    Look,
+    Span,
+    Style,
+    Theme,
+    Border,
+    Align,
+    Justify,
+    TextAlign,
+    TextCase
 
 // How the connection to the server is protected.
 enum Security {
@@ -42,19 +69,31 @@ class MailError {
     }
 }
 
+// The type of the messages an email's widgets send: none, as nothing in an
+// email reaches the program. `Ui<Mail>` is a widget for an email, and a
+// component written for any message (`fun card<M>(...) -> Ui<M>`) serves
+// pages and emails alike. A widget an email cannot show (a field, a button
+// with `on_click`, a drawing, a video, a menu...) is an error where it is
+// written.
+enum Mail {
+    // No email sends it: a type has at least one value.
+    Nothing
+}
+
 // An email. `sender` and each address may carry a name:
 // `"Maxime <max@example.com>"`. There must be at least one address in `to`,
 // `cc` or `bcc`; `bcc` addresses get the message without being listed in
-// it. With `html`, the message has both parts and the mail program shows
-// the HTML one; `text` is what programs without HTML show. `headers` adds
-// headers of its own (`"X-Mailer" -> "site"`). `attachments` are files sent
-// with it.
+// it. `html` is the message as widgets, written as HTML that mail programs
+// show alike: tables, with every style on its element. `text` is what
+// programs without HTML show, made from the widgets when not given; alone,
+// it is a plain text message. `headers` adds headers of its own
+// (`"X-Mailer" -> "site"`). `attachments` are files sent with it.
 class Message {
     sender: String
     to: List<String>
     subject: String
-    text: String
-    html: String? = none
+    text: String? = none
+    html: Ui<Mail>? = none
     cc: List<String> = []
     bcc: List<String> = []
     reply_to: String? = none
@@ -64,8 +103,8 @@ class Message {
 
 // A file sent with a message: `Attachment("report.pdf", bytes)`. Its media
 // type is the one its name says, unless `kind` gives another. An `inline`
-// one is a picture the message's HTML shows, by its name:
-// `<img src="cid:logo.png">`.
+// one is a picture the message's widgets show, by its name:
+// `image("cid:logo.png", "Our logo")`.
 class Attachment {
     name: String
     content: Bytes
@@ -78,7 +117,10 @@ class Attachment {
 // sign in (AUTH PLAIN, or LOGIN when the server offers only that). The
 // server's certificate must be signed by an authority the system trusts
 // and name `host`; `trusted_certificates` names a file of certificates
-// (PEM) to trust instead, for a server with its own authority.
+// (PEM) to trust instead, for a server with its own authority. `site` is
+// the address of the site the messages are about (`https://example.com`):
+// links and images whose address is a path (`/account`) are there. `theme`
+// is the look of the messages' widgets, as an app's is of its own.
 class Mailer {
     host: String
     port: Int? = none
@@ -87,6 +129,14 @@ class Mailer {
     password: String? = none
     timeout: Duration = Duration.of_seconds(30)
     trusted_certificates: String? = none
+    site: String? = none
+    theme: Theme = Theme()
+
+    // What `send` would send, without sending it: to look at a message in
+    // a browser, or to test it.
+    fun preview(message: Message) -> Preview ! MailError {
+        written(self, message)!
+    }
 
     // Sends one message. Inside an atomic block (every server handler is
     // one), the message is checked and given to the server at once, so
@@ -116,6 +166,13 @@ class Mailer {
         }
         MailSession(self, results.get(1) ?? "")
     }
+}
+
+// A message as it is sent: its plain text, and its HTML when it has
+// widgets.
+class Preview {
+    text: String
+    html: String? = none
 }
 
 // One connection to a mail server for many messages (`mailer.connect()`).
@@ -187,6 +244,7 @@ private fun send_through(mailer: Mailer, session: String, message: Message) -> U
             fail MailError("an attachment has no name")
         }
     }
+    body = written(mailer, message)!
     extra = message.headers.entries().map(header_line).join("\n")
     sent = server_fields(mailer) +
         [
@@ -196,9 +254,9 @@ private fun send_through(mailer: Mailer, session: String, message: Message) -> U
             message.bcc.join("\n"),
             message.reply_to ?? "",
             message.subject,
-            message.text,
-            message.html ?? "",
-            message.html? { "yes" } else { "" },
+            body.text,
+            body.html ?? "",
+            body.html? { "yes" } else { "" },
             extra,
             session,
             message.attachments.map(attachment_lines).join("\n"),
@@ -239,4 +297,1130 @@ private fun fields(text: String) -> List<String> {
         from(rest.slice(end, rest.length()), found.append(rest.slice(colon + 1, end)))
     }
     from(text, [])
+}
+
+// ----- Widgets as an email ----------------------------------------------------------
+//
+// Mail programs show far less of HTML than browsers do: Outlook lays out
+// with Word, and several drop style sheets. So widgets become what they
+// all agree on: tables for the layout, every style written on its element,
+// colors without transparency, sizes in pixels. What only some would show
+// (animations, shadows, a look under the pointer, a screen's width) is left
+// out.
+
+// How wide a message is, in pixels; narrower on a narrower screen.
+private fun message_width() -> Int {
+    600
+}
+
+// What a widget gets from those around it.
+private class Around {
+    theme: Theme
+    site: String
+    // How many pixels wide its place is.
+    width: Int
+    // The color behind it.
+    behind: Color
+    accent: Color
+    color: Color
+    font: String
+    size: Int
+    line_height: Float = 1.5
+    bold: Bool = false
+    italic: Bool = false
+    underline: Bool = false
+    strike: Bool = false
+    letter_spacing: Float = 0.0
+    text_case: TextCase = TextCase.AsWritten
+    text_align: TextAlign = TextAlign.Start
+    // The address of the link it is in, "" outside of one.
+    link: String = ""
+    // Whether it fills its place's width, as in a column that stretches.
+    wide: Bool = false
+}
+
+private fun written(mailer: Mailer, message: Message) -> Preview ! MailError {
+    ui = message.html
+    ui? {
+        site = trimmed_site(mailer.site ?? "")
+        problem = problems(ui, site, message).first()
+        problem? {
+            fail MailError(problem)
+        }
+        Preview(
+            message.text ?? plain_text(ui, site),
+            document(ui, message.subject, site, mailer.theme),
+        )
+    } else {
+        text = message.text
+        text? {
+            Preview(text)
+        } else {
+            fail MailError("the message has neither `text` nor `html`")
+        }
+    }
+}
+
+private fun trimmed_site(site: String) -> String {
+    if site.ends_with("/") { trimmed_site(site.slice(0, site.length() - 1)) } else { site }
+}
+
+// The whole HTML document of a message.
+private fun document(ui: Ui<Mail>, subject: String, site: String, theme: Theme) -> String {
+    surface = solid(theme.surface, theme, theme.primary, Color(1.0, 1.0, 1.0))
+    accent = solid(theme.accent, theme, theme.primary, surface)
+    around = Around(
+        theme,
+        site,
+        message_width(),
+        surface,
+        accent,
+        solid(theme.on_surface, theme, accent, surface),
+        theme.font,
+        theme.size,
+        wide = true,
+    )
+    back = surface.to_hex()
+    // Outlook takes Times New Roman when it does not know a font.
+    outlook = "<!--[if mso]><style>table,td,th,div,p,a,li,h1,h2,h3,h4,h5,h6\{" +
+        "font-family:Arial,sans-serif !important}</style><![endif]-->"
+    "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">" +
+        "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">" +
+        "<meta name=\"color-scheme\" content=\"light\">" +
+        "<title>{escaped(subject)}</title>{outlook}</head>\n" +
+        "<body style=\"margin:0;padding:0;background-color:{back}\">" +
+        "{table_open("100%", "")}<tr><td align=\"center\" bgcolor=\"{back}\">" +
+        "{table_open("{message_width()}", "width:100%;max-width:{message_width()}px")}" +
+        "<tr><td align=\"left\">\n{html_of(ui, around)}\n</td></tr></table></td></tr></table>" +
+        "</body></html>\n"
+}
+
+private fun table_open(width: String, style: String, align: String = "") -> String {
+    wide = if width == "" { "" } else { " width=\"{width}\"" }
+    placed = if align == "" { "" } else { " align=\"{align}\"" }
+    // `separate`, as round corners need.
+    "<table role=\"presentation\" cellpadding=\"0\" cellspacing=\"0\" border=\"0\"{placed}{wide}" +
+        " style=\"border-collapse:separate;{style}\">"
+}
+
+// Text as HTML shows it: nothing in it is markup.
+private fun escaped(text: String) -> String {
+    text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
+}
+
+// Escaped text with its line breaks and runs of spaces kept.
+private fun shown(text: String) -> String {
+    escaped(text).replace("  ", "&nbsp; ").replace("\n", "<br>")
+}
+
+// ----- Colors
+
+// A color as every mail program shows it: the theme's own for one that
+// follows the theme, and what transparency gives over `behind`.
+private fun solid(color: Color, theme: Theme, accent: Color, behind: Color) -> Color {
+    given = if color.alpha < 0.0 { theme_color(color, theme, accent) } else { color }
+    part = given.alpha.maximum(0.0).minimum(1.0)
+    if part >= 1.0 {
+        return given
+    }
+    fun mixed(over: Float, under: Float) -> Float {
+        over * part + under * (1.0 - part)
+    }
+    Color(
+        mixed(given.red, behind.red),
+        mixed(given.green, behind.green),
+        mixed(given.blue, behind.blue),
+    )
+}
+
+// The color a theme's token (`theme().primary`) stands for.
+private fun theme_color(token: Color, theme: Theme, accent: Color) -> Color {
+    index = match token.red.round().to_int() {
+        Failure(_) => 0
+        whole => whole
+    }
+    match index {
+        0 => theme.primary
+        1 => theme.on_primary
+        2 => theme.surface
+        3 => theme.on_surface
+        4 => theme.muted
+        5 => theme.outline
+        6 => theme.error
+        _ => accent
+    }
+}
+
+private fun color_in(around: Around, color: Color) -> String {
+    solid(color, around.theme, around.accent, around.behind).to_hex()
+}
+
+// ----- Styles
+
+// What `style` changes for a widget and those inside it: its text, its
+// colors, and the room left within its border and padding.
+private fun within(around: Around, style: Style) -> Around {
+    accent = match style.accent {
+        none => around.accent
+        color => solid(color, around.theme, around.accent, around.behind)
+    }
+    tinted = around.with(accent = accent)
+    behind = match background_of(style) {
+        none => around.behind
+        color => solid(color, around.theme, accent, around.behind)
+    }
+    color = match style.color {
+        none => around.color
+        color => solid(color, around.theme, accent, behind)
+    }
+    sides = (style.padding_x ?? style.padding ?? 0) * 2 + border_width(style) * 2
+    room = (own_width(style, around) - sides).maximum(1)
+    tinted.with(
+        width = room,
+        behind = behind,
+        color = color,
+        font = style.font ?? around.font,
+        size = style.size ?? around.size,
+        line_height = style.line_height ?? around.line_height,
+        bold = style.bold ?? around.bold,
+        italic = style.italic ?? around.italic,
+        underline = style.underline ?? around.underline,
+        strike = style.strike ?? around.strike,
+        letter_spacing = style.letter_spacing ?? around.letter_spacing,
+        text_case = style.text_case ?? around.text_case,
+        text_align = style.text_align ?? around.text_align,
+    )
+}
+
+// The color of a widget's box: a gradient is its first color.
+private fun background_of(style: Style) -> Color? {
+    gradient = style.gradient
+    first: Color? = gradient? { gradient.colors.first() } else { none }
+    style.background ?? first
+}
+
+private fun border_width(style: Style) -> Int {
+    match style.border {
+        none => 0
+        border => border.width
+    }
+}
+
+private fun own_width(style: Style, around: Around) -> Int {
+    place = (around.width - (style.margin ?? 0) * 2).maximum(1)
+    asked = if style.fill_width == true { place } else { style.width ?? place }
+    asked.minimum(style.max_width ?? place).minimum(place)
+}
+
+// Whether a style gives its widget a width of its own (`fill_width` wins
+// over it).
+private fun has_width(style: Style) -> Bool {
+    style.fill_width != true && (style.width? { true } else { false })
+}
+
+private fun is_wide(style: Style, around: Around) -> Bool {
+    around.wide || style.fill_width == true
+}
+
+// The CSS of the text in `around`, with `more` size.
+private fun text_css(around: Around, line_height: Float? = none) -> String {
+    line = whole_of(around.size.to_float() * (line_height ?? around.line_height))
+    weight = if around.bold { "700" } else { "400" }
+    slant = if around.italic { "font-style:italic;" } else { "" }
+    spacing = if around.letter_spacing != 0.0 {
+        "letter-spacing:{around.letter_spacing}px;"
+    } else {
+        ""
+    }
+    case = match around.text_case {
+        TextCase.AsWritten => ""
+        TextCase.Upper => "text-transform:uppercase;"
+        TextCase.Lower => "text-transform:lowercase;"
+        TextCase.Capitalize => "text-transform:capitalize;"
+    }
+    side = match around.text_align {
+        TextAlign.Start => ""
+        TextAlign.Center => "text-align:center;"
+        TextAlign.End => "text-align:right;"
+        TextAlign.Justify => "text-align:justify;"
+    }
+    "font-family:{escaped(around.font)};font-size:{around.size}px;line-height:{line}px;" +
+        "font-weight:{weight};color:{around.color.to_hex()};{decoration(around)}{slant}{spacing}{case}{side}"
+}
+
+private fun decoration(around: Around) -> String {
+    if around.underline && around.strike {
+        "text-decoration:underline line-through;"
+    } else if around.underline {
+        "text-decoration:underline;"
+    } else if around.strike {
+        "text-decoration:line-through;"
+    } else {
+        ""
+    }
+}
+
+private fun whole_of(value: Float) -> Int {
+    match value.round().to_int() {
+        Failure(_) => 0
+        whole => whole
+    }
+}
+
+// Whether a style draws or sizes a box around its widget.
+private fun has_box(style: Style) -> Bool {
+    style.padding ?? style.padding_x ?? style.padding_y ?? 0 > 0 ||
+        style.padding_x ?? 0 > 0 ||
+        style.padding_y ?? 0 > 0 ||
+        border_width(style) > 0 ||
+        (background_of(style)? { true } else { false }) ||
+        style.width ?? style.max_width ?? style.height ?? style.min_height ?? 0 > 0
+}
+
+// The attributes and CSS of the cell that is a widget's box; `room` is the
+// CSS of its padding when it is not a plain one.
+private fun box_cell(style: Style, around: Around, room: String? = none) -> String {
+    color = match background_of(style) {
+        none => ""
+        color => color_in(around, color)
+    }
+    back = if color == "" { "" } else { " bgcolor=\"{color}\"" }
+    height = style.height ?? style.min_height ?? 0
+    tall = if height > 0 { " height=\"{height}\"" } else { "" }
+    top = style.padding_y ?? style.padding ?? 0
+    side = style.padding_x ?? style.padding ?? 0
+    padding = if top == 0 && side == 0 { "" } else { "padding:{top}px {side}px;" }
+    painted = if color == "" { "" } else { "background-color:{color};" }
+    line = match style.border {
+        none => ""
+        border => "border:{border.width}px solid {color_in(around, border.color)};"
+    }
+    round = match style.corner {
+        none => ""
+        corner => "border-radius:{corner}px;"
+    }
+    css = (room ?? padding) + painted + line + round
+    written = if css == "" { "" } else { " style=\"{css}\"" }
+    "{back}{tall}{written}"
+}
+
+// `inner` in the box `style` draws, in the margin it asks for.
+private fun boxed(style: Style, around: Around, inner: String, room: String? = none) -> String {
+    margin = style.margin ?? 0
+    kept = if has_box(style) {
+        width = own_width(style, around)
+        fixed = has_width(style)
+        wide = is_wide(style, around)
+        capped = width < around.width - margin * 2
+        attribute = if fixed || wide && capped {
+            "{width}"
+        } else if wide {
+            "100%"
+        } else {
+            ""
+        }
+        css = if fixed || wide && capped { "width:100%;max-width:{width}px" } else { "" }
+        "{table_open(attribute, css)}<tr><td align=\"{side_of(style)}\"{box_cell(style, around, room)}>{inner}</td></tr></table>"
+    } else {
+        inner
+    }
+    if margin > 0 {
+        full = if is_wide(style, around) { "100%" } else { "" }
+        "{table_open(full, "")}<tr><td style=\"padding:{margin}px\">{kept}</td></tr></table>"
+    } else {
+        kept
+    }
+}
+
+private fun side_of(style: Style) -> String {
+    match style.text_align {
+        TextAlign.Center => "center"
+        TextAlign.End => "right"
+        _ => "left"
+    }
+}
+
+// ----- Widgets
+
+private fun look_of(ui: Ui<Mail>) -> Look<Mail> {
+    match ui {
+        Ui.Layout { look, .. } => look
+        Ui.Words { look, .. } => look
+        Ui.Picture { look, .. } => look
+        Ui.Press { look, .. } => look
+        Ui.Link { look, .. } => look
+        Ui.Rule { look } => look
+        Ui.Space { look, .. } => look
+        Ui.Lazy { look, .. } => look
+        Ui.Rich { look, .. } => look
+        Ui.Target { look, .. } => look
+        _ => Look()
+    }
+}
+
+private fun is_shown(ui: Ui<Mail>) -> Bool {
+    look = look_of(ui)
+    !look.hidden && look.style.hidden != true
+}
+
+private fun order_of(ui: Ui<Mail>) -> Int {
+    look_of(ui).style.order ?? 0
+}
+
+// The widgets of a layout that show, in the order they do.
+private fun shown_of(items: List<Ui<Mail>>) -> List<Ui<Mail>> {
+    items.filter(is_shown).sorted_by(order_of)
+}
+
+private fun html_of(ui: Ui<Mail>, around: Around) -> String {
+    if !is_shown(ui) {
+        return ""
+    }
+    match ui {
+        Ui.Layout { kind, role, look, items } => layout_html(kind, role, look.style, items, around)
+        Ui.Words { text, role, look } => {
+            placed = within(sized(around, role), look.style)
+            written = if role == Role.Code {
+                code_block(text, look.style, around)
+            } else {
+                block(role, placed, look.style, linked(shown(text), placed))
+            }
+            if role == Role.Code { written } else { boxed(look.style, around, written) }
+        }
+        Ui.Rich { spans, role, look } => {
+            placed = within(sized(around, role), look.style)
+            fun one(span: Span) -> String {
+                span_html(span, placed)
+            }
+            boxed(look.style, around, block(role, placed, look.style, spans.map(one).join("")))
+        }
+        Ui.Picture { source, description, look } => picture_html(
+            source,
+            description,
+            look.style,
+            around,
+        )
+        Ui.Link { to, items, look } => link_html(to, look.style, items, around)
+        Ui.Rule { look } => {
+            line = color_in(around, look.style.color ?? theme_token(5))
+            boxed(
+                look.style,
+                around,
+                "{table_open("100%", "")}<tr><td height=\"1\" bgcolor=\"{line}\" style=\"font-size:0;line-height:0;height:1px;background-color:{line}\">&nbsp;</td></tr></table>",
+            )
+        }
+        Ui.Space { look, .. } => {
+            height = look.style.height ?? 0
+            if height > 0 { empty_box(look.style, around, height) } else { "" }
+        }
+        Ui.Lazy { count, build, look, .. } => layout_html(
+            Kind.Column,
+            Role.Plain,
+            look.style.with(height = none),
+            (0..count).map(build).to_list(),
+            around,
+        )
+        Ui.Target { other, .. } => layout_html(Kind.Column, Role.Plain, Style(), other, around)
+        // Refused by the compiler, and before writing (`problems`).
+        _ => ""
+    }
+}
+
+// A color following the theme, as `theme()` gives them.
+private fun theme_token(index: Int) -> Color {
+    Color(index.to_float(), 0.0, 0.0, -1.0)
+}
+
+// The size and weight a role's text starts from.
+private fun sized(around: Around, role: Role) -> Around {
+    base = around.size.to_float()
+    match role {
+        Role.Heading { level } => {
+            scale = match level {
+                1 => 2.0
+                2 => 1.5
+                3 => 1.25
+                4 => 1.1
+                _ => 1.0
+            }
+            around.with(size = whole_of(base * scale), bold = true, line_height = 1.2)
+        }
+        Role.HeaderCell => around.with(
+            size = whole_of(base * 0.875),
+            bold = true,
+            color = solid(around.theme.muted, around.theme, around.accent, around.behind),
+        )
+        _ => around
+    }
+}
+
+// Text in the element of its role.
+private fun block(role: Role, around: Around, style: Style, inner: String) -> String {
+    tag = match role {
+        Role.Heading { level } => "h{level}"
+        Role.Paragraph => "p"
+        _ => "div"
+    }
+    "<{tag} style=\"margin:0;{text_css(around)}\">{inner}</{tag}>"
+}
+
+// `inner`, a link when it is inside of one.
+private fun linked(inner: String, around: Around) -> String {
+    if around.link == "" {
+        inner
+    } else {
+        line = if around.underline { "underline" } else { "none" }
+        "<a href=\"{escaped(around.link)}\" target=\"_blank\" style=\"color:{around.color.to_hex()};text-decoration:{line}\">{inner}</a>"
+    }
+}
+
+private fun span_html(span: Span, around: Around) -> String {
+    words = shown(span.text)
+    code = if span.code {
+        "<code style=\"font-family:{code_font()};padding:1px 4px;border-radius:4px;background-color:{color_in(around, theme_token(5))}\">{words}</code>"
+    } else {
+        words
+    }
+    bold = if span.bold { "<strong>{code}</strong>" } else { code }
+    italic = if span.italic { "<em>{bold}</em>" } else { bold }
+    struck = if span.strike { "<s>{italic}</s>" } else { italic }
+    if span.link == "" {
+        linked(struck, around)
+    } else {
+        linked(struck, link_text(around, span.link))
+    }
+}
+
+// The text of a link: in the theme's color, underlined.
+private fun link_text(around: Around, to: String) -> Around {
+    around.with(
+        link = address(to, around.site),
+        color = solid(around.theme.primary, around.theme, around.accent, around.behind),
+        underline = true,
+    )
+}
+
+private fun code_font() -> String {
+    "Menlo,Consolas,'Courier New',monospace"
+}
+
+private fun code_block(text: String, style: Style, around: Around) -> String {
+    look = Style(
+        padding_x = 16,
+        padding_y = 12,
+        corner = around.theme.corner,
+        background = theme_token(5),
+        font = code_font(),
+        size = whole_of(around.size.to_float() * 0.9),
+        fill_width = true,
+    ).merge(style)
+    boxed(look, around, block(Role.Plain, within(around, look), look, shown(text)))
+}
+
+private fun picture_html(
+    source: String,
+    description: String,
+    style: Style,
+    around: Around,
+) -> String {
+    outside = Style(margin = style.margin)
+    fills = style.fill_width == true
+    width = if fills { own_width(style, around) } else { style.width ?? 0 }
+    // Outlook reads the attributes, the others the style.
+    wide = if width > 0 { " width=\"{width.minimum(around.width)}\"" } else { "" }
+    height = style.height ?? 0
+    tall = if height > 0 { " height=\"{height}\"" } else { "" }
+    // (A small one is never made smaller: a percentage would let a cell
+    // beside it take all its room.)
+    small = !fills && width > 0 && width <= 200
+    css = "display:block;border:0;outline:none;" +
+        (if small { "" } else { "max-width:100%;" }) +
+        (if fills { "width:100%;" } else if width > 0 { "width:{width}px;" } else { "" }) +
+        (if height > 0 { "height:{height}px;" } else { "height:auto;" }) +
+        (match style.corner {
+            none => ""
+            corner => "border-radius:{corner}px;"
+        }) +
+        text_css(around)
+    image = "<img src=\"{escaped(address(source, around.site))}\" alt=\"{escaped(description)}\"{wide}{tall} style=\"{css}\">"
+    boxed(outside, around, linked(image, around))
+}
+
+// A link: its text, or, with a background, a border or padding, a button
+// all of which can be pressed.
+private fun link_html(to: String, style: Style, items: List<Ui<Mail>>, around: Around) -> String {
+    base = around.with(
+        link = address(to, around.site),
+        color = solid(around.theme.primary, around.theme, around.accent, around.behind),
+        underline = true,
+        wide = false,
+    )
+    placed = within(base, style)
+    words = match items.first() {
+        Ui.Words { text, look, .. } => if items.length() == 1 && !has_box(look.style) {
+            [text -> within(placed, look.style)]
+        } else {
+            []
+        }
+        _ => []
+    }
+    only = words.first()
+    only? {
+        inner = only.second
+        if !has_box(style) {
+            return boxed(
+                style,
+                around,
+                block(Role.Plain, inner, style, linked(shown(only.first), inner)),
+            )
+        }
+        top = style.padding_y ?? style.padding ?? 0
+        side = style.padding_x ?? style.padding ?? 0
+        line = if inner.underline { "underline" } else { "none" }
+        // The padding is the link's, so that a press anywhere on it opens
+        // it; Outlook, which gives links none, takes the cell's.
+        css = "display:block;padding:{top}px {side}px;{text_css(inner)}text-decoration:{line};text-align:center"
+        anchor = "<a href=\"{escaped(inner.link)}\" target=\"_blank\" style=\"{css}\">{shown(only.first)}</a>"
+        return boxed(style, around, anchor, room = "mso-padding-alt:{top}px {side}px;")
+    }
+    inner = if items.length() == 1 {
+        column_html(items, style, placed)
+    } else {
+        row_html(items, style, placed)
+    }
+    boxed(style, around, inner)
+}
+
+// An empty cell, as high as `height`.
+private fun empty_box(style: Style, around: Around, height: Int) -> String {
+    look = style.with(height = height)
+    cell = box_cell(look, around)
+    "{table_open(if is_wide(style, around) { "100%" } else { "{style.width ?? height}" }, "")}<tr><td{cell}><div style=\"font-size:0;line-height:{height}px;height:{height}px\">&nbsp;</div></td></tr></table>"
+}
+
+private fun layout_html(
+    kind: Kind,
+    role: Role,
+    style: Style,
+    items: List<Ui<Mail>>,
+    around: Around,
+) -> String {
+    placed = within(around, style)
+    wide = is_wide(style, around) || has_width(style)
+    held = placed.with(wide = wide)
+    listed = shown_of(items)
+    match role {
+        Role.Table => boxed(style, around, table_html(items, style, held))
+        Role.List { ordered } => boxed(style, around, list_html(listed, ordered, style, held))
+        Role.Quote => {
+            quoted = Style(color = theme_token(4), gap = 8).merge(style)
+            inside = within(around, quoted).with(
+                wide = wide,
+                width = (placed.width - 19).maximum(1),
+            )
+            line = color_in(around, theme_token(5))
+            full = if wide { "100%" } else { "" }
+            "{table_open(full, "")}<tr><td style=\"padding-left:16px;border-left:3px solid {line}\">" +
+                "{column_html(listed, quoted, inside)}</td></tr></table>"
+        }
+        _ => match kind {
+            Kind.Row => boxed(style, around, row_html(listed, style, held))
+            Kind.Grid => boxed(style, around, grid_html(listed, style, held))
+            // Nothing scrolls in an email: it is as high as it needs.
+            Kind.Scroll => {
+                whole = style.with(height = none, max_height = none)
+                boxed(whole, around, column_html(listed, whole, held))
+            }
+            _ => boxed(style, around, column_html(listed, style, held))
+        }
+    }
+}
+
+// Widgets one under the other: a row of a table each.
+private fun column_html(items: List<Ui<Mail>>, style: Style, around: Around) -> String {
+    side = match style.align {
+        Align.Center => "center"
+        Align.End => "right"
+        _ => side_of(style)
+    }
+    inside = around.with(wide = false)
+    stretched = style.align == Align.Stretch
+    fun written(item: Ui<Mail>) -> String {
+        html_of(item, inside.with(wide = stretched || fills(item)))
+    }
+    parts = items.map(written).filter(not_empty)
+    if parts.length() < 2 && side == "left" {
+        return parts.first() ?? ""
+    }
+    gap = style.gap ?? 0
+    fun line(entry: Pair<Int, String>) -> String {
+        room = if entry.first > 0 && gap > 0 { " style=\"padding-top:{gap}px\"" } else { "" }
+        "<tr><td align=\"{side}\"{room}>{entry.second}</td></tr>\n"
+    }
+    full = if around.wide || items.any(fills) { "100%" } else { "" }
+    "{table_open(full, "")}{parts.with_index().map(line).join("")}</table>"
+}
+
+private fun not_empty(text: String) -> Bool {
+    text != ""
+}
+
+// Whether a widget takes all the width of a column by itself.
+private fun fills(ui: Ui<Mail>) -> Bool {
+    match ui {
+        Ui.Rule => true
+        Ui.Target { other, .. } => other.any(fills)
+        _ => look_of(ui).style.fill_width == true
+    }
+}
+
+// A cell of a row: its widget (none for empty room), and the share of the
+// room left it takes.
+private class RowCell {
+    share: Int
+    item: Ui<Mail>? = none
+}
+
+// Widgets side by side: a table of one row, a cell each.
+private fun row_html(items: List<Ui<Mail>>, style: Style, around: Around) -> String {
+    if items.is_empty() {
+        return ""
+    }
+    gap = style.gap ?? 0
+    if style.wrap == true {
+        return wrapped_html(items, gap, around)
+    }
+    room = RowCell(1)
+    fun cell_of(item: Ui<Mail>) -> RowCell {
+        RowCell(share_of(item), item)
+    }
+    fun apart(found: List<RowCell>, cell: RowCell) -> List<RowCell> {
+        if found.is_empty() { [cell] } else { found + [room, cell] }
+    }
+    nothing: List<RowCell> = []
+    plain = items.map(cell_of)
+    grows = items.any(grows_in_row)
+    cells = if grows {
+        plain
+    } else {
+        match style.justify {
+            Justify.SpaceBetween => plain.fold(nothing, apart)
+            Justify.SpaceAround => [room] + plain.fold(nothing, apart) + [room]
+            Justify.SpaceEvenly => [room] + plain.fold(nothing, apart) + [room]
+            Justify.Center => [room] + plain + [room]
+            Justify.End => [room] + plain
+            _ => plain
+        }
+    }
+    fun add(sum: Int, cell: RowCell) -> Int {
+        sum + cell.share
+    }
+    shares = cells.fold(0, add)
+    level = match style.align {
+        Align.Start => "top"
+        Align.Stretch => "top"
+        Align.End => "bottom"
+        _ => "middle"
+    }
+    count = items.length().maximum(1)
+    each = ((around.width - gap * (count - 1)) / count.maximum(1)).maximum(1)
+    fun written(entry: Pair<Int, RowCell>) -> String {
+        cell = entry.second
+        between = if entry.first > 0 && gap > 0 { "padding-left:{gap}px;" } else { "" }
+        percent = if shares > 0 && cell.share > 0 { share_text(cell.share, shares) } else { "" }
+        width = if percent == "" { "" } else { " width=\"{percent}\"" }
+        item = cell.item
+        inner = item? {
+            match item {
+                Ui.Space { look, .. } => return space_cell(look.style, width, between, around)
+                _ => {}
+            }
+            html_of(item, around.with(width = each, wide = cell.share > 0))
+        } else {
+            return "<td{width} style=\"{between}font-size:0;line-height:0\">&nbsp;</td>"
+        }
+        // Beside a cell that takes the room left, the others would be as
+        // narrow as their longest word.
+        kept = if shares > 0 && cell.share == 0 && longest(item) <= 30 {
+            "white-space:nowrap;"
+        } else {
+            ""
+        }
+        "<td{width} align=\"left\" valign=\"{level}\" style=\"{between}{kept}\">{inner}</td>"
+    }
+    full = if shares > 0 || around.wide { "100%" } else { "" }
+    // A row as wide as its place, with nothing to take the room left.
+    rest = if full != "" && shares == 0 {
+        "<td width=\"100%\" style=\"font-size:0;line-height:0\">&nbsp;</td>"
+    } else {
+        ""
+    }
+    "{table_open(full, "")}<tr>{cells.with_index().map(written).join("")}{rest}</tr></table>"
+}
+
+// `share` of `shares`, as a percentage with two decimals when it needs them.
+private fun share_text(share: Int, shares: Int) -> String {
+    hundredths = share * 10000 / shares.maximum(1)
+    rest = hundredths % 100
+    if rest == 0 {
+        "{hundredths / 100}%"
+    } else if rest < 10 {
+        "{hundredths / 100}.0{rest}%"
+    } else {
+        "{hundredths / 100}.{rest}%"
+    }
+}
+
+private fun share_of(ui: Ui<Mail>) -> Int {
+    match ui {
+        Ui.Space { grow, look } => if grow > 0 { grow } else { look.style.grow ?? 0 }
+        _ => {
+            style = look_of(ui).style
+            style.grow ?? (if style.fill_width == true { 1 } else { 0 })
+        }
+    }
+}
+
+private fun grows_in_row(ui: Ui<Mail>) -> Bool {
+    share_of(ui) > 0
+}
+
+// The empty room of a row, drawn when it has a look (the bar of
+// `progress`).
+private fun space_cell(style: Style, width: String, between: String, around: Around) -> String {
+    size = style.width ?? 0
+    fixed = if width == "" && size > 0 { " width=\"{size}\"" } else { width }
+    color = match background_of(style) {
+        none => ""
+        color => color_in(around, color)
+    }
+    back = if color == "" { "" } else { " bgcolor=\"{color}\"" }
+    painted = if color == "" { "" } else { "background-color:{color};" }
+    round = match style.corner {
+        none => ""
+        corner => "border-radius:{corner}px;"
+    }
+    height = style.height ?? 1
+    "<td{fixed} height=\"{height}\"{back} style=\"{between}{painted}{round}font-size:0;line-height:{height}px\">&nbsp;</td>"
+}
+
+// The most characters a widget shows on a line.
+private fun longest(ui: Ui<Mail>?) -> Int {
+    fun longer(found: Int, line: String) -> Int {
+        found.maximum(line.length())
+    }
+    match ui {
+        none => 0
+        item => plain_text(item, "", links = false).lines().fold(0, longer)
+    }
+}
+
+// A row that goes on to a next line where it does not fit.
+private fun wrapped_html(items: List<Ui<Mail>>, gap: Int, around: Around) -> String {
+    fun written(item: Ui<Mail>) -> String {
+        "<div style=\"display:inline-block;vertical-align:middle;margin:0 {gap}px {gap}px 0\">{html_of(item, around.with(wide = false))}</div>"
+    }
+    "<div>{items.map(written).join("")}</div>"
+}
+
+// Equal columns, row after row.
+private fun grid_html(items: List<Ui<Mail>>, style: Style, around: Around) -> String {
+    gap = style.gap ?? 0
+    fitting = match style.min_column {
+        none => style.columns ?? 2
+        least => (around.width + gap) / (least + gap).maximum(1)
+    }
+    columns = fitting.maximum(1)
+    each = ((around.width - gap * (columns - 1)) / columns.maximum(1)).maximum(1)
+    share = share_text(1, columns)
+    fun line(entry: Pair<Int, List<Ui<Mail>>>) -> String {
+        top = if entry.first > 0 && gap > 0 { "padding-top:{gap}px;" } else { "" }
+        fun cell(index: Int) -> String {
+            // Each cell gives as much of its room to the gaps.
+            left = gap * index / columns.maximum(1)
+            right = gap * (columns - 1 - index) / columns.maximum(1)
+            sides = if gap > 0 { "padding-left:{left}px;padding-right:{right}px;" } else { "" }
+            item = entry.second.get(index)
+            inner = item? {
+                html_of(item, around.with(width = each, wide = fills(item)))
+            } else {
+                "&nbsp;"
+            }
+            "<td width=\"{share}\" align=\"left\" valign=\"top\" style=\"{top}{sides}\">{inner}</td>"
+        }
+        "<tr>{(0..columns).map(cell).to_list().join("")}</tr>\n"
+    }
+    "{table_open("100%", "")}{rows_of(items, columns).with_index().map(line).join("")}</table>"
+}
+
+private fun rows_of(items: List<Ui<Mail>>, size: Int) -> List<List<Ui<Mail>>> {
+    if items.is_empty() {
+        []
+    } else {
+        [items.take(size)] + rows_of(items.skip(size), size)
+    }
+}
+
+// A table of values, which screen readers read as one.
+private fun table_html(items: List<Ui<Mail>>, style: Style, around: Around) -> String {
+    line = color_in(around, theme_token(5))
+    css = "padding:8px 12px;border-bottom:1px solid {line}"
+    columns = (style.columns ?? 1).maximum(1)
+    inside = around.with(width = (around.width / columns.maximum(1) - 24).maximum(1), wide = false)
+    fun cell(item: Ui<Mail>) -> String {
+        match item {
+            Ui.Words { role, .. } => if role == Role.HeaderCell {
+                "<th align=\"left\" valign=\"top\" style=\"{css}\">{html_of(item, inside)}</th>"
+            } else {
+                "<td align=\"left\" valign=\"top\" style=\"{css}\">{html_of(item, inside)}</td>"
+            }
+            _ => "<td align=\"left\" valign=\"top\" style=\"{css}\">{html_of(item, inside)}</td>"
+        }
+    }
+    fun written(row: List<Ui<Mail>>) -> String {
+        "<tr>{row.map(cell).join("")}</tr>\n"
+    }
+    full = if around.wide { " width=\"100%\"" } else { "" }
+    "<table cellpadding=\"0\" cellspacing=\"0\" border=\"0\"{full} style=\"border-collapse:collapse\">{rows_of(items, columns).map(written).join("")}</table>"
+}
+
+private fun list_html(
+    items: List<Ui<Mail>>,
+    ordered: Bool,
+    style: Style,
+    around: Around,
+) -> String {
+    gap = style.gap ?? 0
+    tag = if ordered { "ol" } else { "ul" }
+    inside = around.with(width = (around.width - 24).maximum(1), wide = false)
+    fun written(entry: Pair<Int, Ui<Mail>>) -> String {
+        room = if entry.first > 0 && gap > 0 { "margin:{gap}px 0 0" } else { "margin:0" }
+        "<li style=\"{room}\">{html_of(entry.second, inside)}</li>"
+    }
+    "<{tag} style=\"margin:0;padding:0 0 0 24px;{text_css(around)}\">{items.with_index().map(written).join("")}</{tag}>"
+}
+
+// ----- Addresses
+
+// Where a link or an image points: a path is on the site.
+private fun address(to: String, site: String) -> String {
+    if to.starts_with("/") && !to.starts_with("//") {
+        site + to
+    } else if to.starts_with("//") {
+        "https:" + to
+    } else {
+        to
+    }
+}
+
+// What keeps the widgets from being an email: addresses no mail program can
+// open, and widgets it cannot show.
+private fun problems(ui: Ui<Mail>, site: String, message: Message) -> List<String> {
+    fun inner(found: List<String>, each: Ui<Mail>) -> List<String> {
+        found + problems(each, site, message)
+    }
+    fun span_problem(span: Span) -> List<String> {
+        if span.link == "" { [] } else { link_problems(span.link, site) }
+    }
+    none_found: List<String> = []
+    if !is_shown(ui) {
+        return none_found
+    }
+    match ui {
+        Ui.Layout { kind, items, .. } => if kind == Kind.Stack {
+            [refused("widgets over each other", "put them in a `column` or a `row`")]
+        } else {
+            items.fold(none_found, inner)
+        }
+        Ui.Link { to, items, .. } => items.fold(link_problems(to, site), inner)
+        Ui.Rich { spans, .. } => spans.map(span_problem).flatten()
+        Ui.Picture { source, .. } => picture_problems(source, site, message)
+        Ui.Lazy { count, build, .. } => (0..count).map(build).to_list().fold(none_found, inner)
+        Ui.Target { other, .. } => other.fold(none_found, inner)
+        Ui.Words => []
+        Ui.Rule => []
+        Ui.Space => []
+        Ui.Press => [refused("a button", "use a `link`, which can look like one")]
+        Ui.Drawn => [refused("a drawing", "use an `image`")]
+        Ui.Fitted => [refused("a drawing", "use an `image`")]
+        Ui.Media => [refused("a video or a sound", "use a `link` to it")]
+        Ui.Layer => [refused("a dialog, a toast or a menu", "write its content in place")]
+        _ => [refused("a field to fill in", "use a `link` to a page with it")]
+    }
+}
+
+private fun refused(what: String, instead: String) -> String {
+    "an email cannot show {what}: {instead}"
+}
+
+private fun link_problems(to: String, site: String) -> List<String> {
+    known = ["https://", "http://", "mailto:", "tel:", "sms:", "//"]
+    fun starts(opening: String) -> Bool {
+        to.lowercase().starts_with(opening)
+    }
+    if known.any(starts) {
+        []
+    } else if to.starts_with("/") {
+        sited(to, site, "link")
+    } else {
+        [
+            "the link \"{to}\" leads nowhere from an email: give a whole address (`https://...`) or a path of the site (`/...`)",
+        ]
+    }
+}
+
+private fun sited(path: String, site: String, what: String) -> List<String> {
+    if site == "" {
+        [
+            "the {what} \"{path}\" is a path of the site: give the `Mailer` its address (`site = \"https://example.com\"`)",
+        ]
+    } else {
+        []
+    }
+}
+
+private fun picture_problems(source: String, site: String, message: Message) -> List<String> {
+    if source.starts_with("cid:") {
+        name = source.slice(4, source.length())
+        fun is_it(attachment: Attachment) -> Bool {
+            attachment.inline && attachment.name == name
+        }
+        if message.attachments.any(is_it) {
+            []
+        } else {
+            [
+                "the image \"{source}\" is not attached: add `Attachment(\"{name}\", bytes, inline = true)`",
+            ]
+        }
+    } else if source.starts_with("https://") ||
+        source.starts_with("http://") ||
+        source.starts_with("//") {
+        []
+    } else if source.starts_with("/") {
+        sited(source, site, "image")
+    } else {
+        start = if source.length() > 40 { source.slice(0, 40) + "..." } else { source }
+        [
+            "mail programs do not show the image \"{start}\": give a whole address (`https://...`), a path of the site (`/...`) or an attachment (`cid:name`)",
+        ]
+    }
+}
+
+// ----- Plain text
+
+// The widgets as plain text, for programs that do not show HTML: a line for
+// each, the address of a link after its words (unless `links` is off).
+private fun plain_text(ui: Ui<Mail>, site: String, links: Bool = true) -> String {
+    text_of(ui, site, links)
+}
+
+private fun text_of(ui: Ui<Mail>, site: String, links: Bool) -> String {
+    if !is_shown(ui) {
+        return ""
+    }
+    fun inner(each: Ui<Mail>) -> String {
+        text_of(each, site, links)
+    }
+    match ui {
+        Ui.Words { text, .. } => text
+        Ui.Rich { spans, .. } => {
+            fun one(span: Span) -> String {
+                if span.link == "" || !links {
+                    span.text
+                } else {
+                    with_address(span.text, address(span.link, site), " (", ")")
+                }
+            }
+            spans.map(one).join("")
+        }
+        Ui.Picture { description, .. } => description
+        Ui.Link { to, items, .. } => {
+            words = shown_of(items).map(inner).filter(not_empty).join(" ")
+            if links { with_address(words, address(to, site), ": ", "") } else { words }
+        }
+        Ui.Rule => if links { "-".repeat(40) } else { "" }
+        Ui.Lazy { count, build, .. } => {
+            (0..count).map(build).to_list().map(inner).filter(not_empty).join("\n")
+        }
+        Ui.Target { other, .. } => other.map(inner).filter(not_empty).join("\n")
+        Ui.Layout { kind, role, look, items } => {
+            listed = shown_of(items)
+            words = match role {
+                Role.List { ordered } => {
+                    fun line(entry: Pair<Int, Ui<Mail>>) -> String {
+                        mark = if ordered { "{entry.first + 1}. " } else { "- " }
+                        mark + inner(entry.second).replace("\n", "\n" + " ".repeat(mark.length()))
+                    }
+                    listed.with_index().map(line).join("\n")
+                }
+                Role.Quote => "> " +
+                    listed.map(inner).filter(not_empty).join("\n\n").replace("\n", "\n> ")
+                Role.Table => {
+                    fun cells(row: List<Ui<Mail>>) -> String {
+                        row.map(inner).join(" | ")
+                    }
+                    rows_of(items, (look.style.columns ?? 1).maximum(1)).map(cells).join("\n")
+                }
+                _ => match kind {
+                    Kind.Row => side_by_side(listed.map(inner).filter(not_empty))
+                    Kind.Grid => {
+                        columns = (look.style.columns ?? 2).maximum(1)
+                        fun cells(row: List<Ui<Mail>>) -> String {
+                            side_by_side(row.map(inner).filter(not_empty))
+                        }
+                        apart(rows_of(listed, columns).map(cells))
+                    }
+                    _ => under_each_other(listed, inner)
+                }
+            }
+            // A label says it all when it goes on from the words (`progress`:
+            // "Uploading 40%").
+            if look.label.starts_with(words) { look.label } else { words }
+        }
+        _ => ""
+    }
+}
+
+private fun with_address(words: String, to: String, before: String, after: String) -> String {
+    plain = if to.starts_with("mailto:") || to.starts_with("tel:") {
+        to.slice((to.index_of(":") ?? -1) + 1, to.length())
+    } else {
+        to
+    }
+    if words == plain || words == "" { plain } else { words + before + plain + after }
+}
+
+private fun has_lines(text: String) -> Bool {
+    text.contains("\n")
+}
+
+private fun side_by_side(parts: List<String>) -> String {
+    parts.join(if parts.any(has_lines) { "\n\n" } else { " " })
+}
+
+private fun apart(rows: List<String>) -> String {
+    rows.join(if rows.any(has_lines) { "\n\n" } else { "\n" })
+}
+
+// A blank line between widgets, but none between plain lines.
+private fun under_each_other(items: List<Ui<Mail>>, text: (Ui<Mail>) -> String) -> String {
+    fun part(item: Ui<Mail>) -> Pair<Bool, String> {
+        plain = match item {
+            Ui.Words { role, .. } => role == Role.Plain
+            _ => false
+        }
+        plain -> text(item)
+    }
+    fun is_there(each: Pair<Bool, String>) -> Bool {
+        each.second != ""
+    }
+    fun add(found: Pair<Bool, String>, next: Pair<Bool, String>) -> Pair<Bool, String> {
+        if found.second == "" {
+            next
+        } else {
+            gap = if found.first && next.first { "\n" } else { "\n\n" }
+            next.first -> found.second + gap + next.second
+        }
+    }
+    items.map(part).filter(is_there).fold(false -> "", add).second
 }

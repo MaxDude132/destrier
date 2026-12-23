@@ -11,6 +11,8 @@ The `ui` module builds screens from **widgets**: `column`, `row`, `text`, `butto
 
 > Widgets replace the [browser](browser.md) module's HTML elements and `Page`: `dst fix` rewrites a page written with elements (see [From HTML elements to widgets](browser.md#from-html-elements-to-widgets)). The [design](../spec-questions.md#item-198) explains the choices.
 
+[Emails](mail.md#messages-made-of-widgets) are written with the same widgets: a component that takes any message (`fun card<M>(...) -> Ui<M>`) serves both.
+
 An app is Elm style, as pages are: a **state**, a pure **view** from the state to widgets, and a pure **update** from the state and a **message** to a `Step` (the next state, and commands such as `fetch`, `after`, `save` or `go`).
 
 ```destrier

@@ -1,0 +1,153 @@
+// An email's widgets as the HTML and the plain text that are sent.
+from graphics import Color
+from mail import Attachment, Mailer, Message, Mail
+from ui import Ui,
+    Style,
+    Border,
+    Align,
+    Justify,
+    Theme,
+    theme,
+    column,
+    row,
+    grid,
+    table,
+    list,
+    heading,
+    text,
+    paragraph,
+    rich_text,
+    span,
+    link,
+    image,
+    divider,
+    spacer,
+    markdown,
+    progress,
+    scroll,
+    lazy_list,
+    on_target,
+    web_html,
+    TextCase
+
+fun postal() -> Mailer {
+    Mailer("localhost", site = "https://example.com/", theme = Theme(font = "Arial"))
+}
+fun message(html: Ui<Mail>) -> Message {
+    Message("a@example.com", ["b@example.com"], "Tea & <cake>", html = html)
+}
+
+// The widgets' part of the HTML.
+fun shown(html: Ui<Mail>) -> String {
+    match postal().preview(message(html)) {
+        Failure(error) => "refused: {error}"
+        sent => {
+            lines = (sent.html ?? "").lines()
+            lines.slice(3, lines.length() - 1).join("\n") + "\n--\n" + sent.text + "\n"
+        }
+    }
+}
+
+fun action<M>(label: String, to: String) -> Ui<M> {
+    look = Style(
+        background = theme().primary,
+        color = theme().on_primary,
+        underline = false,
+        padding = 10,
+        corner = 6,
+    )
+    link(label, to, style = look)
+}
+
+fun number(value: Int) -> Ui<Mail> {
+    text("row {value}")
+}
+
+print((postal().preview(message(text("Hi")))!.html ?? "").lines().take(3).join("\n"))
+print(
+    shown(
+        column(gap = 8, padding = 16) {
+            heading("Hi <b>Ann</b>", level = 2)
+            paragraph("One\nTwo  \"three\"")
+            text("quiet", color = theme().muted, style = Style(text_case = TextCase.Upper))
+            text("hidden", hidden = true)
+            action("Open", "/open?a=1&b=2")
+        },
+    ),
+)
+print(
+    shown(
+        row(gap = 12, fill_width = true) {
+            image("/logo.png", "Logo", width = 40, height = 40, corner = 4)
+            spacer()
+            text("Right", style = Style(background = Color(1.0, 0.0, 0.0, 0.5)))
+        },
+    ),
+)
+print(
+    shown(
+        row(justify = Justify.SpaceBetween) {
+            text("Total")
+            text("$3")
+        },
+    ),
+)
+print(
+    shown(
+        grid(columns = 2, gap = 10) {
+            text("a")
+            text("b")
+            text("c")
+        },
+    ),
+)
+print(shown(table(["Item", "Price"], [[text("Mug"), text("$3")]], fill_width = true)))
+print(
+    shown(
+        list(ordered = true, gap = 4) {
+            "One"
+            link("Two", "mailto:two@example.com")
+        },
+    ),
+)
+print(
+    shown(
+        rich_text {
+            "See "
+            span("this", bold = true, link = "/this")
+            " and "
+            span("that", code = true)
+        },
+    ),
+)
+print(shown(markdown("> Said\n\n```\na  b\n```")))
+print(shown(progress(0.25, label = "Done")))
+print(
+    shown(
+        column(align = Align.Center, width = 200, style = Style(border = Border(2))) {
+            "middle"
+            divider()
+            on_target(web = web_html("<b>web</b>"), other = text("other"))
+        },
+    ),
+)
+print(
+    shown(
+        scroll(height = 40) {
+            lazy_list([1, 2], number)
+        },
+    ),
+)
+print(shown(link("x", "about")))
+print(shown(image("data:image/png;base64,AAAA")))
+print(shown(image("cid:logo.png")))
+logo = Attachment("logo.png", "png".to_bytes(), inline = true)
+attached = message(image("cid:logo.png", "Logo")).with(attachments = [logo])
+print(postal().preview(attached)!.text)
+print(postal().preview(attached.with(text = "My own"))!.text)
+unsited = Mailer("localhost").preview(message(link("x", "/x")))
+unsited! { print("sent") } else { print("refused") }
+match Mailer("localhost").preview(Message("a@example.com", ["b@example.com"], "Empty")) {
+    Failure(error) => print(error)
+    _ => print("sent")
+}

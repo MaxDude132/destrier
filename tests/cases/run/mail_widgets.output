@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="light"><title>Tea &amp; &lt;cake&gt;</title><!--[if mso]><style>table,td,th,div,p,a,li,h1,h2,h3,h4,h5,h6{font-family:Arial,sans-serif !important}</style><![endif]--></head>
+<body style="margin:0;padding:0;background-color:#ffffff"><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td align="center" bgcolor="#ffffff"><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="600" style="border-collapse:separate;width:100%;max-width:600px"><tr><td align="left">
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td align="left" style="padding:16px 16px;"><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td align="left"><h2 style="margin:0;font-family:Arial;font-size:24px;line-height:29px;font-weight:700;color:#1d2030;">Hi &lt;b&gt;Ann&lt;/b&gt;</h2></td></tr>
+<tr><td align="left" style="padding-top:8px"><p style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">One<br>Two&nbsp; &quot;three&quot;</p></td></tr>
+<tr><td align="left" style="padding-top:8px"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#5c6370;text-transform:uppercase;">quiet</div></td></tr>
+<tr><td align="left" style="padding-top:8px"><table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:separate;"><tr><td align="left" bgcolor="#3b5bdb" style="mso-padding-alt:10px 10px;background-color:#3b5bdb;border-radius:6px;"><a href="https://example.com/open?a=1&amp;b=2" target="_blank" style="display:block;padding:10px 10px;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#ffffff;text-decoration:none;text-align:center">Open</a></td></tr></table></td></tr>
+</table></td></tr></table>
+--
+Hi <b>Ann</b>
+
+One
+Two  "three"
+
+quiet
+
+Open: https://example.com/open?a=1&b=2
+
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td align="left" valign="middle" style="white-space:nowrap;"><img src="https://example.com/logo.png" alt="Logo" width="40" height="40" style="display:block;border:0;outline:none;width:40px;height:40px;border-radius:4px;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;"></td><td width="100%" height="1" style="padding-left:12px;font-size:0;line-height:1px">&nbsp;</td><td align="left" valign="middle" style="padding-left:12px;white-space:nowrap;"><table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:separate;"><tr><td align="left" bgcolor="#ff8080" style="background-color:#ff8080;"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">Right</div></td></tr></table></td></tr></table>
+--
+Logo Right
+
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td align="left" valign="middle" style="white-space:nowrap;"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">Total</div></td><td width="100%" style="font-size:0;line-height:0">&nbsp;</td><td align="left" valign="middle" style="white-space:nowrap;"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">$3</div></td></tr></table>
+--
+Total $3
+
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td width="50%" align="left" valign="top" style="padding-left:0px;padding-right:5px;"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">a</div></td><td width="50%" align="left" valign="top" style="padding-left:5px;padding-right:0px;"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">b</div></td></tr>
+<tr><td width="50%" align="left" valign="top" style="padding-top:10px;padding-left:0px;padding-right:5px;"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">c</div></td><td width="50%" align="left" valign="top" style="padding-top:10px;padding-left:5px;padding-right:0px;">&nbsp;</td></tr>
+</table>
+--
+a b
+c
+
+<table cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:collapse"><tr><th align="left" valign="top" style="padding:8px 12px;border-bottom:1px solid #d0d4dc"><div style="margin:0;font-family:Arial;font-size:14px;line-height:21px;font-weight:700;color:#5c6370;">Item</div></th><th align="left" valign="top" style="padding:8px 12px;border-bottom:1px solid #d0d4dc"><div style="margin:0;font-family:Arial;font-size:14px;line-height:21px;font-weight:700;color:#5c6370;">Price</div></th></tr>
+<tr><td align="left" valign="top" style="padding:8px 12px;border-bottom:1px solid #d0d4dc"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">Mug</div></td><td align="left" valign="top" style="padding:8px 12px;border-bottom:1px solid #d0d4dc"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">$3</div></td></tr>
+</table>
+--
+Item | Price
+Mug | $3
+
+<ol style="margin:0;padding:0 0 0 24px;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;"><li style="margin:0"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">One</div></li><li style="margin:4px 0 0"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#3b5bdb;text-decoration:underline;"><a href="mailto:two@example.com" target="_blank" style="color:#3b5bdb;text-decoration:underline">Two</a></div></li></ol>
+--
+1. One
+2. Two: two@example.com
+
+<p style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">See <a href="https://example.com/this" target="_blank" style="color:#3b5bdb;text-decoration:underline"><strong>this</strong></a> and <code style="font-family:Menlo,Consolas,'Courier New',monospace;padding:1px 4px;border-radius:4px;background-color:#d0d4dc">that</code></p>
+--
+See this (https://example.com/this) and that
+
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td align="left"><table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:separate;"><tr><td style="padding-left:16px;border-left:3px solid #d0d4dc"><p style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#5c6370;">Said</p></td></tr></table></td></tr>
+<tr><td align="left" style="padding-top:12px"><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td align="left" bgcolor="#d0d4dc" style="padding:12px 16px;background-color:#d0d4dc;border-radius:6px;"><div style="margin:0;font-family:Menlo,Consolas,'Courier New',monospace;font-size:14px;line-height:21px;font-weight:400;color:#1d2030;">a&nbsp; b</div></td></tr></table></td></tr>
+</table>
+--
+> Said
+
+a  b
+
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="240" style="border-collapse:separate;width:100%;max-width:240px"><tr><td align="left"><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td align="left"><div style="margin:0;font-family:Arial;font-size:14px;line-height:21px;font-weight:400;color:#5c6370;">Done</div></td></tr>
+<tr><td align="left" style="padding-top:6px"><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td align="left" bgcolor="#d0d4dc" height="8" style="background-color:#d0d4dc;border-radius:4px;"><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td width="25%" height="8" bgcolor="#3b5bdb" style="background-color:#3b5bdb;border-radius:4px;font-size:0;line-height:8px">&nbsp;</td><td width="75%" height="1" style="font-size:0;line-height:1px">&nbsp;</td></tr></table></td></tr></table></td></tr>
+</table></td></tr></table>
+--
+Done 25%
+
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" width="200" style="border-collapse:separate;width:100%;max-width:200px"><tr><td align="left" style="border:2px solid #d0d4dc;"><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td align="center"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">middle</div></td></tr>
+<tr><td align="center"><table role="presentation" cellpadding="0" cellspacing="0" border="0" width="100%" style="border-collapse:separate;"><tr><td height="1" bgcolor="#d0d4dc" style="font-size:0;line-height:0;height:1px;background-color:#d0d4dc">&nbsp;</td></tr></table></td></tr>
+<tr><td align="center"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">other</div></td></tr>
+</table></td></tr></table>
+--
+middle
+
+----------------------------------------
+
+other
+
+<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="border-collapse:separate;"><tr><td align="left"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">row 1</div></td></tr>
+<tr><td align="left"><div style="margin:0;font-family:Arial;font-size:16px;line-height:24px;font-weight:400;color:#1d2030;">row 2</div></td></tr>
+</table>
+--
+row 1
+row 2
+
+refused: the link "about" leads nowhere from an email: give a whole address (`https://...`) or a path of the site (`/...`)
+refused: mail programs do not show the image "data:image/png;base64,AAAA": give a whole address (`https://...`), a path of the site (`/...`) or an attachment (`cid:name`)
+refused: the image "cid:logo.png" is not attached: add `Attachment("logo.png", bytes, inline = true)`
+Logo
+My own
+refused
+the message has neither `text` nor `html`

@@ -2,6 +2,7 @@
 // come in MAIL_PORT and MAIL_SECURITY.
 from mail import Mailer, Message, MailError, Security
 from system import environment
+from ui import paragraph
 
 port = (environment("MAIL_PORT") ?? "").to_int() ?? 0
 security = match environment("MAIL_SECURITY") ?? "" {
@@ -47,7 +48,7 @@ report(
             reply_to = "Visitor <visitor@example.org>",
             subject = "2 café",
             text = "Line one\n.starts with a dot\nCafé",
-            html = "<p>Café</p>",
+            html = paragraph("Café"),
             headers = Map("X-Origin" -> "contact form"),
         ),
     ),

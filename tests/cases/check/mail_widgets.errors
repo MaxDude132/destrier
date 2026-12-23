@@ -1,0 +1,36 @@
+error: an email cannot show a `text_field`
+  --> check/mail_widgets.dst:16:9
+   |
+16 |         text_field(value, on_change = on_change)
+   |         ^^^^^^^^^^ in the widgets of an email
+   = help: use a `link` to a page of the site that has it
+
+error: an email cannot show a `button`
+  --> check/mail_widgets.dst:28:9
+   |
+28 |         button("Open")
+   |         ^^^^^^ in the widgets of an email
+   = help: use a `link` to a page of the site; it looks like a button with a style: `link("Open", "/open", style = Style(background = theme().primary, color = theme().on_primary, underline = false, padding = 12, corner = 6))`
+
+error: an email cannot show a `stack`
+  --> check/mail_widgets.dst:35:13
+   |
+35 |             stack {
+   |             ^^^^^ in the widgets of an email
+   = help: put the widgets in a `column` or a `row`
+
+error: an email cannot show a `dialog`
+  --> check/mail_widgets.dst:48:11
+   |
+48 | closing = dialog {
+   |           ^^^^^^ in the widgets of an email
+   = help: write its content in place
+
+error: an email cannot show a `tabs`
+  --> check/mail_widgets.dst:58:28
+   |
+58 | again = letter.with(html = tabs("a", ["a"]))
+   |                            ^^^^ in the widgets of an email
+   = help: write its content in place
+
+5 errors found in check/mail_widgets.dst

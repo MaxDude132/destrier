@@ -44,6 +44,7 @@ pub mod items;
 pub mod json;
 pub mod lexer;
 pub mod lift;
+pub mod mail_widgets;
 pub mod modules;
 pub mod objects;
 pub mod offline;
