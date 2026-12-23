@@ -2532,3 +2532,18 @@ Build step 5 (the thread pool) needed these.
     - **CLDR's styles** for some 25 languages, English for the others; a program gives its own with `with_numbers`.
     - **The dollar** is `$` where it is the local one and `CA$` or `US$` elsewhere, as CLDR does.
     - **Test:** `i18n_numbers.dst` in `tests/cases/run`.
+
+357. **Time limits on any work, as library functions.** Decided by Maxime on 2026-12-23, over a new keyword: `within(Duration.of_seconds(5), work)` gives `T ! TimedOut`, and `first_of([a, b])` the result of the first to finish. Both are in the `time` module.
+    - **Past the limit** no effect of the work starts any more, and one that is running finishes behind the program. The caller goes on at once.
+    - **Each work runs on a thread of its own**, which takes part in the pool, so its statements overlap as they would anywhere. Effects are checked one by one (`destrier_limit_check`), only in programs that use these functions.
+    - **Computing is not interrupted**, and what abandoned work held is not freed, as after a panic.
+    - **In `atomic` and in pages** the work runs on the same thread, the limit looked at before each effect.
+    - **A failure as a result:** `T` may itself be able to fail (`within(limit, fetch)` with `fetch: () -> Page ! HttpError`), so the two failures are apart, one `!` each.
+    - **Test:** `within.dst` in `tests/cases/run`.
+
+358. **Files with a message, forms sent by programs, and CSV.** Built on 2026-12-23 after the ranked list of what was missing.
+    - **Mail:** `Message.attachments`, a list of `Attachment(name, content)`; `inline = true` for a picture the HTML shows as `cid:<its name>`, so there is no second name to keep in step.
+    - **HTTP:** `post_form(url, fields, files)` and `Request.form(...)`. The encoding follows from whether there are files, as in a browser.
+    - **`csv`** is a module of functions on texts: `parse_rows`, `parse_records`, `to_csv`, `records_to_csv`. Cells are texts: what a column holds is for the program to say.
+    - **`media_type(path)`** in `path` says a file's media type by its name, for both.
+    - **Tests:** `attaches_files` in `tests/mail.rs` (read back by Python's `email`), `tests/uploads.rs`, `csv_module.dst` in `tests/cases/run`.

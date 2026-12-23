@@ -43,11 +43,12 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 33] = [
+const LIBRARY: [(&str, &str); 34] = [
     ("admin", include_str!("../library/admin.dst")),
     ("bignum", include_str!("../library/bignum.dst")),
     ("browser", include_str!("../library/browser.dst")),
     ("cli", include_str!("../library/cli.dst")),
+    ("csv", include_str!("../library/csv.dst")),
     ("decimal", include_str!("../library/decimal.dst")),
     ("device", include_str!("../library/device.dst")),
     ("files", include_str!("../library/files.dst")),
@@ -145,6 +146,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 32] = [
             "http_head",
             "http_download",
             "piece_lines",
+            "url_escape",
             "socket_run",
             "socket_messages",
         ],
@@ -221,7 +223,11 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 32] = [
     ("mail", &["mail_run"], true),
     ("log", &["log_run"], true),
     ("time", &["now"], false),
-    ("time", &["local_zone", "zone_data", "pause"], true),
+    (
+        "time",
+        &["local_zone", "zone_data", "pause", "first_finished"],
+        true,
+    ),
 ];
 
 /// The names of the library modules, for completion in imports.

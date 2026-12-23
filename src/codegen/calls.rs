@@ -1345,6 +1345,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "expect" => vec!["condition".into()],
             crate::expect::COMPARED => vec!["condition".into(), "left".into(), "right".into()],
             "pause" => vec!["nanoseconds".into()],
+            "first_finished" => vec!["works".into(), "limit".into()],
             "server_run" => vec![
                 "host".into(),
                 "port".into(),
@@ -1533,6 +1534,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             value: self.unit_value(),
             ty: CType::Unit,
         };
+        if !crate::graph::acts_on_nothing(name) {
+            self.call_runtime(super::LIMIT_CHECK, &[])?;
+        }
         Ok(Some(match name {
             "expect" | crate::expect::COMPARED => {
                 let mut values = values.into_iter();
@@ -2459,6 +2463,40 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.call_runtime("destrier_pause", &[nanoseconds.value])?;
                 self.release(nanoseconds.value, &CType::Int)?;
                 unit
+            }
+            "first_finished" => {
+                let [works, limit] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let function_type = match &works.ty {
+                    CType::List(work) => match &**work {
+                        CType::Function(function_type) => Some(function_type.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(function_type) = function_type else {
+                    return Err(CodegenError::new(
+                        "internal error: `first_finished` takes a list of functions",
+                        span,
+                    ));
+                };
+                let result = function_type.return_type.clone();
+                let adapter = self.adapter(&function_type)?;
+                let info = self.type_info(&result)?;
+                // The runtime takes the list's reference.
+                let finished = self.call_runtime_value(
+                    super::FIRST_FINISHED,
+                    &[
+                        works.value,
+                        limit.value,
+                        adapter.as_global_value().as_pointer_value().into(),
+                        info.into(),
+                    ],
+                )?;
+                self.release(limit.value, &CType::Int)?;
+                Value {
+                    value: finished,
+                    ty: CType::List(Rc::new(result)),
+                }
             }
             "local_zone" => Value {
                 value: self.call_runtime_value("destrier_local_zone", &[])?,

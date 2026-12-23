@@ -98,3 +98,53 @@ private fun step(kept: List<String>, part: String) -> List<String> {
         _ => kept.append(part)
     }
 }
+
+// The media type (MIME type) a file's name says: "photo.png" gives
+// "image/png", and a name that says nothing "application/octet-stream".
+fun media_type(path: String) -> String {
+    match (extension(path) ?? "").lowercase() {
+        "html" => "text/html; charset=utf-8"
+        "htm" => "text/html; charset=utf-8"
+        "css" => "text/css; charset=utf-8"
+        "js" => "text/javascript; charset=utf-8"
+        "mjs" => "text/javascript; charset=utf-8"
+        "json" => "application/json"
+        "txt" => "text/plain; charset=utf-8"
+        "md" => "text/markdown; charset=utf-8"
+        "csv" => "text/csv; charset=utf-8"
+        "ics" => "text/calendar; charset=utf-8"
+        "xml" => "application/xml"
+        "svg" => "image/svg+xml"
+        "png" => "image/png"
+        "jpg" => "image/jpeg"
+        "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "avif" => "image/avif"
+        "heic" => "image/heic"
+        "bmp" => "image/bmp"
+        "ico" => "image/x-icon"
+        "woff" => "font/woff"
+        "woff2" => "font/woff2"
+        "ttf" => "font/ttf"
+        "otf" => "font/otf"
+        "wasm" => "application/wasm"
+        "pdf" => "application/pdf"
+        "zip" => "application/zip"
+        "gz" => "application/gzip"
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        "pptx" => "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+        "mp3" => "audio/mpeg"
+        "wav" => "audio/wav"
+        "ogg" => "audio/ogg"
+        "flac" => "audio/flac"
+        "m4a" => "audio/mp4"
+        "mid" => "audio/midi"
+        "mp4" => "video/mp4"
+        "webm" => "video/webm"
+        "mov" => "video/quicktime"
+        "mkv" => "video/x-matroska"
+        _ => "application/octet-stream"
+    }
+}

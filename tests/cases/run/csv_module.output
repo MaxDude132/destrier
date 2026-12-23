@@ -1,0 +1,25 @@
+["name", "note", "age"]
+["Ada", "likes, commas", "36"]
+["Grace", "says \"hi\"\nand leaves", "85"]
+true
+Ada: 36
+Grace: 85
+[["a", "b", "", ""], ["1", "", "2", "3"]]
+[["a", "b"], ["1", "2"]]
+[]
+[]
+[[""], ["\""], ["a\"", "b"]]
+[Map("a" -> "1")]
+[]
+[Map("b" -> "2", "é" -> "1")]
+line 2: a quote in the middle of a cell: put the whole cell between quotes and double the quote
+line 3: text after the quote that ends a cell
+line 2: a quote is never closed
+line 3: row 3 has 3 cells for 2 columns
+b;a
+"x;y";1
+;" 2"
+
+true
+image/jpeg
+application/octet-stream

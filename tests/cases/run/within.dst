@@ -1,0 +1,109 @@
+from time import within, first_of, sleep, Duration, TimedOut
+
+class Offline {
+    code: Int
+
+    fun to_string() -> String {
+        "offline ({self.code})"
+    }
+}
+
+long = Duration.of_seconds(30)
+short = Duration.of_milliseconds(50)
+
+fun quick() -> Int {
+    7
+}
+
+fun slow() -> Int {
+    sleep(Duration.of_seconds(60))
+    print("never printed")
+    8
+}
+
+fun broken() -> Int ! Offline {
+    fail Offline(3)
+}
+
+print(within(long, quick)!)
+match within(short, slow) {
+    Failure(late) => print(late)
+    value => print(value)
+}
+
+// The work's own failure is its result.
+match within(long, broken)! {
+    Failure(error) => print(error)
+    value => print(value)
+}
+
+// Nested functions take what they need from around them.
+fun answer(name: String, wait: Duration) -> String ! TimedOut {
+    fun work() -> String {
+        sleep(wait)
+        "hello {name}"
+    }
+    within(Duration.of_seconds(5), work)!
+}
+print(answer("Ada", Duration.of_milliseconds(1))!)
+
+// The first to finish wins; the others start no effect after that.
+fun after(wait: Duration, name: String) -> () -> String {
+    fun work() -> String {
+        sleep(wait)
+        print("{name} finished")
+        name
+    }
+    work
+}
+print(first_of([after(Duration.of_seconds(60), "tortoise"), after(short, "hare")]))
+
+// The statements of the work overlap as everywhere else, and stop together.
+fun both() -> Unit {
+    for name in ["a", "b", "c"] {
+        sleep(Duration.of_seconds(20))
+        print(name)
+    }
+}
+print(within(short, both) is Failure(_))
+
+// A limit inside a limit.
+fun inner() -> String {
+    match within(Duration.of_seconds(9), slow) {
+        Failure(_) => "inner"
+        _ => "done"
+    }
+}
+match within(short, inner) {
+    Failure(late) => print("outer: {late}")
+    value => print(value)
+}
+
+// In an atomic block the work is part of the block.
+fun two() -> Unit {
+    print("one")
+    sleep(Duration.of_milliseconds(80))
+    print("two")
+}
+atomic {
+    print(within(short, two) is Failure(_))
+    print(within(long, quick)!)
+}
+
+// Work with no time at all.
+print(within(Duration.of_seconds(0), quick) is Failure(_))
+
+// Work that can fail: its own failure is apart from the limit's.
+fun good() -> Int ! Offline {
+    4
+}
+fun value_or_failure(work: () -> Int ! Offline) -> Int ! Offline {
+    first = match within(Duration.of_seconds(9), work) {
+        Failure(_) => return 1
+        value => value
+    }
+    first!
+}
+print(value_or_failure(good)!)
+print(value_or_failure(broken) is Failure(_))
+print(within(Duration.of_seconds(9), good)!!)

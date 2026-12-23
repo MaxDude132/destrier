@@ -973,6 +973,54 @@ impl Abstract {
     }
 }
 
+/// The compiler's functions that act on no target.
+pub fn acts_on_nothing(short: &str) -> bool {
+    matches!(
+        short,
+        "code_of"
+        | "character_of"
+        | "json_quoted"
+        | "json_quoted_onto"
+        | "json_tokens"
+        | "json_build"
+        | "json_decode"
+        | "work_apart"
+        | "work_pack"
+        | "work_unpack"
+        | "json_token_position"
+        | "sql_int"
+        | "sql_text"
+        | "arguments"
+        | "environment"
+        | "server_fields"
+        // The request being answered: never changed while its
+        // handler runs. Its reply is kept apart for the runtime.
+        | "server_request_text"
+        | "server_request_connection"
+        | "server_request_body"
+        | "server_request_headers"
+        | "server_request_query"
+        | "server_request_attributes"
+        | "server_reply"
+        | "regex_run"
+        | "regex_error"
+        | "regex_names"
+        | "hash_run"
+        | "sound_encode"
+        | "url_escape"
+        | "url_unescape"
+        | "image_run"
+        | "zip_run"
+        // The rows read together: a cache of what the program reads,
+        // whose reads count as the table reads that fill it.
+        | "sql_batch_new"
+        | "sql_batch_get"
+        | "sql_batch_claim"
+        | "sql_batch_put"
+        | "sql_batch_drop"
+    )
+}
+
 /// The path step for "an element of this list".
 const ELEMENT: &str = "[]";
 
@@ -2156,6 +2204,16 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::Pause);
                     return value;
                 }
+                "first_finished" => {
+                    // What each function of the list does, when called.
+                    if let Some(works) = argument_values.first() {
+                        value.effects.extend(
+                            self.callable(&works.element(), CallSite { slots: Vec::new() }),
+                        );
+                    }
+                    value.value = self.unknown(call);
+                    return value;
+                }
                 "local_zone" => {
                     // Reads the environment and where /etc/localtime points.
                     let path = FilePath::Literal("/etc/localtime".to_string());
@@ -2173,47 +2231,7 @@ impl<'a> Analyzer<'a> {
                 }
                 // The arguments and environment never change while the
                 // program runs: reading them acts on no target.
-                "code_of"
-                | "character_of"
-                | "json_quoted"
-                | "json_quoted_onto"
-                | "json_tokens"
-                | "json_build"
-                | "json_decode"
-                | "work_apart"
-                | "work_pack"
-                | "work_unpack"
-                | "json_token_position"
-                | "sql_int"
-                | "sql_text"
-                | "arguments"
-                | "environment"
-                | "server_fields"
-                // The request being answered: never changed while its
-                // handler runs. Its reply is kept apart for the runtime.
-                | "server_request_text"
-                | "server_request_connection"
-                | "server_request_body"
-                | "server_request_headers"
-                | "server_request_query"
-                | "server_request_attributes"
-                | "server_reply"
-                | "regex_run"
-                | "regex_error"
-                | "regex_names"
-                | "hash_run"
-                | "sound_encode"
-                | "url_escape"
-                | "url_unescape"
-                | "image_run"
-                | "zip_run"
-                // The rows read together: a cache of what the program reads,
-                // whose reads count as the table reads that fill it.
-                | "sql_batch_new"
-                | "sql_batch_get"
-                | "sql_batch_claim"
-                | "sql_batch_put"
-                | "sql_batch_drop" => {
+                short if acts_on_nothing(short) => {
                     return value;
                 }
                 "ui_kept" => {

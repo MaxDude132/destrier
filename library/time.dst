@@ -184,6 +184,36 @@ fun sleep(duration: Duration) -> Unit {
     pause(duration.nanoseconds)
 }
 
+// What `within` fails with: the work took longer than `limit`.
+class TimedOut {
+    limit: Duration
+
+    fun to_string() -> String {
+        "not done within {self.limit}"
+    }
+}
+
+// Runs `work` and gives its result, or fails once `limit` has passed. From
+// then on no effect of `work` starts; one that is already running finishes.
+fun within<T>(limit: Duration, work: () -> T) -> T ! TimedOut {
+    if limit.nanoseconds <= 0 {
+        fail TimedOut(limit)
+    }
+    match first_finished([work], limit.nanoseconds) {
+        [result, ..] => result
+        _ => fail TimedOut(limit)
+    }
+}
+
+// Runs every function of `works` at the same time and gives the result of
+// the first to finish. From then on no effect of the others starts.
+fun first_of<T>(works: List<() -> T>) -> T {
+    match first_finished(works, -1) {
+        [result, ..] => result
+        _ => panic("no work finished")
+    }
+}
+
 // ----- Dates and times of day ----------------------------------------------
 
 enum Weekday {

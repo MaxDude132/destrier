@@ -22,6 +22,7 @@
   - [Regular expressions](library/regex.md)
   - [Hashes and UUIDs](library/hashes-and-ids.md)
   - [Images](library/images.md)
+  - [CSV tables](library/csv.md)
   - [ZIP archives](library/zip.md)
   - [Maps, sets and pairs](library/maps-sets-pairs.md)
   - [Files and paths](library/files-and-paths.md)

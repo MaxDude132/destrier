@@ -24,6 +24,7 @@ Destrier's standard library comes in two parts.
 - [The phone's features](device.md): commands of apps and pages for the phone (haptics, the share sheet, secrets kept in the Keychain or encrypted by the Android Keystore, where the phone is, photos from the camera or the photo picker, push notifications), with the `device` module's values; Android, iOS, and pages and the desktop where they can.
 - [The admin](admin.md): the `admin` module (pages at `/admin` that list, search, filter, sort and edit every table of a database; accounts from `dst admin user add`; a class per table to change columns, checks, permissions, actions and views).
 - [Images](images.md): the `images` module (PNG and JPEG images resized for thumbnails: `fit`, `cover`, `resize`, `image_info`; phone photos turned upright).
+- [CSV tables](csv.md): the `csv` module (`parse_rows`, `parse_records`, `to_csv`; in pages too).
 - [ZIP archives](zip.md): the `zip` module (`zip_bytes`, `unzip`, `crc32`; in pages too).
 - [Validation](validation.md): the `validation` module (`Invalid`, what a class's `validate` fails with, in servers and pages alike).
 - [Security](security.md): the `security` module (password hashes with Argon2id, random tokens, sealed tokens, JSON Web Tokens, signatures).

@@ -392,3 +392,73 @@ fn sessions_send_over_one_connection() {
     }
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// Attached files and the pictures an HTML body shows are read back as they
+/// were by another program (Python's `email`).
+#[test]
+fn attaches_files() {
+    if !tool("python3") || !tool("openssl") {
+        eprintln!("skipped: needs python3 and openssl");
+        return;
+    }
+    let work = work("attachments");
+    build(&work, &cases().join("attachments.dst"));
+    let server = FakeServer::start(&work, "plain");
+    let output = run(&work.join("attachments"), &work, &server, "", 4);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "the attachment \"a\nb.txt\" has a line break in its name or kind\n"
+    );
+    let reader = r#"
+import email, email.policy, sys
+def show(part, depth=0):
+    line = "  " * depth + part.get_content_type()
+    if part.is_multipart():
+        print(line)
+        for each in part.iter_parts():
+            show(each, depth + 1)
+        return
+    content = part.get_payload(decode=True)
+    print(line, part.get_content_disposition(), part.get_filename(), part["Content-ID"], len(content), content[:9])
+show(email.message_from_bytes(sys.stdin.buffer.read(), policy=email.policy.default))
+"#;
+    let mut read = String::new();
+    for message in server.delivered() {
+        use std::io::Write;
+        let mut python = Command::new("python3")
+            .args(["-c", reader])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("python3 runs");
+        python
+            .stdin
+            .take()
+            .expect("its input")
+            .write_all(text(&message["data"]).as_bytes())
+            .expect("the message is written");
+        let shown = python.wait_with_output().expect("python3 ends");
+        read.push_str(&String::from_utf8_lossy(&shown.stdout));
+    }
+    assert_eq!(
+        read.replace("\r\n", "\n"),
+        r#"multipart/mixed
+  multipart/related
+    multipart/alternative
+      text/plain None None None 15 b'See the r'
+      text/html None None None 40 b'<img src='
+    image/png inline logo.png <logo.png> 6 b'\x00\x01\x02\xfa\xfb\xff'
+  text/csv attachment report.csv None 1492 b'row 1\nrow'
+  application/x-thing attachment Été "1".bin None 6 b'\x00\x01\x02\xfa\xfb\xff'
+multipart/mixed
+  text/plain None None None 5 b'Here.'
+  application/pdf attachment a "b".pdf None 4 b'%PDF'
+"#
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}

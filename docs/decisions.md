@@ -242,5 +242,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Raw SQL takes window functions and `WITH RECURSIVE` | 2026-12-23 | [item 354](spec-questions.md#item-354) |
 | `Decimal` for exact amounts, text in JSON, and `price: Decimal(2)` in databases | 2026-12-23 | [item 355](spec-questions.md#item-355) |
 | `format_number`, `format_money` and `format_percent` write numbers as each language does | 2026-12-23 | [item 356](spec-questions.md#item-356) |
+| `within(limit, work)` and `first_of(works)` put a time limit on any work | 2026-12-23 | [item 357](spec-questions.md#item-357) |
+| Mail attachments, `post_form` for forms with files, and the `csv` module | 2026-12-23 | [item 358](spec-questions.md#item-358) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

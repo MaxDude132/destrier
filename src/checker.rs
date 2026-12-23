@@ -505,6 +505,13 @@ struct Parts {
 
 fn parts(ty: &Type) -> Parts {
     match ty {
+        // A result that may be a failure of its own (`within`): matched
+        // once this one's failure is out of the way.
+        Type::Fallible(success, error) if matches!(**success, Type::Fallible(..)) => Parts {
+            success: (**success).clone(),
+            optional: false,
+            error: Some((**error).clone()),
+        },
         Type::Fallible(success, error) => {
             let inner = parts(success);
             Parts {
@@ -6383,6 +6390,22 @@ impl Checker {
             let matched = self.match_arguments(&parameters, arguments, span, "`ui_kept`");
             return Some(match matched.get(2) {
                 Some(Some((ty @ Type::List(_), _))) => ty.clone(),
+                _ => Type::Error,
+            });
+        }
+        if short == "first_finished" {
+            // `first_finished(works, limit)`: a list of the result of the
+            // first of `works` to finish, or an empty one past the limit.
+            let parameters = [
+                ("works".to_string(), Type::Error),
+                ("limit".to_string(), Type::Int),
+            ];
+            let matched = self.match_arguments(&parameters, arguments, span, "`first_finished`");
+            return Some(match matched.first() {
+                Some(Some((Type::List(work), _))) => match &**work {
+                    Type::Function(function) => Type::List(Box::new(function.return_type.clone())),
+                    _ => Type::Error,
+                },
                 _ => Type::Error,
             });
         }

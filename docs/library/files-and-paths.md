@@ -152,6 +152,7 @@ The `path` module is written in Destrier ([library/path.dst](../../library/path.
 | `parts(path)` | `List<String>` | `parts("/a//b/")` is `a`, `b` |
 | `name(path)` | `String?` | `name("notes/todo.txt")` is `todo.txt`; `none` for `""` and `/` |
 | `parent(path)` | `String?` | `parent("notes/todo.txt")` is `notes`; `none` for `todo.txt` |
+| `media_type(path)` | `String` | The media type its extension says: `media_type("photo.png")` is `image/png`; `application/octet-stream` when it says none |
 | `extension(path)` | `String?` | `extension("photo.jpeg")` is `jpeg`; `none` for `notes` and `.profile` |
 | `stem(path)` | `String?` | `stem("photo.jpeg")` is `photo` |
 | `is_absolute(path)` | `Bool` | Starts with `/` |

@@ -17,6 +17,8 @@ An effect is anything observable outside the computation. Every effect acts on a
 
 `Random.seeded(seed)` is pure: drawing numbers is computing. `Random.from_system()` reads `/dev/urandom` like a file. `arguments()` and `environment(name)` never change during a run, so they act on nothing.
 
+`within(limit, work)` and `first_of(works)` of the `time` module act on what the functions they are given act on, and are ordered with the rest like a call of those functions.
+
 A function is effectful when it performs an effect or calls something that does. Nothing in the source says so: the compiler infers it, per copy of the function, so `describe(quiet)` is pure when `Quiet.to_string` is, even if another class's `to_string` prints. `print`, string interpolation, `==` and `if` call `to_string`, `equals` and `to_bool` for you; their effects count like any call.
 
 ## The ordering rules

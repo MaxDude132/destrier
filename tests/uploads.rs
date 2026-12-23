@@ -64,6 +64,16 @@ fun gallery(form: Form<Gallery>) -> String {
     "{form.pictures.map(describe).join(", ")}; {attached}"
 }
 
+class Echo {
+    a: String
+    c: String
+}
+
+@app.post("/echo")
+fun echo(form: Form<Echo>) -> String {
+    "[{form.a}] [{form.c}]"
+}
+
 app.serve(port = 0)!
 "#;
 
@@ -428,6 +438,44 @@ fn uploads_are_checked_by_their_bytes() {
         ),
         "{}",
         refused.text()
+    );
+
+    // A form sent by a Destrier program.
+    let client = served.work.join("client.dst");
+    std::fs::write(
+        &client,
+        format!(
+            r#"from http import post_form, FormFile, Request, send
+
+url = "http://127.0.0.1:{}"
+png = Bytes.from_hex("{}") ?? "".to_bytes()
+pictures = [
+    FormFile("pictures", "a.png", png),
+    FormFile("pictures", "--destrier-form-0", png + "\r\n--destrier-form-0--\r\n".to_bytes()),
+    FormFile("attachment", "no\"tes.txt", "plain words\n".to_bytes()),
+]
+print(post_form("{{url}}/gallery", files = pictures)!.text()!)
+print(post_form("{{url}}/echo", Map("a" -> "é&=", "c" -> ""))!.text()!)
+print(send(Request.form("{{url}}/echo", Map("a" -> "x\r\ny", "c" -> "--"), pictures))!.text()!)
+"#,
+            served.port,
+            png(3, 4)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        ),
+    )
+    .unwrap();
+    let ran = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .arg("run")
+        .arg(&client)
+        .output()
+        .expect("the dst binary runs");
+    assert_eq!(
+        String::from_utf8_lossy(&ran.stdout),
+        "png 3x4, png 3x4; txt\n[é&=] []\n[x\r\ny] [--]\n",
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
     );
 
     // No temporary file is left behind.

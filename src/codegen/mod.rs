@@ -196,6 +196,7 @@ pub fn generate_for<'ctx, 'program>(
             unmade.remove(name);
         }
     };
+    drop_limit_checks(&generator.module);
     if let Err(message) = generator.module.verify() {
         return Err(CodegenError::new(
             format!(
@@ -206,6 +207,31 @@ pub fn generate_for<'ctx, 'program>(
         ));
     }
     Ok(generator.module)
+}
+
+/// Called before each effect: leaves the work of a `within` or `first_of`
+/// that nobody waits for any more.
+const LIMIT_CHECK: &str = "destrier_limit_check";
+/// Runs that work.
+const FIRST_FINISHED: &str = "destrier_first_finished";
+
+/// A program that puts no limit on any work has nothing to check.
+fn drop_limit_checks(module: &Module) {
+    use inkwell::values::BasicValue;
+    if module.get_function(FIRST_FINISHED).is_some() {
+        return;
+    }
+    let Some(check) = module.get_function(LIMIT_CHECK) else {
+        return;
+    };
+    while let Some(usage) = check.as_global_value().as_pointer_value().get_first_use() {
+        let inkwell::values::AnyValueEnum::InstructionValue(call) = usage.get_user() else {
+            return;
+        };
+        call.erase_from_basic_block();
+    }
+    // SAFETY: nothing calls it any more.
+    unsafe { check.delete() };
 }
 
 /// What can be called directly: a top-level function or a class method.
@@ -1200,6 +1226,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let converted = self.convert(value, inner, span)?;
                 self.some(converted, target)
             }
+            (CType::Fallible(success, _), CType::Fallible(..)) if **success == value.ty => {
+                // A result that is a failure or not itself (`within`).
+                self.success(value.value, target)
+            }
             (CType::Fallible(success, error), CType::Fallible(actual_success, actual_error)) => {
                 let failed = self.extract(value.value, 0)?;
                 let payload = self.extract(value.value, 1)?;
@@ -1757,6 +1787,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_string_of_code" => {
                 pointer_return.fn_type(&[self.context.i64_type().into()], false)
             }
+            "destrier_limit_check" => void.fn_type(&[], false),
+            "destrier_first_finished" => pointer_return.fn_type(
+                &[pointer, self.context.i64_type().into(), pointer, pointer],
+                false,
+            ),
             "destrier_pause" => void.fn_type(&[self.context.i64_type().into()], false),
             "destrier_http" => pointer_return.fn_type(
                 &[pointer, pointer, pointer, pointer, i64_type, pointer],

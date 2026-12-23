@@ -171,6 +171,10 @@ static inline void serial_thread_end(void) {
     serial_live = 0;
 }
 
+// Set once `within` or `first_of` left some work behind (see "Limits on
+// work" below): what it holds is not a leak.
+static _Atomic bool limit_left;
+
 static int64_t live_total(void) {
     int64_t total = atomic_load(&serial_live_total);
     for (int index = 0; index < MAXIMUM_THREADS; index++) {
@@ -511,7 +515,7 @@ int32_t destrier_finish(void) {
     sound_clear();
 #endif
     int64_t live = live_total();
-    if (getenv("DESTRIER_CHECK_LEAKS") != NULL && live != 0) {
+    if (getenv("DESTRIER_CHECK_LEAKS") != NULL && live != 0 && !atomic_load(&limit_left)) {
         fprintf(stderr, "leak: %" PRId64 " objects were never freed\n", live);
         return 3;
     }
@@ -619,6 +623,51 @@ _Noreturn void destrier_panic_text(const char *message) {
 
 _Noreturn void destrier_panic(String *message) {
     destrier_panic_text(message->bytes);
+}
+
+// ----- Limits on work ----------------------------------------------------------
+//
+// `within` and `first_of` (time.dst) run functions whose result may come too
+// late to matter: past the time limit, or once another one finished first.
+// Each runs under a `Limit`, which the nodes of its blocks run under too,
+// wherever they run. Once the limit is over, no effect starts any more: the
+// compiler puts `destrier_limit_check` before each one, and the check leaves
+// the work the way a panic does, with this mark as its message. See
+// `destrier_first_finished`.
+#define LIMIT_MARK "\x1b" "over"
+
+typedef struct Limit {
+    struct Limit *outer;
+    _Atomic int32_t holders;
+    _Atomic bool over;
+    // For work that runs on the thread that waits for it: when it is over
+    // (`now()`), or INT64_MAX.
+    int64_t deadline;
+} Limit;
+
+static _Thread_local Limit *current_limit;
+static int64_t now(void);
+
+static bool is_limit(const char *message) {
+    return message != NULL && strcmp(message, LIMIT_MARK) == 0;
+}
+
+static bool limit_over(const Limit *limit) {
+    for (; limit != NULL; limit = limit->outer) {
+        if (atomic_load_explicit(&limit->over, memory_order_acquire) ||
+            (limit->deadline != INT64_MAX && now() >= limit->deadline)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void destrier_limit_check(void) {
+#ifndef DESTRIER_WEB
+    if (current_limit != NULL && limit_over(current_limit)) {
+        raise_panic(copy_text(LIMIT_MARK));
+    }
+#endif
 }
 
 String *destrier_int_to_string(int64_t word);
@@ -2940,6 +2989,8 @@ typedef struct With {
     char *frame;  // about where the `with` is on its thread's stack
     void (*close)(void *value);
     bool closing;  // by the code of the `with` itself
+    // The limit the block runs under: closing is not held to it.
+    Limit *limit;
     _Alignas(16) char value[];
 } With;
 
@@ -2977,10 +3028,12 @@ static void with_unlink(With *entry) {
 // changes nothing.
 static void with_run_close(With *entry) {
     Group *group = current_group;
+    Limit *limit = current_limit;
     Boundary here;
     here.outer = boundary;
     here.stays = stays_here;
     current_group = NULL;
+    current_limit = NULL;
     if (sigsetjmp(here.jump, 0) == 0) {
         boundary = &here;
         entry->close(entry->value);
@@ -2990,6 +3043,7 @@ static void with_run_close(With *entry) {
     }
     boundary = here.outer;
     current_group = group;
+    current_limit = limit;
     free(entry);
 }
 
@@ -3202,6 +3256,8 @@ void destrier_with_closing(void *opened) {
     bool taken = atomic_load(&with_leaving) && !with_leaver;
     if (!taken) {
         entry->closing = true;
+        entry->limit = current_limit;
+        current_limit = NULL;
     }
     pthread_mutex_unlock(&with_lock);
     if (taken) {
@@ -3211,6 +3267,7 @@ void destrier_with_closing(void *opened) {
 
 void destrier_with_closed(void *opened) {
     With *entry = opened;
+    current_limit = entry->limit;
     pthread_mutex_lock(&with_lock);
     with_unlink(entry);
     pthread_cond_broadcast(&with_changed);
@@ -4953,6 +5010,7 @@ typedef struct Closure {
     void *code;
 } Closure;
 
+typedef void (*Adapter0)(Closure *function, void *result);
 typedef void (*Adapter1)(Closure *function, void *argument, void *result);
 typedef void (*Adapter2)(Closure *function, void *first, void *second, void *result);
 // The calls of a `map` or `filter` over a named function, compiled as one
@@ -7049,6 +7107,19 @@ void destrier_pause(int64_t word) {
         nanoseconds = word >> 1;
     } else {
         nanoseconds = destrier_int_compare(word, 1) > 0 ? INT64_MAX : 0;
+    }
+    if (nanoseconds <= 0) {
+        return;
+    }
+    // Under a limit, looks now and then whether it is over.
+    while (current_limit != NULL && nanoseconds > 0) {
+        int64_t part = nanoseconds < 5000000 ? nanoseconds : 5000000;
+        int64_t started = now();
+        struct timespec moment = {0, part};
+        nanosleep(&moment, NULL);
+        int64_t passed = now() - started;
+        nanoseconds = passed >= nanoseconds ? 0 : nanoseconds - passed;
+        destrier_limit_check();
     }
     if (nanoseconds <= 0) {
         return;
@@ -12688,6 +12759,7 @@ struct Block {
     void *frame;
     bool parallel;
     int64_t depth;               // `stack_depth` where the block was run
+    Limit *limit;                // the limit its nodes run under, or NULL
     int32_t owner;               // the thread waiting for the block
     _Atomic int32_t remaining;   // nodes not finished yet (see `finish_node`)
     _Atomic int32_t exit_index;  // the earliest node that left, or INT32_MAX
@@ -12731,7 +12803,11 @@ static int thread_count = 1;
 // which runs the graphics module's window and its splits (issue #277). A
 // thread with a slot of its own is woken alone: two threads that shared one
 // parker took each other's wake-ups and slept for good.
-static int slot_count = 1;
+static _Atomic int slot_count = 1;
+// Past those, slots for threads that run the work of `within` and
+// `first_of` (`destrier_first_finished`), looked at only once one is used.
+#define MOST_GUESTS 32
+static int first_guest = 1;
 static Queue *queues;
 static Parker *parkers;
 static _Alignas(CACHE_LINE) _Atomic int64_t queued;
@@ -13000,12 +13076,27 @@ static void finish_node(Block *block) {
     }
 }
 
+// The function leaves through this node, unless one written earlier does.
+static void leave_node(Block *block, int32_t node) {
+    int32_t earliest = atomic_load(&block->exit_index);
+    while (node < earliest &&
+           !atomic_compare_exchange_weak(&block->exit_index, &earliest, node)) {
+    }
+}
+
 static void run_node(Block *block, int32_t node) {
     int8_t status;
     if (atomic_load(&block->exit_index) < node) {
         // Written after an exit that already happened: cancelled.
         status = NODE_SKIPPED;
+    } else if (block->limit != NULL && limit_over(block->limit)) {
+        // Nobody waits for it any more.
+        status = NODE_PANICKED;
+        block->panic_messages[node] = copy_text(LIMIT_MARK);
+        leave_node(block, node);
     } else {
+        Limit *outer_limit = current_limit;
+        current_limit = block->limit;
         if (node_depth++ == 0 && statistics) {
             become_busy();
         }
@@ -13044,11 +13135,9 @@ static void run_node(Block *block, int32_t node) {
         if (--node_depth == 0 && statistics) {
             atomic_fetch_sub(&busy_threads, 1);
         }
+        current_limit = outer_limit;
         if (status != NODE_DONE) {
-            int32_t earliest = atomic_load(&block->exit_index);
-            while (node < earliest &&
-                   !atomic_compare_exchange_weak(&block->exit_index, &earliest, node)) {
-            }
+            leave_node(block, node);
         }
     }
     block->status[node] = status;
@@ -13219,10 +13308,10 @@ static void start_pool(void) {
         count = 1;
     }
     // One slot is kept for the main thread.
-    if (count > MAXIMUM_THREADS - 1) {
-        count = MAXIMUM_THREADS - 1;
+    if (count > MAXIMUM_THREADS - 1 - MOST_GUESTS) {
+        count = MAXIMUM_THREADS - 1 - MOST_GUESTS;
     }
-    long slots = count + 1;
+    long slots = count + 1 + MOST_GUESTS;
     queues = aligned_alloc(CACHE_LINE, (size_t)slots * sizeof(Queue));
     parkers = aligned_alloc(CACHE_LINE, (size_t)slots * sizeof(Parker));
     if (queues == NULL || parkers == NULL) {
@@ -13236,7 +13325,8 @@ static void start_pool(void) {
         pthread_cond_init(&parkers[index].condition, NULL);
     }
     thread_count = (int)count;
-    slot_count = (int)slots;
+    slot_count = (int)count + 1;
+    first_guest = (int)count + 1;
     // Every worker starts idle (and counted).
     atomic_store(&destrier_idle_threads, (int32_t)count - 1);
     pthread_attr_t attributes;
@@ -13269,7 +13359,7 @@ static inline void ensure_pool(void) {
 // whose slot it shared before.
 static void pool_main_slot(void) {
     ensure_pool();
-    thread_index = slot_count - 1;
+    thread_index = first_guest - 1;
 }
 #endif
 
@@ -13634,6 +13724,7 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
     block.parallel = true;
     block.depth = stack_depth();
     block.owner = thread_index;
+    block.limit = current_limit;
     atomic_init(&block.exit_index, INT32_MAX);
     atomic_init(&block.remaining, count);
     atomic_init(&block.work, 0);
@@ -13708,6 +13799,327 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
         raise_panic(raised);
     }
     return winner == INT32_MAX ? -1 : winner;
+}
+
+// ----- The first of several to finish -------------------------------------------
+//
+// `destrier_first_finished` runs each function of a list on a thread of its
+// own, waits for the first to finish or for the time limit, and gives a list
+// of that one result, or an empty one past the limit. It never waits for the
+// others: what an effect already started does goes on behind the program, on
+// its thread, which ends once that effect is done. Such a thread has a slot
+// of the pool while one is free, so that the blocks of its work use the pool;
+// without one (or for a server's handler), they run in order.
+//
+// Inside `atomic`, effects belong to the group of the thread that opened it.
+// There the functions run on that thread, one after the other until one
+// finishes, and the limit is looked at before each effect. A page has one
+// thread, and does the same.
+
+typedef struct Race {
+    pthread_mutex_t lock;
+    pthread_cond_t changed;
+    int32_t holders;    // threads and the caller, under `lock`
+    bool wanted;        // the caller still waits
+    bool finished;
+    List *result;       // of the one that finished, or NULL when it panicked
+    char *panic;
+    const TypeInfo *info;
+} Race;
+
+typedef struct Racer {
+    Race *race;
+    Closure *work;
+    Adapter0 adapter;
+    Limit *limit;
+    int slot;     // of the pool, or 0
+    bool serial;  // its blocks run in order
+} Racer;
+
+static pthread_mutex_t guest_lock = PTHREAD_MUTEX_INITIALIZER;
+static bool guest_used[MOST_GUESTS];
+
+static Limit *limit_begin(Limit *outer) {
+    Limit *limit = allocate_bytes(sizeof(Limit));
+    limit->outer = outer;
+    atomic_init(&limit->holders, 1);
+    atomic_init(&limit->over, false);
+    limit->deadline = INT64_MAX;
+    if (outer != NULL) {
+        atomic_fetch_add(&outer->holders, 1);
+    }
+    return limit;
+}
+
+static void limit_end(Limit *limit) {
+    while (limit != NULL && atomic_fetch_sub(&limit->holders, 1) == 1) {
+        Limit *outer = limit->outer;
+        free(limit);
+        limit = outer;
+    }
+}
+
+// Runs `work` under `limit`: a list of its result, or NULL with the message
+// it left with in `panic`.
+static List *limit_run(Closure *work, Adapter0 adapter, const TypeInfo *info, Limit *limit,
+                       char **panic) {
+    List *result = destrier_list_new(info, 1);
+    result->length = 0;
+    Limit *outer = current_limit;
+#ifdef DESTRIER_WEB
+    current_limit = limit;
+    adapter(work, result->data);
+    current_limit = outer;
+    result->length = 1;
+    *panic = NULL;
+    return result;
+#else
+    Group *group = current_group;
+    Boundary here;
+    here.outer = boundary;
+    here.stays = stays_here;
+    if (sigsetjmp(here.jump, 0) == 0) {
+        boundary = &here;
+        current_limit = limit;
+        adapter(work, result->data);
+        current_limit = outer;
+        boundary = here.outer;
+        result->length = 1;
+        return result;
+    }
+    boundary = here.outer;
+    current_limit = outer;
+    // What it held is not given back, as after any panic.
+    atomic_store(&limit_left, true);
+    while (current_group != group) {
+        destrier_atomic_abort();
+    }
+    draining = false;
+    pending_count = 0;
+    *panic = panic_message;
+    panic_message = NULL;
+    destrier_release(result);
+    return NULL;
+#endif
+}
+
+static List *limit_in_order(List *works, Adapter0 adapter, const TypeInfo *info,
+                            int64_t deadline) {
+    Limit *limit = limit_begin(current_limit);
+    limit->deadline = deadline;
+    char *panic = NULL;
+    List *result =
+        limit_run(((Closure **)works->data)[0], adapter, info, limit, &panic);
+    bool late = now() >= deadline;
+    limit_end(limit);
+    if (result == NULL && !(is_limit(panic) && !limit_over(current_limit))) {
+        destrier_release(works);
+        raise_panic(panic);
+    }
+    if (result == NULL || late) {
+        free(panic);
+        destrier_release(result);
+        result = destrier_list_new(info, 0);
+    }
+    destrier_release(works);
+    return result;
+}
+
+#ifndef DESTRIER_WEB
+static void race_leave(Race *race) {
+    // Called with the lock.
+    bool last = --race->holders == 0;
+    pthread_mutex_unlock(&race->lock);
+    if (last) {
+        pthread_mutex_destroy(&race->lock);
+        pthread_cond_destroy(&race->changed);
+        free(race);
+    }
+}
+
+// A slot of the pool for a thread about to start, or 0.
+static int guest_enter(void) {
+    int slot = 0;
+    pthread_mutex_lock(&guest_lock);
+    for (int index = 0; index < MOST_GUESTS && slot == 0; index++) {
+        if (!guest_used[index]) {
+            guest_used[index] = true;
+            slot = first_guest + index;
+            if (slot >= slot_count) {
+                slot_count = slot + 1;
+            }
+        }
+    }
+    pthread_mutex_unlock(&guest_lock);
+    return slot;
+}
+
+static void guest_leave(int slot) {
+    if (slot != 0) {
+        pthread_mutex_lock(&guest_lock);
+        guest_used[slot - first_guest] = false;
+        pthread_mutex_unlock(&guest_lock);
+    }
+}
+
+static void *racer_main(void *argument) {
+    Racer *racer = argument;
+    Race *race = racer->race;
+    thread_index = racer->slot;
+    serial_thread = racer->serial || racer->slot == 0;
+    prepare_thread_stack();
+    if (!serial_thread) {
+        atomic_fetch_add(&running_threads, 1);
+    }
+    char *panic = NULL;
+    List *result = limit_run(racer->work, racer->adapter, race->info, racer->limit, &panic);
+    destrier_release(racer->work);
+    if (serial_thread) {
+        // Before the caller, and the program, may go on.
+        serial_thread_end();
+    }
+    pthread_mutex_lock(&race->lock);
+    if (race->wanted && !race->finished) {
+        race->finished = true;
+        race->result = result;
+        race->panic = panic;
+        result = NULL;
+        panic = NULL;
+        pthread_cond_signal(&race->changed);
+    }
+    race_leave(race);
+    destrier_release(result);
+    free(panic);
+    limit_end(racer->limit);
+    if (serial_thread) {
+        serial_thread_end();
+    } else {
+        atomic_fetch_sub(&running_threads, 1);
+    }
+    guest_leave(racer->slot);
+    free(racer);
+    return NULL;
+}
+
+// Waits for `changed` until `deadline` (`now()`); false once it passed.
+static bool race_wait(Race *race, int64_t deadline) {
+    if (deadline == INT64_MAX) {
+        pthread_cond_wait(&race->changed, &race->lock);
+        return true;
+    }
+    int64_t left = deadline - now();
+    if (left <= 0) {
+        return false;
+    }
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    // In steps, as the system's clock may be set meanwhile.
+    int64_t step = left < 1000000000 ? left : 1000000000;
+    until.tv_nsec += (long)(step % 1000000000);
+    until.tv_sec += (time_t)(step / 1000000000 + until.tv_nsec / 1000000000);
+    until.tv_nsec %= 1000000000;
+    pthread_cond_timedwait(&race->changed, &race->lock, &until);
+    return true;
+}
+#endif
+
+// Takes `works`, a list of functions. `limit_word`: nanoseconds, or below
+// zero for no limit.
+List *destrier_first_finished(List *works, int64_t limit_word, Adapter0 adapter,
+                              const TypeInfo *info) {
+    if (works->length == 0) {
+        destrier_release(works);
+        destrier_panic_text("`first_of` was given nothing to run");
+    }
+    int64_t deadline = INT64_MAX;
+    if (is_small(limit_word) && limit_word >= 0) {
+        int64_t moment = now();
+        int64_t limit = limit_word >> 1;
+        deadline = limit < INT64_MAX - moment ? moment + limit : INT64_MAX;
+    }
+#ifdef DESTRIER_WEB
+    return limit_in_order(works, adapter, info, deadline);
+#else
+    if (in_atomic_group()) {
+        return limit_in_order(works, adapter, info, deadline);
+    }
+    ensure_pool();
+    destrier_sharing_forever();
+    int64_t count = works->length;
+    Race *race = allocate_bytes(sizeof(Race));
+    memset(race, 0, sizeof(Race));
+    pthread_mutex_init(&race->lock, NULL);
+    pthread_cond_init(&race->changed, NULL);
+    race->holders = 1;
+    race->wanted = true;
+    race->info = info;
+    Limit *limit = limit_begin(current_limit);
+    limit->deadline = deadline;
+    pthread_attr_t attributes;
+    pthread_attr_init(&attributes);
+    pthread_attr_setdetachstate(&attributes, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attributes, (size_t)256 * 1024 * 1024);
+    bool started = true;
+    for (int64_t index = 0; index < count && started; index++) {
+        Racer *racer = allocate_bytes(sizeof(Racer));
+        racer->race = race;
+        racer->work = ((Closure **)works->data)[index];
+        destrier_retain(racer->work);
+        racer->adapter = adapter;
+        racer->limit = limit;
+        atomic_fetch_add(&limit->holders, 1);
+        racer->serial = serial_thread || stays_here > 0;
+        racer->slot = racer->serial ? 0 : guest_enter();
+        pthread_mutex_lock(&race->lock);
+        race->holders++;
+        pthread_mutex_unlock(&race->lock);
+        pthread_t thread;
+        if (pthread_create(&thread, &attributes, racer_main, racer) != 0) {
+            started = index > 0;
+            pthread_mutex_lock(&race->lock);
+            race->holders--;
+            pthread_mutex_unlock(&race->lock);
+            destrier_release(racer->work);
+            limit_end(limit);
+            guest_leave(racer->slot);
+            free(racer);
+            break;
+        }
+    }
+    pthread_attr_destroy(&attributes);
+    if (!started) {
+        limit_end(limit);
+        pthread_mutex_lock(&race->lock);
+        race_leave(race);
+        destrier_release(works);
+        destrier_panic_text("the system gave no thread for `within` or `first_of`");
+    }
+    destrier_release(works);
+    int64_t waiting = now();
+    pthread_mutex_lock(&race->lock);
+    while (!race->finished && race_wait(race, deadline)) {
+    }
+    race->wanted = false;
+    List *result = race->result;
+    char *panic = race->panic;
+    bool finished = race->finished;
+    if (!finished) {
+        // Something of it goes on, and holds what it holds.
+        atomic_store(&limit_left, true);
+    }
+    if (race->holders > 1) {
+        atomic_store(&limit_left, true);
+    }
+    race_leave(race);
+    waited += now() - waiting;
+    atomic_store_explicit(&limit->over, true, memory_order_release);
+    limit_end(limit);
+    if (panic != NULL && !(is_limit(panic) && !limit_over(current_limit))) {
+        raise_panic(panic);
+    }
+    free(panic);
+    return result != NULL ? result : destrier_list_new(info, 0);
+#endif
 }
 
 // Called by a node once it has chosen a branch that does not act on the
