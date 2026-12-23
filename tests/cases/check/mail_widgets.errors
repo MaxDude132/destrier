@@ -10,7 +10,7 @@ error: an email cannot show a `button`
    |
 28 |         button("Open")
    |         ^^^^^^ in the widgets of an email
-   = help: use a `link` to a page of the site; it looks like a button with a style: `link("Open", "/open", style = Style(background = theme().primary, color = theme().on_primary, underline = false, padding = 12, corner = 6))`
+   = help: give it the page it opens: `button("Open", to = "/open")` is a link that looks like a button
 
 error: an email cannot show a `stack`
   --> check/mail_widgets.dst:35:13

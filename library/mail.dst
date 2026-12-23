@@ -700,7 +700,10 @@ private fun html_of(ui: Ui<Mail>, around: Around) -> String {
             look.style,
             around,
         )
-        Ui.Link { to, items, look } => link_html(to, look.style, items, around)
+        Ui.Link { to, items, look, button } => {
+            style = if button { button_look(look.style, around) } else { look.style }
+            link_html(to, style, items, around)
+        }
         Ui.Rule { look } => {
             line = color_in(around, look.style.color ?? theme_token(5))
             boxed(
@@ -844,6 +847,24 @@ private fun picture_html(
         text_css(around)
     image = "<img src=\"{escaped(address(source, around.site))}\" alt=\"{escaped(description)}\"{wide}{tall} style=\"{css}\">"
     boxed(outside, around, linked(image, around))
+}
+
+// The style of a link that looks like a button: the theme's, under its own.
+private fun button_look(own: Style, around: Around) -> Style {
+    padded = own.padding ?? own.padding_x ?? own.padding_y
+    size = own.size ?? around.size
+    start = Style(
+        padding_x = padded? { none } else { size },
+        padding_y = padded? { none } else { size / 2 },
+        gap = size / 2,
+        corner = around.theme.corner,
+        background = theme_token(0),
+        color = theme_token(1),
+        align = Align.Center,
+        justify = Justify.Center,
+        underline = false,
+    )
+    start.merge(own)
 }
 
 // A link: its text, or, with a background, a border or padding, a button
@@ -1240,7 +1261,12 @@ private fun problems(ui: Ui<Mail>, site: String, message: Message) -> List<Strin
         Ui.Words => []
         Ui.Rule => []
         Ui.Space => []
-        Ui.Press => [refused("a button", "use a `link`, which can look like one")]
+        Ui.Press => [
+            refused(
+                "a button with no `to`, or turned off",
+                "give it the page it opens: `button(\"Open\", to = \"/open\")`",
+            ),
+        ]
         Ui.Drawn => [refused("a drawing", "use an `image`")]
         Ui.Fitted => [refused("a drawing", "use an `image`")]
         Ui.Media => [refused("a video or a sound", "use a `link` to it")]
