@@ -32,7 +32,7 @@ class Tree {
     }
 }
 print(fibonacci(20))
-print(count(3000000))
+print(count(20000))
 print(shout(3))
 print(big(5, 4000000000000000000))
 print(big(40, 1))
