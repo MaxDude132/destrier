@@ -180,15 +180,17 @@ A list whose items can be printed prints the way it is written: `print([1, 2])` 
 | `take(count)`, `skip(count)` | `List<T>` | Clamped too |
 | `map(transform)` | `List<U>` | `transform: (T) -> U` |
 | `filter(keep)` | `List<T>` | `keep: (T) -> Bool` |
-| `fold(initial, combine)` | `U` | `combine: (U, T) -> U`, from the first item to the last |
+| `fold(initial, combine)` | `U` | `combine: (U, T) -> U`, from the first item to the last; `initial` may be `none` when `U` is optional |
 | `find(test)` | `T?` | The first item passing `test` |
 | `any(test)`, `all(test)` | `Bool` | Stop as soon as the answer is known |
 | `count(test)` | `Int` | |
 | `sorted_by(key)` | `List<T>` | `key: (T) -> K` with `K` an `Int`, `Float` or `String`, or [several of them](#sorting-by-several-keys) as a pair or a list; stable |
 | `sorted_by_descending(key)` | `List<T>` | The same, largest key first; still stable |
 | `minimum_by(key)`, `maximum_by(key)` | `T?` | The item with the smallest or the largest key, the first of equal ones; `none` for an empty list. Each key is worked out once, and nothing is sorted |
+| `group_by(key)` | `Map<K, List<T>>` | The items that have the same key, together and in their order; `key: (T) -> K` with a `K` that can be [the key of a map](maps-sets-pairs.md#classes-as-keys). Like every map, it is ordered by key |
 | `flat_map(transform)` | `List<U>` | `transform: (T) -> List<U>`; the lists it gives, joined |
 | `with_index()` | `List<Pair<Int, T>>` | Each item with its position from 0 as `first` |
+| `zip(other)` | `List<Pair<T, U>>` | The items at the same positions, in pairs: `names.zip(ages)`. `other` is a list or a generator; there are as many pairs as the shorter one has items |
 
 Two lists are `==` when they have the same length and their items are `==` in order; this needs items `==` works on, as `contains` does.
 
@@ -278,7 +280,7 @@ print(adult ? adult.name : "nobody")` line works because the top level of a scri
 
 ### Generators
 
-A range (`1..10`, `1..=10`) and a `for` used as a value are lazy `Generator<T>`s: nothing runs until they are consumed. Generators have `map`, `filter` (both stay lazy), `fold`, `any`, `all`, `find`, `count` and `to_list()`. `any`, `all` and `find` stop at the item that gives the answer: the ones after it are never computed. A generator can be consumed only once; call `to_list()` to keep the items.
+A range (`1..10`, `1..=10`) and a `for` used as a value are lazy `Generator<T>`s: nothing runs until they are consumed. Generators have `map`, `filter` (both stay lazy), `fold`, `any`, `all`, `find`, `count`, `zip(other)` and `to_list()`. `any`, `all` and `find` stop at the item that gives the answer: the ones after it are never computed. `zip` reads one item at a time and gives a list. A generator can be consumed only once; call `to_list()` to keep the items.
 
 ```destrier
 fun text(number: Int) -> String { "{number}" }

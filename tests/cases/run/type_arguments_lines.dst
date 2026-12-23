@@ -1,0 +1,30 @@
+// Issue #411: type arguments over several lines, with a comma after the last.
+class Box {
+    items: Map<
+        String,
+        List<Int>,
+    >
+}
+
+fun first_of<
+    A,
+    B,
+>(
+    items: List<
+        Pair<A, B>,
+    >,
+) -> A? { items.first()?.first }
+
+fun size(
+    items: Map<
+        String,
+        List<Int>,
+    >,
+) -> Int { items.length() }
+
+box = Box(["a" -> [1, 2]].to_map())
+print(size(box.items))
+print(first_of<
+    Int,
+    String,
+>([4 -> "four"]) ?? 0)

@@ -38,11 +38,14 @@ fn order_arguments<'a>(
 
 /// How a method call may take its receiver's reference.
 #[derive(Clone)]
-pub(super) enum Consumable {
+pub(super) enum Consumable<'ctx> {
     /// A binding read for the last time.
     Binding(String),
     /// A value the call would release afterwards.
     Temporary,
+    /// The same, read from a field that is not read again, of a binding the
+    /// function owns: the object, and where the field is in it.
+    Field(PointerValue<'ctx>, IntValue<'ctx>),
 }
 
 impl<'ctx, 'program> Generator<'ctx, 'program> {
@@ -2947,9 +2950,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         object: &Expression,
         receiver: &Value<'ctx>,
         owned: bool,
-    ) -> Option<Consumable> {
+    ) -> Option<Consumable<'ctx>> {
         if owned {
-            return Some(Consumable::Temporary);
+            return Some(
+                self.held_field(object, receiver)
+                    .unwrap_or(Consumable::Temporary),
+            );
         }
         let ExpressionKind::Name(name) = &object.kind else {
             return None;
@@ -2961,11 +2967,48 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         (local.owned && local.value == receiver.value).then(|| Consumable::Binding(name.clone()))
     }
 
+    /// `made.items` read for the last time, as the owned value `receiver`.
+    fn held_field(&self, object: &Expression, receiver: &Value<'ctx>) -> Option<Consumable<'ctx>> {
+        let (holder, field) = super::reuse::binding_field(object)?;
+        if !self.last_uses.contains(&object.span)
+            || !matches!(receiver.ty, CType::List(_) | CType::Map(..) | CType::Set(_))
+        {
+            return None;
+        }
+        let local = self.lookup(holder)?;
+        let CType::Class(instance) = local.ty else {
+            return None;
+        };
+        let index = self.field_index(instance, field)?;
+        if !local.owned || self.instances[instance].fields[index] != receiver.ty {
+            return None;
+        }
+        let layout = self.instances[instance].llvm;
+        let field = self
+            .builder
+            .build_struct_gep(layout, self.null(), index as u32 + 2, "")
+            .ok()?;
+        let offset = field.const_to_int(self.context.i64_type());
+        Some(Consumable::Field(local.value.into_pointer_value(), offset))
+    }
+
+    /// Right before a runtime call that takes the receiver's reference to
+    /// add to it in place, once the arguments are evaluated (they may read
+    /// the same field).
+    pub(super) fn give_up_field(&mut self, consumed: &Option<Consumable<'ctx>>) -> Result<()> {
+        if let Some(Consumable::Field(holder, offset)) = consumed {
+            let give_up = self.runtime("destrier_give_up_field");
+            self.builder
+                .build_call(give_up, &[(*holder).into(), (*offset).into()], "")?;
+        }
+        Ok(())
+    }
+
     /// After a runtime call that took the receiver's reference.
-    pub(super) fn receiver_taken(&mut self, consumed: Option<Consumable>) {
+    pub(super) fn receiver_taken(&mut self, consumed: Option<Consumable<'ctx>>) {
         match consumed {
             Some(Consumable::Binding(name)) => self.consume_local(&name),
-            Some(Consumable::Temporary) => self.receiver_moved = true,
+            Some(Consumable::Temporary | Consumable::Field(..)) => self.receiver_moved = true,
             None => {}
         }
     }
@@ -3552,24 +3595,30 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             return Ok(None);
         }
-        // `fold([], add)`: an empty list holds what the function's first
-        // parameter says.
-        let initial = if self.mentions_never(&initial.ty)
-            && let Some(ty) = self.checked.expression_types.get(&function_expression.span)
-            && let Some((_, total)) = self
-                .checked
-                .types
-                .members(ty)
-                .and_then(|members| members.method("call").cloned())
-                .and_then(|call| call.parameters.into_iter().next())
-            && let Some(total) = self.concretize(&total)
-        {
-            Value {
-                value: self.convert(initial, &total, span)?,
-                ty: total,
+        // `fold([], add)`, `fold(none, best)`: an empty list holds, and
+        // `none` is, what the function's first parameter says. A value given
+        // where that one may be absent (`fold(9, best)`) may be too.
+        let total = self
+            .checked
+            .expression_types
+            .get(&function_expression.span)
+            .and_then(|ty| self.checked.types.members(ty))
+            .and_then(|members| members.method("call").cloned())
+            .and_then(|call| call.parameters.into_iter().next())
+            .and_then(|(_, total)| self.concretize(&total));
+        let initial = match total {
+            Some(ty)
+                if initial.ty == CType::None
+                    || self.mentions_never(&initial.ty)
+                    || (matches!(ty, CType::Optional(_))
+                        && !matches!(initial.ty, CType::Optional(_))) =>
+            {
+                Value {
+                    value: self.convert(initial, &ty, span)?,
+                    ty,
+                }
             }
-        } else {
-            initial
+            _ => initial,
         };
         self.hold(initial.value, &initial.ty);
         let function = self.lower_function_value(

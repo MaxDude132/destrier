@@ -1,0 +1,9 @@
+1
+scene #ffffff
+  clip 0,0 300x150
+    rectangle 0,0 300x150 fill #000000
+    group at 0,0
+      rectangle 0,0 300x40 fill #ffffff
+  rectangle 0,150 74.109x40 corners 6 fill #3b5bdb
+  text "Press" at 16,158 width 42.109 size 16 line height 1.5 color #ffffff
+

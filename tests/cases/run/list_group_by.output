@@ -1,0 +1,10 @@
+Map(0 -> [2], 1 -> [1, 3])
+1965: Help
+1968: Hey, Bold
+1971: Blue, Hey
+B: Blue, Bold
+H: Hey, Help, Hey
+0: Blue, Hey, Bold, Help, Hey
+5
+0
+50000

@@ -2429,6 +2429,7 @@ pub fn page_html(
         }
         None => default_title + &head.tags_html("    "),
     };
+    let tags = tags + &head.fonts_html(name, root, "    ");
     let view = ready.map_or("", |ready| ready.view);
     format!(
         r#"<!DOCTYPE html>
@@ -2737,8 +2738,8 @@ fn web_runtime(compiler: &str, folder: &Path, parts: WebParts) -> Result<PathBuf
     compiled_runtime(compiler, &flags, &source, folder, false)
 }
 
-/// The files beside a page's `<name>.wasm`: its script and HTML (and
-/// `404.html` when the page has routes).
+/// The files beside a page's `<name>.wasm`: its script, its fonts and its
+/// HTML (and `404.html` when the page has routes).
 pub fn write_page_files(
     folder: &Path,
     name: &str,
@@ -2746,20 +2747,29 @@ pub fn write_page_files(
     head: &crate::head::PageHead,
     routes: bool,
 ) -> Result<(), BuildError> {
-    let write = |file: &str, text: &str| {
-        std::fs::write(folder.join(file), text).map_err(|error| {
+    let write = |file: &str, bytes: &[u8]| {
+        std::fs::write(folder.join(file), bytes).map_err(|error| {
             BuildError::Tool(format!(
                 "cannot write `{}`: {error}",
                 folder.join(file).display()
             ))
         })
     };
-    write("destrier.js", page_script())?;
-    write("index.html", &page_html(name, reload, head, "./", None))?;
+    for (index, font) in head.fonts.iter().enumerate() {
+        write(&font.file(name, index), &font.bytes)?;
+    }
+    write("destrier.js", page_script().as_ref())?;
+    write(
+        "index.html",
+        page_html(name, reload, head, "./", None).as_bytes(),
+    )?;
     if routes {
         // Static hosts (GitHub Pages and others) answer a path they have no
         // file for with 404.html: the page, which shows the route's view.
-        write("404.html", &page_html(name, reload, head, "/", None))?;
+        write(
+            "404.html",
+            page_html(name, reload, head, "/", None).as_bytes(),
+        )?;
     }
     Ok(())
 }

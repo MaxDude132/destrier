@@ -178,7 +178,7 @@ fn build(
             .files
             .push(SourceFile::new(file.name.clone(), file.text.clone()).at(file.base + offset));
     }
-    let page_head = head::read(&program);
+    let page_head = head::read(&program, &sources);
     let (mut checked, diagnostics) = json::check(&mut program, &mut sources);
     if !diagnostics.is_empty() {
         return Err(render_all(&diagnostics, &sources));

@@ -1,0 +1,118 @@
+// Issue #410: a list, a map or a set held in an object or a pair is added to
+// in place when the object is held once and the field is not read again. The
+// objects around it, and the reads that come later, see what they always saw.
+class Made {
+    items: List<Int>
+    count: Int
+}
+
+class Basket {
+    names: List<String>
+    prices: Map<String, Int>
+    seen: Set<String>
+    total: Int
+
+    fun add(name: String, price: Int) -> Basket {
+        Basket(
+            names = self.names.append(name),
+            prices = self.prices.with(name, (self.prices.get(name) ?? 0) + price),
+            seen = self.seen.with(name),
+            total = self.total + price,
+        )
+    }
+
+    fun first_name() -> String { self.names.first() ?? "none" }
+}
+
+fun grown(so_far: Made, number: Int) -> Made {
+    so_far.with(items = so_far.items.append(number), count = so_far.count + 1)
+}
+
+fun kept(so_far: Made, number: Int) -> List<Int> {
+    longer = so_far.items.append(number)
+    longer.append(so_far.items.length()).append(so_far.count)
+}
+
+fun told(so_far: Made, number: Int) -> Pair<Made, Int> {
+    Made(so_far.items.append(number), so_far.count) -> so_far.items.length()
+}
+
+fun whole(so_far: Made, number: Int) -> Pair<List<Int>, Made> {
+    so_far.items.append(number) -> so_far
+}
+
+fun later(basket: Basket) -> Pair<Int, () -> String> {
+    more = basket.names.append("late").length()
+    more -> basket.first_name
+}
+
+fun chosen(so_far: Made, number: Int) -> Made {
+    if number % 2 == 0 {
+        Made(so_far.items + [number], so_far.count + 1)
+    } else {
+        so_far
+    }
+}
+
+fun halves(so_far: Pair<List<Int>, List<Int>>, number: Int) -> Pair<List<Int>, List<Int>> {
+    if number % 2 == 0 {
+        so_far.first.append(number) -> so_far.second
+    } else {
+        so_far.first -> so_far.second.append(number)
+    }
+}
+
+fun counted(so_far: Pair<Map<Int, Int>, Int>, number: Int) -> Pair<Map<Int, Int>, Int> {
+    key = number % 3
+    so_far.first.with(key, (so_far.first.get(key) ?? 0) + 1).without(7) -> so_far.second + 1
+}
+
+fun held(so_far: Made, number: Int) -> Made {
+    fun more(extra: Int) -> Int { extra + so_far.items.length() }
+    Made(so_far.items.append([number].map(more).sum()), so_far.count)
+}
+
+fun quick(size: Int) -> String {
+    // Copying the list at each step took minutes at this size.
+    nothing: List<Int> = []
+    made = (0..size).fold(Made(nothing, 0), grown)
+    pair = (0..size).fold(nothing -> nothing, halves)
+    "{made.items.length()} {pair.first.length() + pair.second.length()}"
+}
+
+fun main() {
+    print(quick(400000))
+    nothing: List<Int> = []
+    empty = Made(nothing, 0)
+    start = Made([1, 2, 3], 3)
+    one = grown(start, 4)
+    print("{start.items} {start.count} {one.items} {one.count}")
+    print((0..6).fold(empty, grown).items)
+    print("{empty.items}")
+    print(kept(start, 9))
+    print(kept(Made([1], 5), 9))
+    pair = told(Made([1, 2], 5), 9)
+    print("{pair.first.items} {pair.second}")
+    both = whole(Made([1, 2], 5), 9)
+    print("{both.first} {both.second.items}")
+    print((0..9).fold(start, chosen).items)
+    print("{start.items}")
+    split = (0..9).fold(nothing -> nothing, halves)
+    print("{split.first} {split.second}")
+    counts: Map<Int, Int> = Map()
+    print((0..10).fold(counts -> 0, counted))
+    print((0..4).fold(empty, held).items)
+    no_names: List<String> = []
+    no_prices: Map<String, Int> = Map()
+    fun buy(basket: Basket, number: Int) -> Basket { basket.add("item{number % 3}", number) }
+    basket = (0..7).fold(Basket(no_names, no_prices, no_names.to_set(), 0), buy)
+    print("{basket.names} {basket.prices} {basket.seen} {basket.total}")
+    more = basket.add("last", 1)
+    print(
+        "{basket.names.length()} {more.names.length()} {basket.prices.length()} {more.prices.length()}",
+    )
+    after = later(more)
+    name = after.second
+    print("{after.first} {name()}")
+}
+main()

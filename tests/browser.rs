@@ -1063,6 +1063,132 @@ fn a_page_sets_its_head() {
 }
 
 #[test]
+fn a_page_has_its_icon_and_fonts_from_the_first_paint() {
+    // Issue #405: `asset` in the head, and the fonts of the theme in it.
+    if !tools() {
+        return;
+    }
+    let work = work("head-files");
+    let font = root().join("runtime/fonts/DejaVuSans-subset.ttf");
+    std::fs::create_dir_all(work.join("fonts")).unwrap();
+    copy(&font, &work.join("fonts/brand.ttf"));
+    std::fs::write(work.join("icon.png"), b"\x89PNG").unwrap();
+    std::fs::write(
+        work.join("page.dst"),
+        r#"from ui import App, Ui, Step, Theme, Font, Head, text, icon
+from graphics import asset
+
+favicon = "data:image/png;base64,{asset("icon.png").to_base64()}"
+
+fun branded(late: String) -> Theme {
+    Theme(
+        font = "Brand",
+        fonts = [
+            Font("Brand", asset("fonts/brand.ttf"), weight = 700, italic = true),
+            Font(late, asset("fonts/brand.ttf")),
+        ],
+    )
+}
+
+@app.route("/")
+fun home(state: Int) -> Ui<Int> {
+    text("home")
+}
+
+@app.route("/about/us")
+fun about(state: Int) -> Ui<Int> {
+    text("about")
+}
+
+fun view(state: Int) -> Ui<Int> {
+    text("hi")
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(message)
+}
+
+app = App(0, view, update, theme = branded("Late"), head = Head(title = "x", tags = [icon(favicon)]))
+app.start()
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "page.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let out = work.join("page-web");
+    assert_eq!(
+        std::fs::read(out.join("page-font-1.ttf")).unwrap(),
+        std::fs::read(&font).unwrap()
+    );
+    // A font whose name only the program knows is loaded as it runs.
+    assert!(!out.join("page-font-2.ttf").exists());
+    for (file, root) in [
+        ("index.html", "./"),
+        ("about/us/index.html", "../../"),
+        ("404.html", "/"),
+    ] {
+        let html = std::fs::read_to_string(out.join(file)).unwrap();
+        for expected in [
+            "<link rel=\"icon\" href=\"data:image/png;base64,iVBORw==\">".to_string(),
+            format!(
+                "<link rel=\"preload\" href=\"{root}page-font-1.ttf\" as=\"font\" type=\"font/ttf\" crossorigin>"
+            ),
+            format!(
+                "@font-face{{font-family:\"Brand\";src:url(\"{root}page-font-1.ttf\");font-weight:700;font-style:italic;font-display:block}}</style>\n  </head>"
+            ),
+        ] {
+            assert!(html.contains(&expected), "no {expected} in {file}:\n{html}");
+        }
+    }
+}
+
+#[test]
+fn a_line_break_in_the_address_stays_in_its_part() {
+    // Issue #402: it ended the address, and the rest became the origin.
+    if !tools() {
+        return;
+    }
+    let work = work("address-lines");
+    std::fs::write(
+        work.join("page.dst"),
+        r#"from ui import App, Location, Step, Ui, text
+
+enum Msg {
+    Opened { place: Location }
+}
+
+fun update(at: Location, message: Msg) -> Step<Location, Msg> {
+    match message {
+        Msg.Opened { place } => Step(place)
+    }
+}
+
+fun view(at: Location) -> Ui<Msg> {
+    song = (at.query.get("song") ?? "none").replace("\n", "|").replace("\r", "/")
+    text("{song}, {at.query.get("last") ?? "none"}, {at.fragment.replace("\n", "|")}, {at.origin}")
+}
+
+App(Location("/"), view, update, opened = Msg.Opened).start()
+"#,
+    )
+    .unwrap();
+    let shown = page_at(
+        &work,
+        "page.dst",
+        "[]",
+        "/?song=one%0Atwo%0D&last=yes#a%0Ab",
+    );
+    assert!(
+        shown[0].contains(">one|two/, yes, a|b, http://localhost:8000<"),
+        "{shown:?}"
+    );
+}
+
+#[test]
 fn a_page_without_a_head_gets_the_default_one() {
     if !tools() {
         return;

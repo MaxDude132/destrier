@@ -1,0 +1,35 @@
+error: the keys of `.group_by` must be `Int`, `Float`, `String`, `Bool`, a class with `equals` and `compare`, or a pair or a list of these, not `Int?`
+ --> check/errors/list_group_by_zip.dst:4:20
+  |
+4 | print([1].group_by(half))
+  |                    ^^^^ cannot be a key
+  = help: use a field of it as the key, such as an id or a name
+
+error: `.group_by` needs a function, but this is `Int`
+ --> check/errors/list_group_by_zip.dst:5:20
+  |
+5 | print([1].group_by(3))
+  |                    ^ not callable
+  = help: pass a named function like `fun key(item: Int) -> K`, with a `K` that can be the key of a map
+
+error: `.group_by` cannot use `(String) -> Int` here
+ --> check/errors/list_group_by_zip.dst:6:20
+  |
+6 | print([1].group_by(length))
+  |                    ^^^^^^ incompatible function
+  = help: the function should look like `fun key(item: Int) -> K`, with a `K` that can be the key of a map
+
+error: `.zip` needs a list or a generator, but this is `Int`
+ --> check/errors/list_group_by_zip.dst:7:15
+  |
+7 | print([1].zip(3))
+  |               ^ not a list
+  = help: `.zip` pairs the items at the same positions: `names.zip(ages)`
+
+error: `.zip` is missing argument `other`
+ --> check/errors/list_group_by_zip.dst:8:7
+  |
+8 | print([1].zip())
+  |       ^^^^^^^^^ incomplete call
+
+5 errors found in check/errors/list_group_by_zip.dst

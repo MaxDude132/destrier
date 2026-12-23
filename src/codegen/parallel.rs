@@ -856,6 +856,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ExpressionKind::Name(name) => {
                 self.lookup(name).is_none() && self.pure_functions.contains(name)
             }
+            // A function written inside another, with the bindings it reads:
+            // they never change, so any thread may read them.
+            ExpressionKind::Partial { function, .. } => self.pure_functions.contains(function),
             ExpressionKind::Field { object, field } => {
                 match self.checked.expression_types.get(&object.span) {
                     Some(crate::types::Type::Class(class)) => {

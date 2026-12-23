@@ -2633,7 +2633,8 @@ impl<'a> Analyzer<'a> {
                     | "sorted_by"
                     | "sorted_by_descending"
                     | "minimum_by"
-                    | "maximum_by",
+                    | "maximum_by"
+                    | "group_by",
                 ) => {
                     if let Some(function) = argument_values.last() {
                         value
@@ -2644,7 +2645,17 @@ impl<'a> Analyzer<'a> {
                         value.value = self.with_type(receiver.element(), call);
                     } else if method.starts_with("sorted_by") {
                         value.value = list_of(receiver.element());
+                    } else if method == "group_by" {
+                        value.value = self.unknown(call);
                     }
+                }
+                // Generators are read here, so what they do happens now.
+                (Some(Type::List(_) | Type::Generator(_)), "zip") => {
+                    value.effects.extend(receiver.deferred);
+                    if let Some(other) = argument_values.first() {
+                        value.effects.extend(other.deferred.clone());
+                    }
+                    value.value = self.unknown(call);
                 }
                 (Some(Type::List(element)), "contains" | "index_of") => {
                     // Items are compared with their `equals` method.
@@ -3801,12 +3812,20 @@ impl Printer<'_> {
     }
 
     fn line(&self, span: Span) -> usize {
+        let span = crate::items::source_of(span);
         self.source.file(span.start).line_column(span.start).0
+    }
+
+    /// What the file holds at `span`, or at the code it stands for when the
+    /// compiler wrote it. Nothing when it is not in any file.
+    fn written(&self, span: Span) -> &str {
+        let span = crate::items::source_of(span);
+        self.source.file(span.start).get(span).unwrap_or("…")
     }
 
     /// The statement's first line, with ` …` when it goes on.
     fn text(&self, span: Span) -> String {
-        let text = self.source.file(span.start).slice(span);
+        let text = self.written(span);
         match text.split_once('\n') {
             Some((first, _)) => format!("{} …", without_comment(first).trim_end()),
             None => text.to_string(),
@@ -3820,7 +3839,7 @@ impl Printer<'_> {
             Label::Else => "else".to_string(),
             Label::WhenPresent => "when present".to_string(),
             Label::Otherwise => "otherwise".to_string(),
-            Label::Arm(span) => format!("arm {}", self.source.file(span.start).slice(span)),
+            Label::Arm(span) => format!("arm {}", self.written(span)),
             Label::Body => "body".to_string(),
             Label::LazyBody => "body, run when consumed".to_string(),
             Label::Block => "block".to_string(),

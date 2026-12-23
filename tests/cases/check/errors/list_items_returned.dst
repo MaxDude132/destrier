@@ -1,0 +1,6 @@
+class Dog { name: String }
+class Price { cents: Int }
+fun dogs() -> List<Dog> { [Dog("a"), Price(3)] }
+fun returned(x: Bool) -> List<Dog> { if x { return [Dog("a"), Price(3)] }
+ [] }
+found: List<Dog> = [Dog("a"), Price(3)]

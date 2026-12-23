@@ -367,7 +367,7 @@ fn build_from(
     // Read as written (checking adds default arguments), but reported once
     // the program is known to be well typed, so that a mistake in the head
     // is reported as a type error first.
-    let head = head::read(&program);
+    let head = head::read(&program, &sources);
     let (mut checked, diagnostics) = json::check(&mut program, &mut sources);
     if !diagnostics.is_empty() {
         return Err(render_all(&diagnostics, &sources));
@@ -949,8 +949,8 @@ fn server_paths(program: &crate::syntax::Program, app: &str) -> Vec<String> {
 }
 
 /// Builds each frontend and gives the files a server serves from memory:
-/// `/` and `/index.html`, `/destrier.js` and `/<name>.wasm`, each of the
-/// page's `paths` as rendered when built, and, for rendering a page per
+/// `/` and `/index.html`, `/destrier.js`, `/<name>.wasm` and its fonts, each
+/// of the page's `paths` as rendered when built, and, for rendering a page per
 /// request, its renderer (`!renderer`), the page with room for that HTML
 /// (`!page`: \x01 for the head, \x02 for the view) and its default head
 /// (`!title`), and the paths of its routes, one per line (`!routes`), at
@@ -980,6 +980,12 @@ pub fn embedded_files(
                 format!("error: cannot read the built frontend's `{file}`: {error}\n")
             })?;
             files.push((served, bytes));
+        }
+        for (index, font) in built.head.fonts.iter().enumerate() {
+            files.push((
+                format!("/{}", font.file(&built.name, index)),
+                font.bytes.clone(),
+            ));
         }
         if !built.paths.is_empty() {
             files.push(("!routes".to_string(), built.paths.join("\n").into_bytes()));

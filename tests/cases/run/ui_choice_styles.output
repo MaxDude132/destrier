@@ -1,0 +1,33 @@
+scene #ffffff
+  text "Mood" at 0,0 width 65.309 size 24 line height 1.5 color #aa5500
+  rectangle 0,40 79.008x46 corners 999 fill #2266cc stroke #112233 3
+  text "Calm" at 19,51 width 41.008 size 16 line height 1.5 color #ffffff
+  rectangle 87.008,40 81.289x42 corners 999 fill #cc2222 stroke #d0d4dc 1
+  text "Angry" at 104.008,49 width 47.289 size 16 line height 1.5 color #1d2030
+  rectangle 176.297,40 72.484x42 corners 999 fill #ffffff stroke #d0d4dc 1
+  text "Plain" at 193.297,49 width 38.484 size 16 line height 1.5 color #1d2030
+  text "Again" at 0,86 width 56.865 size 20 line height 1.5 color #5c6370
+  circle 9,132 radius 9 fill #ffffff stroke #3b5bdb 1.5
+  circle 9,132 radius 4.5 fill #3b5bdb
+  text "Calm" at 26,120 width 41.008 size 16 line height 1.5 color #1d2030
+  circle 9,160 radius 9 fill #ffffff stroke #5c6370 1.5
+  text "Angry" at 26,148 width 47.289 size 16 line height 1.5 color #1d2030
+
+scene #ffffff
+  text "Mood" at 0,0 width 65.309 size 24 line height 1.5 color #aa5500
+  rectangle 0,40 75.008x42 corners 999 fill #2266cc stroke #d0d4dc 1
+  text "Calm" at 17,49 width 41.008 size 16 line height 1.5 color #ffffff
+  rectangle 83.008,40 85.289x46 corners 999 fill #cc2222 stroke #112233 3
+  text "Angry" at 102.008,51 width 47.289 size 16 line height 1.5 color #ffffff
+  rectangle 176.297,40 72.484x42 corners 999 fill #ffffff stroke #d0d4dc 1
+  text "Plain" at 193.297,49 width 38.484 size 16 line height 1.5 color #1d2030
+  text "Again" at 0,86 width 56.865 size 20 line height 1.5 color #5c6370
+  circle 9,132 radius 9 fill #ffffff stroke #5c6370 1.5
+  text "Calm" at 26,120 width 41.008 size 16 line height 1.5 color #1d2030
+  circle 9,160 radius 9 fill #ffffff stroke #3b5bdb 1.5
+  circle 9,160 radius 4.5 fill #3b5bdb
+  text "Angry" at 26,148 width 47.289 size 16 line height 1.5 color #1d2030
+
+.s409a8dd8c893{color:#aa5500;font-size:24px;}
+.s38c519a25977{background:#2266cc;color:#ffffff;border:3px solid #112233;border-radius:999px;}
+</style><div class="ui-column"><fieldset class="ui-choice ui-picks"><legend class="ui-field-label s409a8dd8c893">Mood</legend><label class="ui-pick s38c519a25977"><input type="radio" class="ui-radio" name="c91adff83b519" value="Calm" checked><span>Calm</span></label><label class="ui-pick sbd4c56f400c7"><input type="radio" class="ui-radio" name="c91adff83b519" value="Angry"><span>Angry</span></label><label class="ui-pick s831b4d982c53"><input type="radio" class="ui-radio" name="c91adff83b519" value="Plain"><span>Plain</span></label></fieldset><fieldset class="ui-choice"><legend class="ui-field-label s681f7e6d1fdc">Again</legend><label class="ui-option"><input type="radio" class="ui-radio" name="c6f4d32a0618d" value="Calm" checked><span>Calm</span></label><label class="ui-option"><input type="radio" class="ui-radio" name="c6f4d32a0618d" value="Angry"><span>Angry</span></label></fieldset></div></div>

@@ -1088,6 +1088,7 @@ impl Parser {
             return Ok(parameters);
         }
         let open = self.advance().span;
+        self.skip_newlines();
         loop {
             let name = self.identifier("a type parameter name")?;
             let bound = if self.eat(&TokenKind::Colon) {
@@ -1096,7 +1097,7 @@ impl Parser {
                 None
             };
             parameters.push(TypeParameterDeclaration { name, bound });
-            if !self.eat(&TokenKind::Comma) {
+            if !self.another_in_angles() {
                 break;
             }
         }
@@ -1106,6 +1107,17 @@ impl Parser {
             "`>` to close the type parameters",
         )?;
         Ok(parameters)
+    }
+
+    /// After an item between `<` and `>`: whether another one follows. They
+    /// may be written over several lines, with a comma after the last one.
+    fn another_in_angles(&mut self) -> bool {
+        self.skip_newlines();
+        if !self.eat(&TokenKind::Comma) {
+            return false;
+        }
+        self.skip_newlines();
+        !self.at(&TokenKind::Greater)
     }
 
     /// `Name` or `Enum.Variant`, as one identifier.
@@ -2029,9 +2041,10 @@ impl Parser {
                 let mut arguments = Vec::new();
                 if self.at(&TokenKind::Less) {
                     let open = self.advance().span;
+                    self.skip_newlines();
                     loop {
                         arguments.push(self.type_expression()?);
-                        if !self.eat(&TokenKind::Comma) {
+                        if !self.another_in_angles() {
                             break;
                         }
                     }
@@ -2742,9 +2755,9 @@ impl Parser {
         let diagnostics = self.diagnostics.len();
         let mut parse = || -> Option<Vec<TypeExpression>> {
             self.advance();
+            self.skip_newlines();
             let mut types = vec![self.type_expression().ok()?];
-            while self.at(&TokenKind::Comma) {
-                self.advance();
+            while self.another_in_angles() {
                 types.push(self.type_expression().ok()?);
             }
             if !self.at(&TokenKind::Greater) {

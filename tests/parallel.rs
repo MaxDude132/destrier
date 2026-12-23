@@ -337,6 +337,14 @@ fn mapping_a_pure_function_computes_items_at_once() {
 }
 
 #[test]
+fn mapping_a_nested_function_computes_items_at_once() {
+    let result = eventually("mapped_list_nested", 4, |run| {
+        statistic(&run.stderr, "peak busy threads") >= 2
+    });
+    assert_eq!(result.stdout, "2056916\n");
+}
+
+#[test]
 fn items_that_only_read_a_table_are_never_compared() {
     let (work, executable) = overlap_program("table_reads");
     let result = run(&executable, &work, 4, true);

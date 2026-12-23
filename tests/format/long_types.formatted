@@ -1,0 +1,12 @@
+class Box {
+    items: Map<
+        String,
+        List<Map<String, List<Pair<String, Int>>>>,
+        List<Map<String, List<Pair<String, Int>>>>,
+    >
+    short: Map<String, List<Int>>
+}
+fun made(
+    empty: Map<String, List<Map<String, List<Pair<String, Int>>>>>,
+    second: Map<String, List<Int>>,
+) -> Map<String, List<Map<String, List<Pair<String, Int>>>>> { empty }

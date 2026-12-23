@@ -1315,9 +1315,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 } else {
                     "destrier_list_append_all"
                 };
+                self.give_up_field(&consumed)?;
                 let joined = self.call_runtime_value(function, &[left_list, right_list])?;
                 match consumed {
-                    Some(Consumable::Temporary) => left_taken = true,
+                    Some(Consumable::Temporary | Consumable::Field(..)) => left_taken = true,
                     Some(Consumable::Binding(name)) => self.consume_local(&name),
                     None => {}
                 }

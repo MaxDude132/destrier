@@ -1,0 +1,25 @@
+// A drawing fitted to its place, in a view that any app can use.
+from graphics import Scene, Size, rectangle, scene
+from ui import Ui, App, Step, fitted_drawing, column, button
+
+fun strip<M>(on_press: M) -> Ui<M> {
+    fun shapes(size: Size) -> Scene<M> {
+        scene { rectangle(width = size.width, height = 40.0) }
+    }
+    column {
+        fitted_drawing(shapes)
+        button("Press", on_click = on_press)
+    }
+}
+
+fun view(count: Int) -> Ui<Int> {
+    strip(count + 1)
+}
+
+fun update(count: Int, message: Int) -> Step<Int, Int> {
+    Step(message)
+}
+
+app = App(0, view, update)
+print(app.test().click("Press").state)
+print(app.test().window(300.0, 240.0).text())

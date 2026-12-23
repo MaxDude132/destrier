@@ -23,7 +23,8 @@
 //! - The function gives the parameter's reference to the runtime to reuse
 //!   the value in place (`items.append(item)` or `"{text},"` reading
 //!   `items` or `text` for the last time, see reuse.rs). That needs the
-//!   only reference, which a lender still holds.
+//!   only reference, which a lender still holds. The same goes for a field
+//!   of the parameter read for the last time (`made.items.append(item)`).
 //! - A call in tail position passes something other than a borrowed
 //!   parameter of its own, or a constant, for the parameter. The caller
 //!   would have to release that value after the call, so the call could not
@@ -64,6 +65,8 @@ pub fn infer(
     callables: &[(Callable, &Function)],
     function_names: &HashMap<String, usize>,
     class_names: &HashMap<String, usize>,
+    methods: &super::reuse::Methods,
+    is_list_field: &dyn Fn(&Expression) -> bool,
 ) -> Borrowing {
     let parameters: HashMap<Callable, Vec<String>> = callables
         .iter()
@@ -77,14 +80,14 @@ pub fn infer(
     // Parameters a method reuses in place.
     for (callable, function) in callables {
         let mut last = HashSet::default();
-        super::reuse::last_uses(&function.body, &mut last);
+        super::reuse::last_uses(&function.body, methods, &mut last);
         let names = &parameters[callable];
         visit_block(&function.body, &mut |expression| {
             if let ExpressionKind::Call { callee, .. } = &expression.kind
                 && let ExpressionKind::Field { object, field } = &callee.kind
                 && REUSING_METHODS.contains(&field.name.as_str())
                 && last.contains(&object.span)
-                && let Some(name) = name_of(object)
+                && let Some(name) = holder_of(object)
                 && let Some(index) = names.iter().position(|other| other == name)
             {
                 borrowing.get_mut(callable).expect("callable")[index] = false;
@@ -97,9 +100,12 @@ pub fn infer(
                 ..
             } = &expression.kind
                 && last.contains(&left.span)
-                && let Some(name) = name_of(left)
+                && let Some(name) = holder_of(left)
                 && let Some(index) = names.iter().position(|other| other == name)
-                && is_list(&function.parameters[index])
+                && match &left.kind {
+                    ExpressionKind::Field { .. } => is_list_field(left),
+                    _ => is_list(&function.parameters[index]),
+                }
             {
                 borrowing.get_mut(callable).expect("callable")[index] = false;
             }
@@ -219,6 +225,14 @@ fn name_of(expression: &Expression) -> Option<&str> {
         ExpressionKind::Name(name) => Some(name),
         ExpressionKind::SelfValue => Some("self"),
         _ => None,
+    }
+}
+
+/// The binding a value is held by: `items`, or `made` for `made.items`.
+fn holder_of(expression: &Expression) -> Option<&str> {
+    match super::reuse::binding_field(expression) {
+        Some((name, _)) => Some(name),
+        None => name_of(expression),
     }
 }
 

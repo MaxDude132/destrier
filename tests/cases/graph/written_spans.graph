@@ -1,0 +1,73 @@
+fun packed
+  effects: effects of <bytes>.get, effects of <bytes>.length
+  9: Packed(name = name, bytes = bytes, sum = checksum(bytes))
+     effects: effects of <bytes>.get, effects of <bytes>.length
+
+fun zip_file
+  effects: effects of <files[].bytes>.length
+  26: list = Bytes.join(files.with_index().map(listed))
+  27: Bytes.join( …
+      effects: effects of <files[].bytes>.length
+      body, run when consumed:
+        28: { for piece in entry(file) { piece } }
+            effects: effects of <files[].bytes>.length
+
+fun zip_file.size
+  effects: effects of <file.bytes>.length
+  12: 30 + file.name.to_bytes().length() + file.bytes.length()
+      effects: effects of <file.bytes>.length
+
+fun zip_file.entry
+  effects: effects of <file.bytes>.length
+  14: [ …
+      effects: effects of <file.bytes>.length
+
+fun zip_file.start_of
+  effects: any target
+  18: files.take(index).map(size).sum()
+      effects: any target
+
+fun zip_file.listed
+  effects: none
+  20: file = numbered.second
+      when called or consumed: effects of <numbered.second>
+  21: Bytes.join( …
+
+fun version
+  effects: none
+  33: 10
+
+fun about
+  effects: effects of <file.bytes>.length
+  35: Bytes.join( …
+      effects: effects of <file.bytes>.length
+
+fun number
+  effects: none
+  42: Bytes.from_int_little(value, size) ?? panic("{value} does not fit in {size} bytes")
+      may leave early
+
+fun checksum
+  effects: effects of <bytes>.get, effects of <bytes>.length
+  49: remainders = (0..256).map(remainder).to_list()
+  54: (0..bytes.length()).fold(0xffffffff, add) ^ 0xffffffff
+      effects: effects of <bytes>.get, effects of <bytes>.length
+      after: 49 (remainders)
+
+fun checksum.divided
+  effects: none
+  46: if left & 1 == 1 { left >> 1 ^ 0xedb88320 } else { left >> 1 }
+
+fun checksum.remainder
+  effects: none
+  48: (0..8).fold(value, divided)
+
+fun checksum.add
+  effects: effects of <bytes>.get
+  51: byte = bytes.get(index) ?? 0
+      effects: effects of <bytes>.get
+  52: left >> 8 ^ (remainders.get((left ^ byte) & 0xff) ?? 0)
+      after: 51 (byte)
+
+top level
+  effects: none

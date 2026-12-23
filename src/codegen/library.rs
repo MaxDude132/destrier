@@ -46,6 +46,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let element = (**element).clone();
                 Some(self.list_to_collection(receiver.value, &element, name, span)?)
             }
+            (CType::Generator(_), "zip") => Some(self.zip(receiver, arguments, span)?),
             (CType::List(element), _) => {
                 let element = (**element).clone();
                 self.list_method(receiver, &element, name, arguments, span)?
@@ -821,6 +822,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 } else {
                     "destrier_list_append"
                 };
+                self.give_up_field(&consumed)?;
                 let value = self.call_runtime_value(function, &[list, slot.into()])?;
                 self.receiver_taken(consumed);
                 Value {
@@ -847,6 +849,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 } else {
                     "destrier_list_append_all"
                 };
+                self.give_up_field(&consumed)?;
                 let joined = self.call_runtime_value(function, &[list, other])?;
                 self.receiver_taken(consumed);
                 self.release(other, &list_type)?;
@@ -1069,6 +1072,35 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: list_type,
                 }
             }
+            "group_by" => {
+                let Some(function) = self.test_function(element, arguments, span)? else {
+                    return Ok(Some(self.never_value()));
+                };
+                let CType::Function(function_type) = function.ty.clone() else {
+                    return Err(CodegenError::new(
+                        "internal error: a key is a function",
+                        span,
+                    ));
+                };
+                let key = function_type.return_type.clone();
+                let adapter = self.adapter(&function_type)?;
+                let empty = self.new_map(&key, Some(&list_type), span)?;
+                let grouped = self.call_runtime_value(
+                    "destrier_list_group_by",
+                    &[
+                        list,
+                        function.value,
+                        adapter.as_global_value().as_pointer_value().into(),
+                        empty,
+                    ],
+                )?;
+                self.release(function.value, &function.ty)?;
+                Value {
+                    value: grouped,
+                    ty: CType::Map(Rc::new(key), Rc::new(list_type)),
+                }
+            }
+            "zip" => return self.zip(receiver, arguments, span).map(Some),
             "with_index" => {
                 let checked = self.checked.expression_types.get(&span).cloned();
                 let ty = checked.as_ref().and_then(|ty| self.concretize(ty));
@@ -1219,6 +1251,52 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             _ => return Ok(None),
         };
         Ok(Some(value))
+    }
+
+    /// `first.zip(second)`, each a list or a generator: a list of pairs.
+    pub(super) fn zip(
+        &mut self,
+        receiver: &Value<'ctx>,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let Some(values) =
+            self.evaluate_arguments(&["other".to_string()], &[None], arguments, span)?
+        else {
+            return Ok(self.never_value());
+        };
+        let other = values[0].clone();
+        let checked = self.checked.expression_types.get(&span).cloned();
+        let ty = checked.as_ref().and_then(|ty| self.concretize(ty));
+        let Some(CType::List(pair)) = ty else {
+            return Err(CodegenError::new(
+                "code generation cannot pick concrete types for these pairs",
+                span,
+            ));
+        };
+        let CType::Class(instance) = *pair else {
+            return Err(CodegenError::new("internal error: zip gives pairs", span));
+        };
+        let info = self.type_info(&CType::Class(instance))?;
+        let builder = self.pair_builder(instance)?;
+        let lazy =
+            |this: &Self, value: &Value<'ctx>| this.flag(matches!(value.ty, CType::Generator(_)));
+        let zipped = self.call_runtime_value(
+            "destrier_zip",
+            &[
+                receiver.value,
+                lazy(self, receiver),
+                other.value,
+                lazy(self, &other),
+                info.into(),
+                builder.as_global_value().as_pointer_value().into(),
+            ],
+        )?;
+        self.discard(other)?;
+        Ok(Value {
+            value: zipped,
+            ty: CType::List(pair),
+        })
     }
 
     /// `any`, `all`, `find` and `count` of a generator, which stop as soon as
@@ -2299,6 +2377,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let Some(values) = values? else {
                     return Ok(Some(self.never_value()));
                 };
+                self.give_up_field(&consumed)?;
                 let result = self.map_with(
                     map,
                     consumed.is_some(),
@@ -2321,6 +2400,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     return Ok(Some(self.never_value()));
                 };
                 let take = consumed.is_some();
+                self.give_up_field(&consumed)?;
                 let result = self.collection_without(
                     map,
                     take,
@@ -2417,6 +2497,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     return Ok(Some(self.never_value()));
                 };
                 let take = consumed.is_some();
+                self.give_up_field(&consumed)?;
                 let value = self.map_with(set, take, values[0].clone(), item_type, None, span)?;
                 self.receiver_taken(consumed);
                 Value {
@@ -2432,6 +2513,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     return Ok(Some(self.never_value()));
                 };
                 let take = consumed.is_some();
+                self.give_up_field(&consumed)?;
                 let result = self.collection_without(
                     set,
                     take,

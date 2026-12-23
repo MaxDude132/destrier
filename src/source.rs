@@ -142,6 +142,13 @@ impl SourceFile {
         self.line_starts.len()
     }
 
+    /// The text of `span`, or `None` when it is not within this file.
+    pub fn get(&self, span: Span) -> Option<&str> {
+        let start = span.start.checked_sub(self.base)?;
+        let end = span.end.checked_sub(self.base)?;
+        self.text.get(start..end)
+    }
+
     pub fn slice(&self, span: Span) -> &str {
         &self.text[span.start - self.base..span.end - self.base]
     }
