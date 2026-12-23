@@ -18786,6 +18786,8 @@ int32_t destrier_main(void (*script)(void), int32_t argument_count, char **argum
     program_arguments = arguments;
     script_function = script;
 #ifdef DESTRIER_WINDOWS
+    // Before any other `atexit`: see win32.h.
+    atexit(destrier_win_leave);
     // Lines end in `\n` as written, as on other systems, not `\r\n`; and
     // text is UTF-8 on the console.
     _setmode(_fileno(stdout), 0x8000 /* _O_BINARY */);
