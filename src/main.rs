@@ -8,7 +8,9 @@ use std::process::ExitCode;
 
 mod bundle;
 mod dev;
+mod new_project;
 mod package_commands;
+mod repl;
 
 /// Rust's allocations go to mimalloc (built by build.rs), as do LLVM's on
 /// Linux, where it replaces malloc.
@@ -44,6 +46,8 @@ static ALLOCATOR: Mimalloc = Mimalloc;
 const USAGE: &str = "\
 Usage: dst <command> <file.dst>
        dst <command> --help
+       dst new [--template program|server|app] <folder>
+       dst repl
        dst run <file.dst> [arguments for the program]...
        dst build [--output <path>] <file.dst>
        dst migrations make [--name label] <file.dst>
@@ -64,10 +68,17 @@ Usage: dst <command> <file.dst>
        dst format [--check] <file.dst or folder>...
        dst fix <file.dst, file.md or folder>...
        dst test [file.dst or folder] [--match words] [--jobs n]
+       dst bench [file.dst or folder] [--match words] [--save file]
+                 [--compare file]
+       dst docs [--output <folder>] [file.dst or folder]
        dst lsp
        dst --version
 
 Commands:
+  new      Make a folder with a first program, its tests and its
+           destrier.toml: a command line program, or with --template a web
+           API with a database (server) or an app with widgets (app)
+  repl     Run what is typed at once, each value shown with its type
   check    Check the file's types and print what was inferred
   graph    Print each function's effects and dependency graph
   parse    Parse the file and print its syntax tree
@@ -116,6 +127,12 @@ Commands:
            in its own process, several at once; --match keeps the tests
            whose name or file contains the words, --jobs sets how many
            run at once (default: one per core)
+  bench    Run every function marked `@benchmark` again and again, one at a
+           time, and print how long a call takes; --save keeps the results
+           in a file, --compare tells what changed since those kept
+  docs     Write the documentation of the public declarations of a project,
+           from the comments above them, as a folder of pages (default:
+           docs-html)
   add      Add a package to the project's destrier.toml: a git repository
            (its newest version tag, or the version given) or a folder;
            --allow lets it use the console, files, network, database,
@@ -245,6 +262,46 @@ fn coverage_command(arguments: &[String]) -> ExitCode {
     }
     destrier::probes::set_mode(destrier::probes::Mode::Coverage);
     run_with(std::iter::once("run".to_string()).chain(rest).collect())
+}
+
+/// `dst docs [file.dst or folder] [--output folder]`
+fn write_docs(arguments: &[String]) -> ExitCode {
+    let mut path = None;
+    let mut output = "docs-html".to_string();
+    let mut rest = arguments.iter();
+    while let Some(argument) = rest.next() {
+        match argument.as_str() {
+            "--output" | "-o" => match rest.next() {
+                Some(folder) => output = folder.clone(),
+                None => {
+                    eprintln!("error: `{argument}` needs a folder");
+                    return ExitCode::from(2);
+                }
+            },
+            other if path.is_none() && !other.starts_with('-') => path = Some(other.to_string()),
+            other => {
+                eprintln!("error: unexpected `{other}`\n");
+                eprint!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+    let path = path.unwrap_or_else(|| ".".to_string());
+    let output = std::path::Path::new(&output);
+    match destrier::document::write(std::path::Path::new(&path), output) {
+        Ok(0) => {
+            println!("nothing to document: no file declares anything public");
+            ExitCode::SUCCESS
+        }
+        Ok(_) => {
+            println!("wrote {}", shown_path(&output.join("index.html")));
+            ExitCode::SUCCESS
+        }
+        Err(problem) => {
+            eprintln!("error: {problem}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Whether Ctrl-C (SIGINT) ended the program.
@@ -578,6 +635,15 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
     if arguments.first().is_some_and(|command| command == "dev") {
         return dev::run(&arguments[1..]);
     }
+    if arguments.first().is_some_and(|command| command == "new") {
+        return new_project::run(&arguments[1..]);
+    }
+    if arguments.first().is_some_and(|command| command == "repl") {
+        return repl::run();
+    }
+    if arguments.first().is_some_and(|command| command == "docs") {
+        return write_docs(&arguments[1..]);
+    }
     if arguments.first().is_some_and(|command| command == "bundle") {
         return bundle::run(&arguments[1..]);
     }
@@ -604,16 +670,22 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
     }
     // `dst test [path] [--match words] [--jobs n]`: the program written to
     // run the tests found, from the folder they are below.
-    let mut testing: Option<(destrier::testing::Found, usize)> = None;
+    let mut testing: Option<Testing> = None;
     let test_path: String;
-    if arguments.first().is_some_and(|command| command == "test") {
-        match test_options(&arguments[1..]) {
-            Ok((found, jobs)) => {
+    if let Some(command @ ("test" | "bench")) = arguments.first().map(String::as_str) {
+        let mark = if command == "test" {
+            "test"
+        } else {
+            "benchmark"
+        };
+        match test_options(mark, &arguments[1..]) {
+            Ok(asked) => {
+                let found = &asked.found;
                 for skipped in &found.skipped {
                     eprintln!("warning: {skipped}");
                 }
                 if found.tests.is_empty() {
-                    println!("no tests found (a test is a function marked `@test`)");
+                    println!("no {mark}s found (a {mark} is a function marked `@{mark}`)");
                     return ExitCode::SUCCESS;
                 }
                 test_path = found
@@ -621,7 +693,7 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
                     .join(destrier::testing::ENTRY)
                     .display()
                     .to_string();
-                testing = Some((found, jobs));
+                testing = Some(asked);
             }
             Err(code) => return code,
         }
@@ -629,7 +701,7 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
         test_path = String::new();
     }
     let (command, path) = match arguments.as_slice() {
-        _ if testing.is_some() => ("test", test_path.as_str()),
+        _ if testing.is_some() => (arguments[0].as_str(), test_path.as_str()),
         [flag] if flag == "--help" || flag == "-h" || flag == "help" => {
             print!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -665,14 +737,23 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
             | "openapi"
             | "admin-account"
             | "test"
+            | "bench"
     ) {
         eprintln!("error: unknown command `{command}`\n");
         eprint!("{USAGE}");
         return ExitCode::from(2);
     }
     let text = match &testing {
-        Some((found, _)) => Ok(destrier::testing::program_text(&found.tests)),
-        None => std::fs::read_to_string(path),
+        Some(asked) => Ok(destrier::testing::program_text(
+            &asked.found.tests,
+            asked.measured.is_some(),
+        )),
+        // What `dst repl` compiles is in a file of its own, but imports from
+        // the current folder.
+        None => match std::env::var_os("DESTRIER_SESSION") {
+            Some(session) => std::fs::read_to_string(session),
+            None => std::fs::read_to_string(path),
+        },
     };
     let text = match text {
         Ok(text) => text,
@@ -689,7 +770,7 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
     // the files it imports.
     let started = std::time::Instant::now();
     let loaded = match &testing {
-        Some((found, _)) => modules::load_tests(path, text, &found.root),
+        Some(asked) => modules::load_tests(path, text, &asked.found.root),
         None => modules::load(path, text),
     };
     let (mut program, mut source) = match loaded {
@@ -780,7 +861,7 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
     driver::timed("program: lifted", started);
     // What the program is made from, for the cache: its files as checked.
     // `migrate` and `admin-account` change it, and are not kept.
-    let key = matches!(command, "build" | "run" | "test").then(|| {
+    let key = matches!(command, "build" | "run" | "test" | "bench").then(|| {
         let mut parts: Vec<&[u8]> = vec![b"program", destrier::probes::mode_key()];
         let bases: Vec<[u8; 8]> = source
             .files
@@ -807,7 +888,7 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
         // Code generation needs the same graph.
         if matches!(
             command,
-            "build" | "run" | "test" | "migrate" | "admin-account"
+            "build" | "run" | "test" | "bench" | "migrate" | "admin-account"
         ) {
             graph::keep(&program, &checked, program_graph);
         }
@@ -932,8 +1013,21 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
             {
                 return report(error);
             }
-            if let Some((found, jobs)) = &testing {
-                return if destrier::testing::run(&executable, &found.tests, *jobs, &work.path) {
+            if let Some(asked) = &testing {
+                let tests = &asked.found.tests;
+                let passed = match &asked.measured {
+                    None => destrier::testing::run(&executable, tests, asked.jobs, &work.path),
+                    Some(options) => {
+                        match destrier::benchmarks::run(&executable, tests, options, &work.path) {
+                            Ok(ran) => ran,
+                            Err(problem) => {
+                                eprintln!("error: {problem}");
+                                false
+                            }
+                        }
+                    }
+                };
+                return if passed {
                     ExitCode::SUCCESS
                 } else {
                     ExitCode::FAILURE
@@ -1020,21 +1114,41 @@ fn pages_beside_program(
     })
 }
 
-/// The tests `dst test` runs and how many at once, from its arguments.
-fn test_options(arguments: &[String]) -> Result<(destrier::testing::Found, usize), ExitCode> {
+/// What `dst test` or `dst bench` was asked.
+struct Testing {
+    found: destrier::testing::Found,
+    /// How many tests run at once.
+    jobs: usize,
+    /// For `dst bench`.
+    measured: Option<destrier::benchmarks::Options>,
+}
+
+/// The functions `dst test` or `dst bench` runs, those marked `mark`, and
+/// how, from its arguments.
+fn test_options(mark: &str, arguments: &[String]) -> Result<Testing, ExitCode> {
+    let mut measured = (mark == "benchmark").then(destrier::benchmarks::Options::default);
     let mut path = None;
     let mut filter = None;
     let mut jobs = std::thread::available_parallelism().map_or(4, |count| count.get());
     let mut rest = arguments.iter();
     while let Some(argument) = rest.next() {
         match argument.as_str() {
-            "--match" | "--jobs" => {
+            "--match" | "--jobs" | "--save" | "--compare"
+                if argument == "--match" || (argument == "--jobs") == measured.is_none() =>
+            {
                 let Some(value) = rest.next() else {
                     eprintln!("error: `{argument}` needs a value");
                     return Err(ExitCode::from(2));
                 };
                 if argument == "--match" {
                     filter = Some(value.clone());
+                } else if let Some(measured) = &mut measured {
+                    let kept = if argument == "--save" {
+                        &mut measured.save
+                    } else {
+                        &mut measured.compare
+                    };
+                    *kept = Some(value.clone());
                 } else {
                     match value.parse::<usize>() {
                         Ok(count) if count > 0 => jobs = count,
@@ -1054,8 +1168,12 @@ fn test_options(arguments: &[String]) -> Result<(destrier::testing::Found, usize
         }
     }
     let path = path.unwrap_or_else(|| ".".to_string());
-    match destrier::testing::discover(std::path::Path::new(&path), filter.as_deref()) {
-        Ok(found) => Ok((found, jobs)),
+    match destrier::testing::discover(std::path::Path::new(&path), filter.as_deref(), mark) {
+        Ok(found) => Ok(Testing {
+            found,
+            jobs,
+            measured,
+        }),
         Err(problem) => {
             eprintln!("error: {problem}");
             Err(ExitCode::from(2))

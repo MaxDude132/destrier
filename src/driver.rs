@@ -2287,7 +2287,7 @@ const PART_FILES: usize = 8 * (crate::objects::PARTS + 1);
 /// else `$XDG_CACHE_HOME/destrier`, `~/Library/Caches/destrier` on macOS, or
 /// `~/.cache/destrier`. `DESTRIER_CACHE=off` (or an empty value) turns the
 /// cache off.
-fn cache_folder() -> Option<PathBuf> {
+pub fn cache_folder() -> Option<PathBuf> {
     if let Some(folder) = std::env::var_os("DESTRIER_CACHE") {
         if folder.is_empty() || folder == "off" {
             return None;

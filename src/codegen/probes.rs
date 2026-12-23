@@ -9,16 +9,16 @@
 //! The debugger calls `destrier_debug_probe(line, frame)` before each
 //! statement, with the frame's address so that the runtime can tell a call
 //! from a return when it steps. When it answers that the program stops
-//! there, the probe hands it the bindings in scope, each as its type and
-//! its text (what `print` shows), then waits until the debugger lets the
-//! program go on.
+//! there, the probe tells it of the bindings in scope, each with what is in
+//! it, by a function made for each type (`debug_teller`), then waits until
+//! the debugger lets the program go on.
 
 use super::types::CType;
-use super::{Generator, Result};
+use super::{Generator, Result, Returns};
 use crate::probes::{Lines, Mode};
-use crate::stable::HashSet;
-use inkwell::AddressSpace;
-use inkwell::values::{BasicValueEnum, GlobalValue, PointerValue};
+use crate::stable::{HashMap, HashSet};
+use inkwell::module::Linkage;
+use inkwell::values::{BasicValueEnum, FunctionValue, GlobalValue, PointerValue};
 use inkwell::{AtomicOrdering, AtomicRMWBinOp, IntPredicate};
 
 pub(super) struct Probes<'ctx> {
@@ -26,6 +26,8 @@ pub(super) struct Probes<'ctx> {
     lines: Lines,
     /// Coverage: the counters.
     counts: Option<GlobalValue<'ctx>>,
+    /// The debugger: the function telling it of a value, for each type.
+    tellers: HashMap<CType, FunctionValue<'ctx>>,
 }
 
 impl<'ctx, 'program> Generator<'ctx, 'program> {
@@ -71,6 +73,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 mode,
                 lines,
                 counts: (mode == Mode::Coverage).then_some(counts),
+                tellers: HashMap::default(),
             });
         }
     }
@@ -182,27 +185,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
         }
         shown.reverse();
-        let variable = self.debug_function(
-            "destrier_debug_variable",
-            self.context
-                .void_type()
-                .fn_type(&[pointer.into(), pointer.into(), pointer.into()], false),
-        );
         for (name, value, ty) in shown {
             if matches!(ty, CType::Unit | CType::Never | CType::None) {
                 continue;
             }
-            let name_text = self.c_string(&name)?;
-            let type_text = self.c_string(&self.describe(&ty))?;
-            let text: BasicValueEnum = match self.debug_text(value, &ty)? {
-                Some(text) => text.into(),
-                None => pointer.const_null().into(),
-            };
-            self.builder.build_call(
-                variable,
-                &[name_text.into(), type_text.into(), text.into()],
-                "",
-            )?;
+            let name = self.c_string(&name)?;
+            self.debug_show(value, &ty, name, None)?;
         }
         let wait = self.debug_function(
             "destrier_debug_wait",
@@ -218,65 +206,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         &self,
         name: &str,
         ty: inkwell::types::FunctionType<'ctx>,
-    ) -> inkwell::values::FunctionValue<'ctx> {
+    ) -> FunctionValue<'ctx> {
         self.module
             .get_function(name)
             .unwrap_or_else(|| self.module.add_function(name, ty, None))
     }
 
-    /// Whether a class without `to_string` is shown field by field:
-    /// `Point(x = 1, y = 2)`, down to `depth` classes deep.
-    fn shown_by_fields(&mut self, ty: &CType, depth: usize) -> bool {
-        let CType::Class(instance) = ty else {
-            return false;
-        };
-        let class = self.class_of(*instance);
-        if depth == 0
-            || self.class_items.get(class).is_none_or(Option::is_none)
-            || self.method(class, "to_string").is_some()
-            || self.enum_method(ty, "to_string").is_some()
-            || self.has_exposed(ty, "to_string")
-            || self.is_pair_instance(*instance)
-            || self.checked.types.classes[class].fields.len()
-                != self.instances[*instance].fields.len()
-        {
-            return false;
-        }
-        let fields = self.instances[*instance].fields.clone();
-        fields
-            .iter()
-            .all(|field| self.has_debug_text_within(field, depth - 1))
-    }
-
-    /// Whether the items of a list, set or map have a text of their own.
-    fn item_has_text(&mut self, item: &CType, depth: usize) -> bool {
-        !matches!(
-            item,
-            CType::Dynamic(_) | CType::Optional(_) | CType::Fallible(..)
-        ) && !self.shown_by_fields(item, depth)
-            && self.has_debug_text_within(item, depth)
-    }
-
-    /// Whether the debugger can show a value of this type as text.
-    fn has_debug_text_within(&mut self, ty: &CType, depth: usize) -> bool {
-        if self.shown_by_fields(ty, depth) {
-            return true;
-        }
+    /// Whether a value of this type has a text of its own: a number, a text,
+    /// a class with a `to_string`. Other values are shown by what is in them.
+    fn has_debug_text(&mut self, ty: &CType) -> bool {
         match ty {
-            CType::Int | CType::Float | CType::Bool | CType::String => true,
-            // Items are shown by their own `to_string`.
-            CType::List(item) | CType::Set(item) => self.item_has_text(item, depth),
-            CType::Map(key, value) => {
-                self.item_has_text(key, depth) && self.item_has_text(value, depth)
-            }
-            CType::Optional(inner) => self.has_debug_text_within(inner, depth),
-            CType::Fallible(value, error) => {
-                self.has_debug_text_within(value, depth) && self.has_debug_text_within(error, depth)
-            }
-            CType::Class(instance) if self.is_pair_instance(*instance) => {
-                let fields = self.instances[*instance].fields.clone();
-                fields.iter().all(|field| self.item_has_text(field, depth))
-            }
+            CType::Int | CType::Float | CType::Bool | CType::String | CType::Bytes => true,
+            CType::Class(instance) if self.is_pair_instance(*instance) => false,
             CType::Class(instance) => {
                 let class = self.class_of(*instance);
                 class == self.file_error
@@ -288,145 +229,315 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     || self.has_exposed(ty, "to_string")
                     || self.method(class, "to_string").is_some()
             }
-            CType::Dynamic(shape) => {
-                self.enum_method(ty, "to_string").is_some()
-                    || self.dynamic_method(*shape, "to_string").is_some()
-            }
             _ => false,
         }
     }
 
-    /// The text of a borrowed value, as `print` shows it: a new `String`,
-    /// or `None` when the type has no text (functions, generators).
-    fn debug_text(
+    /// Tells the debugger of a borrowed value called `name`, and of what is
+    /// in it, through its type's function (see [`Self::debug_teller`]).
+    fn debug_show(
         &mut self,
         value: BasicValueEnum<'ctx>,
         ty: &CType,
-    ) -> Result<Option<PointerValue<'ctx>>> {
-        self.debug_text_within(value, ty, 4)
+        name: PointerValue<'ctx>,
+        called: Option<PointerValue<'ctx>>,
+    ) -> Result<()> {
+        let teller = self.debug_teller(ty)?;
+        let slot = self.entry_alloca(ty)?;
+        self.builder.build_store(slot, value)?;
+        let called = called.unwrap_or_else(|| self.pointer_type().const_null());
+        self.builder
+            .build_call(teller, &[slot.into(), name.into(), called.into()], "")?;
+        Ok(())
     }
 
-    fn debug_text_within(
-        &mut self,
-        value: BasicValueEnum<'ctx>,
-        ty: &CType,
-        depth: usize,
-    ) -> Result<Option<PointerValue<'ctx>>> {
-        if !self.has_debug_text_within(ty, depth) {
-            return Ok(None);
+    /// `void tell(ptr slot, ptr name, ptr type)`: tells the debugger of the
+    /// value in `slot`, of a type written `type` (its own when null). Made
+    /// once for each type; types that hold themselves call themselves.
+    fn debug_teller(&mut self, ty: &CType) -> Result<FunctionValue<'ctx>> {
+        let made = self
+            .probes
+            .as_ref()
+            .and_then(|probes| probes.tellers.get(ty))
+            .copied();
+        if let Some(function) = made {
+            return Ok(function);
         }
-        if self.shown_by_fields(ty, depth) {
-            let CType::Class(instance) = ty else {
-                unreachable!("checked above")
-            };
-            let class = self.class_of(*instance);
-            let names: Vec<String> = self.checked.types.classes[class]
-                .fields
-                .iter()
-                .map(|(name, _)| name.clone())
-                .collect();
-            let fields = self.instances[*instance].fields.clone();
-            let layout = self.instances[*instance].llvm;
-            let class_name = self.checked.types.classes[class].name.clone();
-            let mut text = self.string_literal(&format!("{class_name}(")).into();
-            for (index, (name, field)) in names.iter().zip(&fields).enumerate() {
-                let separator = if index == 0 { "" } else { ", " };
-                let label = self.string_literal(&format!("{separator}{name} = "));
-                let loaded =
-                    self.load_field(layout, value.into_pointer_value(), index as u32 + 2)?;
-                let shown = self
-                    .debug_text_within(loaded, field, depth - 1)?
-                    .expect("checked above");
-                let with_label = self
-                    .call_runtime_value("destrier_string_concat", &[label.into(), shown.into()])?;
-                let longer =
-                    self.call_runtime_value("destrier_string_concat", &[text, with_label])?;
-                self.release(text, &CType::String)?;
-                self.release(with_label, &CType::String)?;
-                self.release(shown.into(), &CType::String)?;
-                text = longer;
+        let pointer = self.pointer_type();
+        let function_type = self
+            .context
+            .void_type()
+            .fn_type(&[pointer.into(), pointer.into(), pointer.into()], false);
+        let name = self.fresh("debug.tell");
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        if let Some(probes) = &mut self.probes {
+            probes.tellers.insert(ty.clone(), function);
+            if let CType::Dynamic(_) = ty {
+                // Written last, once every class it can hold is known.
+                return Ok(function);
             }
-            let end = self.string_literal(")");
-            let whole = self.call_runtime_value("destrier_string_concat", &[text, end.into()])?;
-            self.release(text, &CType::String)?;
-            return Ok(Some(whole.into_pointer_value()));
         }
+        let ty = ty.clone();
+        self.with_function(function, Returns::Known(CType::Unit), |this| {
+            let parameter = |index| {
+                function
+                    .get_nth_param(index)
+                    .expect("three parameters")
+                    .into_pointer_value()
+            };
+            let (slot, name, given) = (parameter(0), parameter(1), parameter(2));
+            let own = this.c_string(&this.describe(&ty))?;
+            let is_own = this.builder.build_is_null(given, "")?;
+            let shown = this
+                .builder
+                .build_select(is_own, own, given, "")?
+                .into_pointer_value();
+            this.debug_tell(slot, &ty, name, shown)?;
+            this.builder.build_return(None)?;
+            Ok(())
+        })?;
+        Ok(function)
+    }
+
+    fn debug_tell(
+        &mut self,
+        slot: PointerValue<'ctx>,
+        ty: &CType,
+        name: PointerValue<'ctx>,
+        shown: PointerValue<'ctx>,
+    ) -> Result<()> {
+        let pointer = self.pointer_type();
+        if matches!(ty, CType::Unit | CType::Never | CType::None) {
+            return self.debug_value('n', name, shown, None);
+        }
+        let llvm = self.llvm_type(ty);
+        let value = self.builder.build_load(llvm, slot, "")?;
+        let void = self.context.void_type();
         match ty {
-            CType::Optional(inner) => {
-                let inner = (**inner).clone();
-                let structure = value.into_struct_value();
-                let present = self
-                    .builder
-                    .build_extract_value(structure, 0, "")?
-                    .into_int_value();
-                let item = self.builder.build_extract_value(structure, 1, "")?;
-                let text = self.choose_text(
-                    present,
-                    |this| {
-                        Ok(this
-                            .debug_text_within(item, &inner, depth)?
-                            .expect("checked"))
-                    },
-                    |this| Ok(this.string_literal("none")),
+            CType::List(item) => {
+                let teller = self.debug_teller(item)?;
+                let list = self.debug_function(
+                    "destrier_debug_list",
+                    void.fn_type(&[pointer.into(); 4], false),
+                );
+                let teller = teller.as_global_value().as_pointer_value();
+                self.builder.build_call(
+                    list,
+                    &[value.into(), name.into(), shown.into(), teller.into()],
+                    "",
                 )?;
-                Ok(Some(text))
+            }
+            CType::Set(key) | CType::Map(key, _) => {
+                let null = pointer.const_null();
+                let key_text = if self.has_debug_text(key) {
+                    self.text_function(key, crate::source::Span::default())?
+                } else {
+                    null.into()
+                };
+                let key_teller = self.debug_teller(key)?;
+                let value_teller = match ty {
+                    CType::Map(_, held) => self
+                        .debug_teller(held)?
+                        .as_global_value()
+                        .as_pointer_value(),
+                    _ => null,
+                };
+                let map = self.debug_function(
+                    "destrier_debug_map",
+                    void.fn_type(&[pointer.into(); 6], false),
+                );
+                self.builder.build_call(
+                    map,
+                    &[
+                        value.into(),
+                        name.into(),
+                        shown.into(),
+                        key_text.into(),
+                        key_teller.as_global_value().as_pointer_value().into(),
+                        value_teller.into(),
+                    ],
+                    "",
+                )?;
+            }
+            CType::Optional(inner) => {
+                let present = self.is_present(value, ty)?;
+                let item = self.strip(value, ty, true, false)?;
+                let inner = (**inner).clone();
+                self.debug_either(
+                    present,
+                    |this| this.debug_show(item.value, &inner, name, Some(shown)),
+                    |this| this.debug_value('n', name, shown, None),
+                )?;
             }
             CType::Fallible(success, error) => {
                 let (success, error) = ((**success).clone(), (**error).clone());
-                let structure = value.into_struct_value();
-                let failed = self
-                    .builder
-                    .build_extract_value(structure, 0, "")?
-                    .into_int_value();
-                let good = self.builder.build_extract_value(structure, 1, "")?;
-                let bad = self.builder.build_extract_value(structure, 2, "")?;
-                let text = self.choose_text(
+                let failed = self.extract(value, 0)?.into_int_value();
+                let good = self.extract(value, 1)?;
+                let bad = self.extract(value, 2)?;
+                self.debug_either(
                     failed,
                     |this| {
-                        let inner = this
-                            .debug_text_within(bad, &error, depth)?
-                            .expect("checked");
-                        let start = this.string_literal("Failure(");
-                        let end = this.string_literal(")");
-                        let opened = this.call_runtime_value(
-                            "destrier_string_concat",
-                            &[start.into(), inner.into()],
-                        )?;
-                        let whole = this
-                            .call_runtime_value("destrier_string_concat", &[opened, end.into()])?;
-                        this.release(inner.into(), &CType::String)?;
-                        this.release(opened, &CType::String)?;
-                        Ok(whole.into_pointer_value())
+                        this.debug_inside('x', name, shown, None, |this| {
+                            let label = this.c_string("failure")?;
+                            this.debug_show(bad, &error, label, None)
+                        })
                     },
                     |this| {
-                        Ok(this
-                            .debug_text_within(good, &success, depth)?
-                            .expect("checked"))
+                        if matches!(success, CType::Unit | CType::Never | CType::None) {
+                            this.debug_value('n', name, shown, None)
+                        } else {
+                            this.debug_show(good, &success, name, Some(shown))
+                        }
                     },
                 )?;
-                Ok(Some(text))
             }
             _ => {
-                self.retain(value, ty)?;
-                let text = self.text_of(
-                    super::Value {
-                        value,
-                        ty: ty.clone(),
-                    },
-                    crate::source::Span::default(),
-                )?;
-                Ok(Some(text.value.into_pointer_value()))
+                let text = if self.has_debug_text(ty) {
+                    self.retain(value, ty)?;
+                    let text = self.text_of(
+                        super::Value {
+                            value,
+                            ty: ty.clone(),
+                        },
+                        crate::source::Span::default(),
+                    )?;
+                    Some(text.value.into_pointer_value())
+                } else {
+                    None
+                };
+                let kind = match ty {
+                    CType::Int => 'i',
+                    CType::Float => 'f',
+                    CType::Bool => 'b',
+                    CType::String => 't',
+                    CType::Class(instance) if self.is_pair_instance(*instance) => 'p',
+                    CType::Class(_) => 'o',
+                    _ => 'v',
+                };
+                let CType::Class(instance) = ty else {
+                    return self.debug_value(kind, name, shown, text);
+                };
+                let class = self.class_of(*instance);
+                let fields = self.instances[*instance].fields.clone();
+                let names: Vec<String> = self.checked.types.classes[class]
+                    .fields
+                    .iter()
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                if names.len() != fields.len() || fields.is_empty() {
+                    return self.debug_value(kind, name, shown, text);
+                }
+                let layout = self.instances[*instance].llvm;
+                let object = value.into_pointer_value();
+                self.debug_inside(kind, name, shown, text, |this| {
+                    for (index, (name, field)) in names.iter().zip(&fields).enumerate() {
+                        if matches!(field, CType::Unit | CType::Never | CType::None) {
+                            continue;
+                        }
+                        let held = this.load_field(layout, object, index as u32 + 2)?;
+                        let label = this.c_string(name)?;
+                        this.debug_show(held, field, label, None)?;
+                    }
+                    Ok(())
+                })?;
             }
         }
+        Ok(())
     }
 
-    /// `if flag { yes } else { no }`, each giving a `String`.
-    fn choose_text(
+    /// Tells the debugger of a value with nothing in it.
+    fn debug_value(
+        &mut self,
+        kind: char,
+        name: PointerValue<'ctx>,
+        shown: PointerValue<'ctx>,
+        text: Option<PointerValue<'ctx>>,
+    ) -> Result<()> {
+        let pointer = self.pointer_type();
+        let kind_type = self.context.i32_type();
+        let value = self.debug_function(
+            "destrier_debug_value",
+            self.context.void_type().fn_type(
+                &[
+                    kind_type.into(),
+                    pointer.into(),
+                    pointer.into(),
+                    pointer.into(),
+                ],
+                false,
+            ),
+        );
+        let kind = kind_type.const_int(kind as u64, false);
+        let text = text.unwrap_or_else(|| pointer.const_null());
+        self.builder.build_call(
+            value,
+            &[kind.into(), name.into(), shown.into(), text.into()],
+            "",
+        )?;
+        Ok(())
+    }
+
+    /// Tells the debugger of a value, then of what is in it, unless enough
+    /// was told.
+    fn debug_inside(
+        &mut self,
+        kind: char,
+        name: PointerValue<'ctx>,
+        shown: PointerValue<'ctx>,
+        text: Option<PointerValue<'ctx>>,
+        inside: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let pointer = self.pointer_type();
+        let kind_type = self.context.i32_type();
+        let open = self.debug_function(
+            "destrier_debug_open",
+            self.context.bool_type().fn_type(
+                &[
+                    kind_type.into(),
+                    pointer.into(),
+                    pointer.into(),
+                    pointer.into(),
+                ],
+                false,
+            ),
+        );
+        let close = self.debug_function(
+            "destrier_debug_close",
+            self.context.void_type().fn_type(&[], false),
+        );
+        let kind = kind_type.const_int(kind as u64, false);
+        let text = text.unwrap_or_else(|| pointer.const_null());
+        let goes_on = self
+            .builder
+            .build_call(
+                open,
+                &[kind.into(), name.into(), shown.into(), text.into()],
+                "",
+            )?
+            .try_as_basic_value()
+            .basic()
+            .expect("a flag")
+            .into_int_value();
+        self.debug_either(
+            goes_on,
+            |this| {
+                inside(this)?;
+                this.builder.build_call(close, &[], "")?;
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+    }
+
+    /// `if flag { yes } else { no }`.
+    fn debug_either(
         &mut self,
         flag: inkwell::values::IntValue<'ctx>,
-        yes: impl FnOnce(&mut Self) -> Result<PointerValue<'ctx>>,
-        no: impl FnOnce(&mut Self) -> Result<PointerValue<'ctx>>,
-    ) -> Result<PointerValue<'ctx>> {
+        yes: impl FnOnce(&mut Self) -> Result<()>,
+        no: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
         let yes_block = self.append_block("debug.yes");
         let no_block = self.append_block("debug.no");
         let join = self.append_block("debug.join");
@@ -439,18 +550,113 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.builder
             .build_conditional_branch(flag, yes_block, no_block)?;
         self.builder.position_at_end(yes_block);
-        let yes_text = yes(self)?;
-        let yes_end = self.current_block();
+        yes(self)?;
         self.builder.build_unconditional_branch(join)?;
         self.builder.position_at_end(no_block);
-        let no_text = no(self)?;
-        let no_end = self.current_block();
+        no(self)?;
         self.builder.build_unconditional_branch(join)?;
         self.builder.position_at_end(join);
-        let phi = self
-            .builder
-            .build_phi(self.context.ptr_type(AddressSpace::default()), "")?;
-        phi.add_incoming(&[(&yes_text, yes_end), (&no_text, no_end)]);
-        Ok(phi.as_basic_value().into_pointer_value())
+        Ok(())
+    }
+
+    /// The shapes the debugger tells of, and the instances of classes a
+    /// value of each can hold as far as is known now, by their keys.
+    fn debug_shapes(&mut self) -> Vec<(usize, Vec<(usize, usize)>)> {
+        let shapes: Vec<usize> = self.probes.as_ref().map_or_else(Vec::new, |probes| {
+            probes
+                .tellers
+                .keys()
+                .filter_map(|ty| match ty {
+                    CType::Dynamic(shape) => Some(*shape),
+                    _ => None,
+                })
+                .collect()
+        });
+        shapes
+            .into_iter()
+            .map(|shape| {
+                let held: Vec<usize> = self
+                    .vtables
+                    .keys()
+                    .filter(|(_, of)| *of == shape)
+                    .map(|(instance, _)| *instance)
+                    .collect();
+                let mut keys = HashSet::default();
+                let mut cases = Vec::new();
+                for instance in held {
+                    let key = self.instance_key(instance);
+                    if keys.insert(key) {
+                        cases.push((key, instance));
+                    }
+                }
+                (shape, cases)
+            })
+            .collect()
+    }
+
+    /// Makes the functions that tell of the classes held by values known by
+    /// their shape. Whether there were new ones: they may need more code.
+    pub(super) fn plan_debug_shapes(&mut self) -> Result<bool> {
+        let mut new = false;
+        for (_, cases) in self.debug_shapes() {
+            for (_, instance) in cases {
+                let ty = CType::Class(instance);
+                let made = self
+                    .probes
+                    .as_ref()
+                    .is_some_and(|probes| probes.tellers.contains_key(&ty));
+                if !made {
+                    self.debug_teller(&ty)?;
+                    new = true;
+                }
+            }
+        }
+        Ok(new)
+    }
+
+    /// Writes the functions that tell of values known by their shape: which
+    /// class the value is of says which other function goes on.
+    pub(super) fn finish_debug_shapes(&mut self) -> Result<()> {
+        for (shape, cases) in self.debug_shapes() {
+            let ty = CType::Dynamic(shape);
+            let function = self.debug_teller(&ty)?;
+            let entry = self.context.append_basic_block(function, "entry");
+            let end = self.context.append_basic_block(function, "end");
+            self.builder.position_at_end(entry);
+            let slot = function
+                .get_nth_param(0)
+                .expect("a slot")
+                .into_pointer_value();
+            let name = function.get_nth_param(1).expect("a name");
+            let value = self.builder.build_load(self.llvm_type(&ty), slot, "")?;
+            let object = self.extract(value, 0)?;
+            let table = self.extract(value, 1)?.into_pointer_value();
+            let held = self.builder.build_alloca(self.pointer_type(), "")?;
+            self.builder.build_store(held, object)?;
+            let key_slot =
+                self.builder
+                    .build_struct_gep(self.dynamics[shape].table, table, 0, "")?;
+            let i64_type = self.context.i64_type();
+            let key = self
+                .builder
+                .build_load(i64_type, key_slot, "")?
+                .into_int_value();
+            let mut blocks = Vec::new();
+            for (key, instance) in cases {
+                let teller = self.debug_teller(&CType::Class(instance))?;
+                let block = self.context.append_basic_block(function, "case");
+                self.builder.position_at_end(block);
+                let null = self.pointer_type().const_null();
+                self.builder
+                    .build_call(teller, &[held.into(), name.into(), null.into()], "")?;
+                self.builder.build_unconditional_branch(end)?;
+                blocks.push((i64_type.const_int(key as u64, false), block));
+            }
+            self.builder.position_at_end(entry);
+            self.builder.build_switch(key, end, &blocks)?;
+            self.builder.position_at_end(end);
+            self.builder.build_return(None)?;
+        }
+        Ok(())
     }
 }

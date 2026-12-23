@@ -1,0 +1,43 @@
+// A counter, in a window or in a page.
+//
+//     dst run main.dst                   opens its window
+//     dst dev main.dst                   opens it again after each save
+//     dst build --target web main.dst    makes a page: main-web/
+//     dst test                           runs its tests
+
+from ui import App, Step, Ui, button, column, heading, row
+
+enum Msg {
+    Added
+    Reset
+}
+
+class Counter {
+    count: Int = 0
+}
+
+fun view(counter: Counter) -> Ui<Msg> {
+    column(gap = 12, padding = 24) {
+        heading("Count: {counter.count}")
+        row(gap = 8) {
+            button("Add one", on_click = Msg.Added)
+            button("Reset", on_click = Msg.Reset)
+        }
+    }
+}
+
+fun update(counter: Counter, message: Msg) -> Step<Counter, Msg> {
+    match message {
+        Msg.Added => Step(Counter(counter.count + 1))
+        Msg.Reset => Step(Counter())
+    }
+}
+
+app = App(Counter(), view, update)
+app.start()
+
+@test
+fun counts() {
+    test = App(Counter(), view, update).test().click("Add one").click("Add one")
+    expect(test.state.count == 2)
+}

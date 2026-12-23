@@ -249,5 +249,8 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Dates, tabs and progress bars are widgets of `ui`; charts are a module of widgets, `charts` | 2026-12-23 | [item 361](spec-questions.md#item-361) |
 | Drawn text has emoji and right-to-left scripts, with characters its font lacks from the system | 2026-12-23 | [item 362](spec-questions.md#item-362) |
 | 3D models are drawn at a moment of their animations, given by the app; `Material(normal_map = ...)` | 2026-12-23 | [item 363](spec-questions.md#item-363) |
+| The debugger works out conditions and watches itself, from the values the program sends, and never calls the program's code | 2026-12-23 | [item 364](spec-questions.md#item-364) |
+| A `@benchmark` function is measured by `dst bench`; when it gives a function, that one is measured and the rest is its setup | 2026-12-23 | [item 365](spec-questions.md#item-365) |
+| The REPL compiles the session as one program at each entry: bindings run again, other statements once | 2026-12-23 | [item 366](spec-questions.md#item-366) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

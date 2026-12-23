@@ -1346,6 +1346,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             crate::expect::COMPARED => vec!["condition".into(), "left".into(), "right".into()],
             "pause" => vec!["nanoseconds".into()],
             "first_finished" => vec!["works".into(), "limit".into()],
+            "measured" => vec!["works".into()],
             "trace_span" => vec!["works".into(), "name".into(), "attributes".into()],
             "server_route" => vec!["path".into()],
             "trace_id" => Vec::new(),
@@ -2521,6 +2522,34 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     value: made,
                     ty: CType::List(Rc::new(result)),
                 }
+            }
+            "measured" => {
+                let [works] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
+                let function_type = match &works.ty {
+                    CType::List(work) => match &**work {
+                        CType::Function(function_type) => Some(function_type.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let Some(function_type) = function_type else {
+                    return Err(CodegenError::new(
+                        "internal error: `measured` takes a list of functions",
+                        span,
+                    ));
+                };
+                let adapter = self.adapter(&function_type)?;
+                let info = self.type_info(&function_type.return_type)?;
+                self.call_runtime(
+                    "destrier_measured",
+                    &[
+                        works.value,
+                        adapter.as_global_value().as_pointer_value().into(),
+                        info.into(),
+                    ],
+                )?;
+                self.release(works.value, &works.ty)?;
+                unit
             }
             "first_finished" => {
                 let [works, limit] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");

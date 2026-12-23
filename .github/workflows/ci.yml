@@ -85,7 +85,7 @@ jobs:
           - group: language
             tests: --test cases --test docs
           - group: tools
-            tests: --test probes --test browser --test lsp --test fix --test format --test log --test profiling --test commands
+            tests: --test probes --test browser --test lsp --test fix --test format --test log --test profiling --test commands --test tooling
           # The programs of tests/cases cross-built for Windows (MinGW-w64)
           # and run under Wine; the `windows` job runs them on Windows.
           - group: wine
@@ -312,7 +312,7 @@ jobs:
           - group: macos language
             tests: --test cases --test docs
           - group: macos tools
-            tests: --test probes --test browser --test lsp --test fix --test format --test log --test profiling --test commands
+            tests: --test probes --test browser --test lsp --test fix --test format --test log --test profiling --test commands --test tooling
           - group: macos runtime
             tests: --lib --bins --test parallel --test mail --test bundle --test packages --test server --test examples --test graphics --test stores --test storage --test uploads --test observe --test oauth --test push --test server_auth --test sound --test http --test websocket_client --test graph_properties
             graphics: true
@@ -467,7 +467,7 @@ jobs:
           # The probes take ~9 minutes here: a job of their own, the other
           # tools with the admin's tests.
           - group: tools and admin
-            tests: --test browser --test lsp --test fix --test format --test log --test profiling --test commands --test admin --test redis --test testing
+            tests: --test browser --test lsp --test fix --test format --test log --test profiling --test commands --test tooling --test admin --test redis --test testing
             databases: true
           - group: sql
             tests: --test sql --test migrations

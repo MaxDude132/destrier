@@ -6,6 +6,8 @@
 
 | Command | What it does |
 | --- | --- |
+| `dst new [--template program\|server\|app] folder` | Makes a folder with a first program, its tests and its `destrier.toml` (see [Starting a project](../getting-started/first-program.md#starting-a-project)) |
+| `dst repl` | Runs what is typed at once, each value shown with its type (see [Trying things out](repl.md)) |
 | `dst run file.dst [arguments]` | Compiles the program to a temporary native executable and runs it. Arguments after the file go to the program (`arguments()` in the [`system`](../library/system.md) module) |
 | `dst build file.dst` | Writes the native executable next to the file, named after it (`./file`) |
 | `dst build --output bin/tool file.dst` | Writes it at the path given instead (`-o` for short), making the folder when it is missing; with `--target web`, the path is the page's folder |
@@ -43,6 +45,8 @@
 | `dst fix files or folders` | Applies the fixes the compiler suggests, such as `?` to `!` on a value that can fail (spec item 100); a folder means every `.dst` and `.md` file in it, and in Markdown the code of each `destrier` block is fixed. A `.dst` file that does not parse is named with its errors and left as it is, and the exit code is 1 |
 | `dst format [--check] files or folders` | Rewrites files in the one Destrier style; with `--check`, lists the files that would change and exits with code 1 if any (see [Formatting](format.md)) |
 | `dst test [file or folder] [--match words] [--jobs n]` | Runs every function marked `@test` in the `.dst` files below the folder (default: the current one), each in its own process with fresh databases, several at once; exits with code 1 if any failed (see [Testing](testing.md)) |
+| `dst bench [file or folder] [--match words] [--save file] [--compare file]` | Measures every function marked `@benchmark` (see [Benchmarks](benchmarks.md)) |
+| `dst docs [--output folder] [file or folder]` | Writes the documentation of a project's public declarations as a folder of pages (see [Documenting a project](documenting.md)) |
 | `dst lsp` | The language server, for editors (see [Editors](editors.md)) |
 
 `dst check` is the quickest way to see what the compiler thinks of a program:
@@ -93,6 +97,7 @@ For programs built by `dst`:
 | `DESTRIER_SQL_LOG=1` | Prints every SQL statement on standard error |
 | `DESTRIER_EXPECT_REPORT=path` | Where a failed `expect` is reported, appended to the file (default: standard error). Set by `dst test` |
 | `DESTRIER_TEST_FOLDER=path` | Set by `dst test` for each test: its databases are fresh ones, SQLite files in this folder or Postgres databases made for the test (see [Testing](testing.md#databases)) |
+| `DESTRIER_BENCHMARK_REPORT=path` | Set by `dst bench`: where `measure` writes its samples |
 | `DESTRIER_CHECK_LEAKS=1` | Fails the program at exit if a value was never freed (used by the tests) |
 | `DESTRIER_FRAME_POINTERS=0` | Set when running `dst build` or `dst run`: builds the program without frame pointers, a few percent faster on code that is mostly calls to tiny functions, but no longer readable by profilers' call graphs (see [profiling](profiling.md)) |
 | `DESTRIER_COVERAGE_FILE=path` | Set by `dst coverage`: where a program built with coverage counters writes them when it ends |
@@ -121,4 +126,5 @@ For `dst` itself:
 | `DESTRIER_CACHE=path` | Where `dst` keeps what it reuses between builds (default: `$XDG_CACHE_HOME/destrier`, `~/Library/Caches/destrier` on macOS, `~/.cache/destrier`): the compiled runtime, the program's own object, in parts (rebuilt only when one of its files changes, so a server is not compiled again when only its page did; after an edit, only the parts whose code changed are written again), and a server's admin page and frontend (its WebAssembly and its renderer), rebuilt only when their files, the admin's tables and `@admin.table` classes, or `dst` itself change. A program's objects are also kept under the code `dst` made for it, so another build of `dst` that makes the same code takes them from the cache too. Unused for 30 days, they are deleted, and past 60 files of a kind (136 parts of programs) the least recently used go. `off` builds everything every time |
 | `DESTRIER_CACHE_FILES=n` | Keeps up to `n` files of a kind in the cache (and `n` programs' worth of parts), instead of 60: for a cache many programs share, like a test suite's |
 | `DESTRIER_PROBES=debug` | Set by `dst debug` when it runs `dst build`: builds the program for the debugger (see [Debugging and coverage](debugging.md)), with `DESTRIER_PROBES_LINES=path` naming where to write its table of lines of code |
+| `DESTRIER_SESSION=path` | Set by `dst repl` when it runs `dst build`: the file holding what was typed, which errors name `session.dst` |
 | `DESTRIER_BUILD_TIMES=1` | `dst build` and `dst run` print how long each part of the build took (the program's checks, its LLVM code and object, the runtime, the link, each page), to see where a slow build's time goes |

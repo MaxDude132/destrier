@@ -2578,3 +2578,21 @@ Build step 5 (the thread pool) needed these.
     - **What moves:** nodes, skins (four joints a vertex) and morph targets, with steps, straight and cubic keys. Two animations are not blended.
     - **`Material(normal_map = ...)`**, and a glTF material's own: the map is packed under the texture in the atlas, and the shader finds which way the image runs from how it changes between pixels, so no vertex grew.
     - **Tests:** `graphics_moving_models.dst` in `tests/cases/run`, `models_move_and_have_bumps` in `tests/graphics.rs`.
+
+364. **The debugger opens values and breakpoints take conditions** Built on 2026-12-23 after the ranked list of what was missing.
+    - **What a stop sends** is a tree of values, not one text each: 8 levels, 100 items of a collection, 5,000 values at most.
+    - **Conditions, hit counts, log messages and watches** are small expressions, written as Destrier writes them and worked out by the debugger from that tree. They never call the program's code, so watching cannot change what the program does.
+    - **Not done:** the bindings of outer frames, setting values, attaching.
+    - **Tests:** `breakpoints_take_conditions_and_values_open` in `tests/probes.rs`.
+
+365. **Benchmarks are functions marked `@benchmark`** Built on 2026-12-23.
+    - **Found and run as tests are**, by `dst bench`: each in its own process, one at a time, optimized as by `dst build`.
+    - **Setup:** a benchmark that gives a function measures that function; what comes before it runs once.
+    - **`--save` and `--compare`** keep results in a JSON file and say what changed beyond what the samples vary by.
+    - **Tests:** `benchmarks_are_measured_and_compared` in `tests/tooling.rs`.
+
+366. **`dst new`, `dst docs` and `dst repl`** Built on 2026-12-23.
+    - **`dst new`** makes a folder from one of three templates (`program`, `server`, `app`), each with a test, and never writes in a folder that is there.
+    - **`dst docs`** reads the comments right above public declarations; there is no comment syntax of its own. It writes plain pages that need no other file.
+    - **`dst repl`** compiles the whole session at each entry, with the same compiler, so that it behaves as a file does. The bindings kept run again; other statements run once. Naming something again replaces it, and an unhandled failure is shown rather than refused: only there.
+    - **Tests:** `tests/tooling.rs`.

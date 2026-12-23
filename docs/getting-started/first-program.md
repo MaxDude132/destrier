@@ -20,6 +20,21 @@ dst build hello.dst    # or writes a native program named `hello` next to the fi
 
 A file is a script: its top-level statements are the program. There is no `main` function, and functions, classes and types can be declared anywhere in the file, before or after the code that uses them.
 
+## Starting a project
+
+`dst new` makes a folder to start from, with a program, a test and a `destrier.toml`:
+
+```sh
+dst new greeter                      # a command line program
+dst new --template server notes-api  # a web API with a database
+dst new --template app counter       # an app with widgets
+cd greeter
+dst run main.dst Ada
+dst test
+```
+
+It never writes in a folder that is already there.
+
 ## A slightly bigger program
 
 ```destrier

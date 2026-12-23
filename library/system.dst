@@ -232,3 +232,10 @@ private fun fields(text: String) -> List<String> {
     }
     from(text, [])
 }
+
+// Calls `work` and lets go of what it gives. What `dst bench` measures with:
+// run by it, the program calls `work` many times and notes how long that
+// takes.
+fun measure<T>(work: () -> T) {
+    measured([work])
+}

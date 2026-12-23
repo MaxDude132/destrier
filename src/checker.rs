@@ -2553,6 +2553,10 @@ impl Checker {
     }
 
     fn report_unhandled_bindings_from(&mut self, start: usize) {
+        // In `dst repl` the value was shown: what it held is told.
+        if std::env::var_os("DESTRIER_SESSION").is_some() {
+            return;
+        }
         let unhandled: Vec<(String, Span, Type)> = self
             .locals
             .iter()
@@ -6409,6 +6413,12 @@ impl Checker {
                 },
                 _ => Type::Error,
             });
+        }
+        if short == "measured" {
+            // `measured(works)`: runs the one function of `works`.
+            let parameters = [("works".to_string(), Type::Error)];
+            self.match_arguments(&parameters, arguments, span, "`measured`");
+            return Some(Type::Unit);
         }
         if short == "first_finished" {
             // `first_finished(works, limit)`: a list of the result of the

@@ -2206,12 +2206,15 @@ impl<'a> Analyzer<'a> {
                     value.effects.insert(Target::Pause);
                     return value;
                 }
-                "first_finished" | "trace_span" => {
+                "first_finished" | "trace_span" | "measured" => {
                     // What each function of the list does, when called.
                     if let Some(works) = argument_values.first() {
                         value.effects.extend(
                             self.callable(&works.element(), CallSite { slots: Vec::new() }),
                         );
+                    }
+                    if short == "measured" {
+                        value.effects.insert(Target::Clock);
                     }
                     value.value = self.unknown(call);
                     return value;

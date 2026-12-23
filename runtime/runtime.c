@@ -14094,6 +14094,55 @@ static bool race_wait(Race *race, int64_t deadline) {
 }
 #endif
 
+// `measure(work)`: calls the one function of `works` once, or, when `dst
+// bench` runs the program, again and again: it then writes how many calls
+// took how many nanoseconds, a sample a line.
+void destrier_measured(List *works, Adapter0 adapter, const TypeInfo *info) {
+    enum { SAMPLES = 60 };
+    const int64_t millisecond = 1000000;
+    Closure *work = ((Closure **)works->data)[0];
+    char *result = calloc(1, (size_t)info->size + 16);
+    const char *path = getenv("DESTRIER_BENCHMARK_REPORT");
+    if (path == NULL) {
+        adapter(work, result);
+        slot_release(info, result);
+        free(result);
+        return;
+    }
+    int64_t calls = 1, measured = 0;
+    int64_t took[SAMPLES], begun = now();
+    // Warm up for a tenth of a second at least, making samples longer until
+    // each takes ten milliseconds; then for a second, ten samples at least.
+    bool warm = false;
+    while (measured < SAMPLES && (measured < 10 || now() - begun < 1000 * millisecond)) {
+        int64_t start = now();
+        for (int64_t call = 0; call < calls; call++) {
+            adapter(work, result);
+            slot_release(info, result);
+        }
+        int64_t end = now(), time = end - start > 0 ? end - start : 1;
+        if (warm) {
+            took[measured++] = time;
+            continue;
+        }
+        if (time < 10 * millisecond) {
+            int64_t wanted = calls * (12 * millisecond) / time + 1;
+            calls = wanted < calls * 10 ? wanted : calls * 10;
+        } else if (end - begun >= 100 * millisecond) {
+            warm = true;
+            begun = end;
+        }
+    }
+    free(result);
+    FILE *report = fopen(path, "w");
+    if (report != NULL) {
+        for (int64_t sample = 0; sample < measured; sample++) {
+            fprintf(report, "%" PRId64 " %" PRId64 "\n", calls, took[sample]);
+        }
+        fclose(report);
+    }
+}
+
 // Takes `works`, a list of functions. `limit_word`: nanoseconds, or below
 // zero for no limit.
 List *destrier_first_finished(List *works, int64_t limit_word, Adapter0 adapter,
@@ -18237,11 +18286,13 @@ static void write_coverage(void) {
 //   break 3 17 40     the lines (probe numbers) to stop at, replacing the last
 //   run               start (sent once, after the first breakpoints)
 //   continue | next | in | out    go on, after a stop
+//   skip              go on as before the stop, a step under way included
 //   pause             stop at the next line any thread reaches
 // and the program answers each stop with
 //   stop <reason> <thread>
 //   frame <line>      the stack, innermost first
-//   var <name>\t<type>\t<text>    the bindings of the innermost frame
+//   var <depth>\t<kind>\t<name>\t<type>\t<text>    the bindings of the innermost
+//                     frame, each followed by what is in it, a level deeper
 //   end
 // Texts escape `\`, tabs and line breaks. One thread stops at a time; the
 // others wait at their next line until it goes on.
@@ -18258,7 +18309,7 @@ typedef struct DebugStack {
     int64_t thread;
 } DebugStack;
 
-enum { DEBUG_RUN, DEBUG_NEXT, DEBUG_IN, DEBUG_OUT };
+enum { DEBUG_RUN, DEBUG_NEXT, DEBUG_IN, DEBUG_OUT, DEBUG_SKIP };
 
 static int debug_socket = -1;
 // Commands are read with `read`, not stdio: `exit` locks every stdio
@@ -18367,6 +18418,8 @@ static void *debug_listener(void *argument) {
             resume = DEBUG_IN;
         } else if (strcmp(buffer, "out") == 0) {
             resume = DEBUG_OUT;
+        } else if (strcmp(buffer, "skip") == 0) {
+            resume = DEBUG_SKIP;
         }
         if (resume >= 0) {
             pthread_mutex_lock(&debug_resume_lock);
@@ -18528,19 +18581,136 @@ bool destrier_debug_probe(int64_t line, void *frame) {
     return true;
 }
 
-// A binding of the frame stopped in. `text` (a String the call takes) is
-// NULL for a value without one, such as a function.
-void destrier_debug_variable(const char *name, const char *type, String *text) {
-    debug_send("var ");
+// A binding of the frame stopped in, and what is in it: at most
+// DEBUG_DEPTH levels down, DEBUG_ITEMS items of a list, set or map, and
+// DEBUG_VALUES values for all of a binding.
+enum { DEBUG_DEPTH = 8, DEBUG_ITEMS = 100, DEBUG_VALUES = 5000 };
+
+static _Thread_local int64_t debug_depth = 0;
+static _Thread_local int64_t debug_values = 0;
+
+static void debug_send_value(int32_t kind, const char *name, const char *type) {
+    char start[64];
+    snprintf(start, sizeof start, "var %" PRId64 "\t%c\t", debug_depth, (char)kind);
+    debug_send(start);
     debug_send_escaped(name, (int64_t)strlen(name));
     debug_send("\t");
     debug_send_escaped(type, (int64_t)strlen(type));
     debug_send("\t");
+}
+
+// Says that a value holds more than what was sent.
+static void debug_cut(void) {
+    debug_send_value('.', "", "");
+    debug_send("\n");
+}
+
+// Tells the debugger of a value: `kind` says what it is (see `Kind` in
+// src/debug.rs), and `text` (a String the call takes) is NULL for a value
+// shown by what is in it, or that has no text, such as a function.
+void destrier_debug_value(int32_t kind, const char *name, const char *type, String *text) {
+    if (debug_depth == 0) {
+        debug_values = 0;
+    }
+    debug_values++;
+    debug_send_value(kind, name, type);
     if (text != NULL) {
         debug_send_escaped(text->bytes, text->length);
         destrier_release(text);
     }
     debug_send("\n");
+}
+
+// The same for a value with others in it: whether to go on with those, then
+// to call `destrier_debug_close`.
+bool destrier_debug_open(int32_t kind, const char *name, const char *type, String *text) {
+    destrier_debug_value(kind, name, type, text);
+    bool inside = debug_depth < DEBUG_DEPTH && debug_values < DEBUG_VALUES;
+    debug_depth++;
+    if (!inside) {
+        debug_cut();
+        debug_depth--;
+    }
+    return inside;
+}
+
+void destrier_debug_close(void) {
+    debug_depth--;
+}
+
+// Tells the debugger of the value in `slot`, of a type of its own when
+// `type` is NULL.
+typedef void (*DebugFunction)(void *slot, const char *name, const char *type);
+
+// A list, a set or a map: its length, then its first items.
+static bool debug_open_items(int32_t kind, const char *name, const char *type, int64_t length) {
+    char text[32];
+    int size = snprintf(text, sizeof text, "%" PRId64, length);
+    return destrier_debug_open(kind, name, type, destrier_string_new(text, size));
+}
+
+static void debug_more(int64_t length) {
+    if (length > DEBUG_ITEMS) {
+        debug_cut();
+    }
+    destrier_debug_close();
+}
+
+void destrier_debug_list(List *list, const char *name, const char *type, DebugFunction item) {
+    if (!debug_open_items('l', name, type, list->length)) {
+        return;
+    }
+    for (int64_t index = 0; index < list->length && index < DEBUG_ITEMS; index++) {
+        char place[32];
+        snprintf(place, sizeof place, "[%" PRId64 "]", index);
+        item(list->data + index * list->element->size, place, NULL);
+    }
+    debug_more(list->length);
+}
+
+static void debug_entries(const Map *map, const MapNode *node, int64_t *index,
+                          TextFunction key_text, DebugFunction key, DebugFunction value) {
+    if (node == NULL || *index >= DEBUG_ITEMS) {
+        return;
+    }
+    debug_entries(map, node->left, index, key_text, key, value);
+    if (*index >= DEBUG_ITEMS) {
+        return;
+    }
+    if (value == NULL || key_text == NULL) {
+        char place[32];
+        snprintf(place, sizeof place, "[%" PRId64 "]", *index);
+        key((void *)node->entry, place, NULL);
+    }
+    if (value != NULL) {
+        Buffer place = {0};
+        buffer_add(&place, "[", 1);
+        if (key_text != NULL) {
+            buffer_add_text(&place, key_text((void *)node->entry));
+        } else {
+            char number[32];
+            buffer_add(&place, number,
+                       snprintf(number, sizeof number, "value %" PRId64, *index));
+        }
+        buffer_add(&place, "]", 1);
+        String *named = buffer_finish(&place);
+        value((void *)(node->entry + value_offset(map->key_type)), named->bytes, NULL);
+        destrier_release(named);
+    }
+    (*index)++;
+    debug_entries(map, node->right, index, key_text, key, value);
+}
+
+// A map, or a set without a `value`.
+void destrier_debug_map(Map *map, const char *name, const char *type, TextFunction key_text,
+                        DebugFunction key, DebugFunction value) {
+    int64_t length = destrier_map_length(map);
+    if (!debug_open_items(value != NULL ? 'm' : 's', name, type, length)) {
+        return;
+    }
+    int64_t index = 0;
+    debug_entries(map, map->root, &index, key_text, key, value);
+    debug_more(length);
 }
 
 // Waits for the debugger to let the stopped thread go on.
@@ -18551,11 +18721,14 @@ void destrier_debug_wait(void) {
     while (debug_resume < 0) {
         pthread_cond_wait(&debug_resumed, &debug_resume_lock);
     }
-    debug_step = debug_resume;
+    int resume = debug_resume;
     debug_resume = -1;
     pthread_mutex_unlock(&debug_resume_lock);
-    debug_step_depth = stack->count;
-    debug_step_thread = stack->thread;
+    if (resume != DEBUG_SKIP) {
+        debug_step = resume;
+        debug_step_depth = stack->count;
+        debug_step_thread = stack->thread;
+    }
     debug_showing = false;
     pthread_mutex_unlock(&debug_lock);
 }

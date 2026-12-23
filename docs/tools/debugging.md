@@ -34,9 +34,13 @@ A line of code is a line where a statement starts, or a `match` arm that is not 
 What it can do:
 
 - **Breakpoints** on lines. A breakpoint on a line that is not code (a comment, a blank line) moves to the next line of code of the file, and the editor shows it there. Breakpoints can be added and removed while the program runs.
+- **Conditions and counts.** A breakpoint may have a condition (`order.total > 100 && order.note is none`), and stops only when it is true; or a hit count: `5` stops the fifth time the line is reached, `>= 5` from then on, `% 5` every fifth time. A condition that cannot be worked out stops the program and says why in the debug console.
+- **Log points**: a message with `{expressions}` in it, `total is {order.total}`, written in the debug console each time the line is reached, without stopping.
 - **Continue**, **step over** (the next line of the same function, or of its caller once it returns), **step into** (the next line that runs, in a function called on this line when there is one), **step out** (the next line of the caller), and **pause** (stops at the next line any part of the program reaches).
 - **The call stack**: each frame is the function (`classify`, `Point.sum`, `script` for the top-level statements) and its line.
-- **Bindings**: the bindings in scope in the innermost frame, each with its type and its value as `print` shows it. A class without a `to_string` method is shown field by field, `Point(x = 1, y = 2)`. An optional shows `none` or its value, a value that may fail `Failure(...)` or its value. Functions and generators show only their type. Hovering a binding's name in the editor shows its value.
+- **Bindings**: the bindings in scope in the innermost frame, each with its type and its value as `print` shows it. A class without a `to_string` method is shown field by field, `Point(x = 1, y = 2)`. An optional shows `none` or its value, a value that may fail `Failure(...)` or its value. Functions and generators show only their type.
+- **Looking inside**: objects, lists, maps, sets and pairs open in the editor to show their fields and items, and those open in turn: 8 levels deep, the first 100 items of a collection, and at most 5,000 values at a stop.
+- **Expressions**, in the editor's watches, in its debug console, and when hovering: a binding, its fields (`order.customer.name`), items (`names[0]`, `prices["tea"]`), `length()` and `is_empty()`, numbers and texts, `is none`, and the operators `|| && ! == != < <= > >= + - * / %`. The debugger works them out from the values it was sent. It runs none of the program's code, so looking at a value never changes what the program does, and other methods cannot be called.
 
 ### How it runs a program
 
@@ -46,7 +50,7 @@ Under the debugger, a binding also keeps its value until its block ends, instead
 
 When a program has several threads of its own (a web server answers requests on several), one thread stops at a time: the others stop at their next line of code until the stopped one goes on.
 
-Not supported yet: conditional breakpoints and logpoints, the bindings of frames other than the innermost one, looking inside a value (its text is shown whole), evaluating expressions other than a binding's name, setting values, and attaching to a program already running.
+Not supported yet: the bindings of frames other than the innermost one, calling the program's functions from an expression, setting values, and attaching to a program already running.
 
 ### Other debuggers
 

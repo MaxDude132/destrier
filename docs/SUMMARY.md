@@ -60,7 +60,10 @@
 # Tools
 
 - [The dst command](tools/commands.md)
+- [Trying things out: the REPL](tools/repl.md)
 - [Testing](tools/testing.md)
+- [Benchmarks](tools/benchmarks.md)
+- [Documenting a project](tools/documenting.md)
 - [Packages](tools/packages.md)
 - [Formatting](tools/format.md)
 - [Editors and the language server](tools/editors.md)

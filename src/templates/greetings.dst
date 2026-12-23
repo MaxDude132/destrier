@@ -1,0 +1,11 @@
+// Greetings, and their tests: dst test
+
+// What to say to `name`.
+fun greeting(name: String) -> String {
+    "Hello, {name}!"
+}
+
+@test
+fun greets_by_name() {
+    expect(greeting("Ada") == "Hello, Ada!")
+}

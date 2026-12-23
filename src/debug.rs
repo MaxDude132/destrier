@@ -11,17 +11,23 @@
 //! `runtime/runtime.c` (Probes). What the program prints comes to the
 //! editor as output events.
 //!
-//! Supported: line breakpoints, continue, step over, step in, step out,
-//! pause, stop on entry, the call stack, and the bindings of the innermost
-//! frame (as `print` shows them), also on hover.
+//! Supported: line breakpoints, with a condition, a hit count or a message
+//! to log, continue, step over, step in, step out, pause, stop on entry, the
+//! call stack, and the bindings of the innermost frame with what is in them,
+//! also in watches and on hover (see `crate::debug_values`).
+//!
+//! The program knows only which lines to stop at. At each stop there, the
+//! thread that reads what it sends (`listen`) decides whether the editor
+//! hears of it, or the program goes on (`skip`).
 
+use crate::debug_values::{Expression, Part, Tree, Value as Held, message};
 use crate::stable::HashMap;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(not(unix))]
-use std::net::{TcpListener as DebugListener, TcpStream as DebugStream};
+pub use std::net::{TcpListener as DebugListener, TcpStream as DebugStream};
 #[cfg(unix)]
-use std::os::unix::net::{UnixListener as DebugListener, UnixStream as DebugStream};
+pub use std::os::unix::net::{UnixListener as DebugListener, UnixStream as DebugStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -46,10 +52,10 @@ pub fn lines_table(program: &crate::syntax::Program, source: &crate::source::Sou
 
 /// A line of code: where a probe is.
 #[derive(Clone)]
-struct Probe {
-    file: String,
-    line: usize,
-    function: String,
+pub struct Probe {
+    pub file: String,
+    pub line: usize,
+    pub function: String,
 }
 
 /// What the program sent at its last stop.
@@ -58,9 +64,117 @@ struct Stop {
     thread: i64,
     /// Probes, innermost first.
     frames: Vec<usize>,
-    /// `(name, type, text)`.
-    variables: Vec<(String, String, Option<String>)>,
+    variables: Tree,
 }
+
+/// A breakpoint as the editor set it.
+struct Breakpoint {
+    probe: usize,
+    condition: Option<Expression>,
+    count: Option<Count>,
+    log: Option<Vec<Part>>,
+    hits: u64,
+}
+
+/// Which times a breakpoint is reached to stop at: `5`, `>= 5`, `% 5`.
+struct Count {
+    operator: String,
+    number: u64,
+}
+
+impl Count {
+    fn read(text: &str) -> Result<Count, String> {
+        let text = text.trim();
+        let digits = text
+            .find(|next: char| next.is_ascii_digit())
+            .unwrap_or(text.len());
+        let (operator, number) = text.split_at(digits);
+        let operator = operator.trim();
+        match number.trim().parse() {
+            Ok(number)
+                if number > 0 && ["", "=", "==", ">", ">=", "<", "<=", "%"].contains(&operator) =>
+            {
+                Ok(Count {
+                    operator: operator.to_string(),
+                    number,
+                })
+            }
+            _ => Err(format!(
+                "`{text}` is not a hit count: write `5`, `>= 5` or `% 5`"
+            )),
+        }
+    }
+
+    fn takes(&self, hits: u64) -> bool {
+        match self.operator.as_str() {
+            ">" => hits > self.number,
+            ">=" => hits >= self.number,
+            "<" => hits < self.number,
+            "<=" => hits <= self.number,
+            "%" => hits.is_multiple_of(self.number),
+            _ => hits == self.number,
+        }
+    }
+}
+
+impl Breakpoint {
+    /// Reads one of a `setBreakpoints` request, or says what is wrong with
+    /// its condition, its count or its message.
+    fn read(asked: &Value, probe: usize) -> Result<Breakpoint, String> {
+        let text = |name: &str| {
+            asked[name]
+                .as_str()
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_string)
+        };
+        Ok(Breakpoint {
+            probe,
+            condition: text("condition")
+                .map(|text| Expression::read(&text))
+                .transpose()?,
+            count: text("hitCondition")
+                .map(|text| Count::read(&text))
+                .transpose()?,
+            log: text("logMessage").map(|text| message(&text)).transpose()?,
+            hits: 0,
+        })
+    }
+
+    /// The program is at this breakpoint: whether it stops there. Logs its
+    /// message, when it has one, instead of stopping.
+    fn reached(&mut self, variables: &Tree, sender: &Sender) -> bool {
+        let holds = match self.condition.as_ref().map(|one| variables.truth(one)) {
+            None => true,
+            Some(Ok(holds)) => holds,
+            // Stops, so that a mistake in a condition is seen.
+            Some(Err(problem)) => {
+                sender.output("console", &format!("breakpoint's condition: {problem}\n"));
+                true
+            }
+        };
+        if !holds {
+            return false;
+        }
+        self.hits += 1;
+        if self
+            .count
+            .as_ref()
+            .is_some_and(|count| !count.takes(self.hits))
+        {
+            return false;
+        }
+        match &self.log {
+            Some(parts) => {
+                sender.output("console", &format!("{}\n", variables.message(parts)));
+                false
+            }
+            None => true,
+        }
+    }
+}
+
+/// The breakpoints of each file.
+type Breakpoints = Arc<Mutex<HashMap<String, Vec<Breakpoint>>>>;
 
 /// Sends DAP messages, from any thread.
 #[derive(Clone)]
@@ -113,8 +227,7 @@ struct Session {
     child: Child,
     socket: DebugStream,
     stop: Arc<Mutex<Stop>>,
-    /// Breakpoints by file, as probes.
-    breakpoints: HashMap<String, Vec<usize>>,
+    breakpoints: Breakpoints,
     _work: crate::driver::WorkDirectory,
 }
 
@@ -126,11 +239,14 @@ impl Session {
     fn send_breakpoints(&mut self) {
         let mut all: Vec<String> = self
             .breakpoints
+            .lock()
+            .expect("breakpoints")
             .values()
             .flatten()
-            .map(|probe| probe.to_string())
+            .map(|breakpoint| breakpoint.probe.to_string())
             .collect();
         all.sort();
+        all.dedup();
         self.command(format!("break {}", all.join(" ")).trim_end());
     }
 }
@@ -177,6 +293,9 @@ pub fn run() -> Result<(), Error> {
                     "supportsConfigurationDoneRequest": true,
                     "supportsTerminateRequest": true,
                     "supportsEvaluateForHovers": true,
+                    "supportsConditionalBreakpoints": true,
+                    "supportsHitConditionalBreakpoints": true,
+                    "supportsLogPoints": true,
                 }),
             ),
             "launch" => {
@@ -200,27 +319,22 @@ pub fn run() -> Result<(), Error> {
                     .unwrap_or("")
                     .to_string();
                 let path = canonical(&path);
-                let wanted: Vec<usize> = arguments["breakpoints"]
+                let wanted = arguments["breakpoints"]
                     .as_array()
-                    .map(|breakpoints| {
-                        breakpoints
-                            .iter()
-                            .filter_map(|breakpoint| breakpoint["line"].as_u64())
-                            .map(|line| line as usize)
-                            .collect()
-                    })
+                    .cloned()
                     .unwrap_or_default();
                 let Some(session) = session.as_mut() else {
                     let unverified: Vec<Value> = wanted
                         .iter()
-                        .map(|line| json!({"verified": false, "line": line}))
+                        .map(|asked| json!({"verified": false, "line": asked["line"]}))
                         .collect();
                     sender.respond(&request, json!({"breakpoints": unverified}));
                     continue;
                 };
                 let mut answered = Vec::new();
-                let mut probes = Vec::new();
-                for line in wanted {
+                let mut breakpoints = Vec::new();
+                for asked in wanted {
+                    let line = asked["line"].as_u64().unwrap_or(0) as usize;
                     // A line that is not code stops at the next line of code
                     // of the file.
                     let found = session
@@ -230,10 +344,17 @@ pub fn run() -> Result<(), Error> {
                         .filter(|(_, probe)| probe.file == path && probe.line >= line)
                         .min_by_key(|(_, probe)| probe.line);
                     match found {
-                        Some((number, probe)) => {
-                            probes.push(number);
-                            answered.push(json!({"verified": true, "line": probe.line}));
-                        }
+                        Some((number, probe)) => match Breakpoint::read(&asked, number) {
+                            Ok(breakpoint) => {
+                                breakpoints.push(breakpoint);
+                                answered.push(json!({"verified": true, "line": probe.line}));
+                            }
+                            Err(problem) => answered.push(json!({
+                                "verified": false,
+                                "line": probe.line,
+                                "message": problem,
+                            })),
+                        },
                         None => answered.push(json!({
                             "verified": false,
                             "line": line,
@@ -241,7 +362,11 @@ pub fn run() -> Result<(), Error> {
                         })),
                     }
                 }
-                session.breakpoints.insert(path, probes);
+                session
+                    .breakpoints
+                    .lock()
+                    .expect("breakpoints")
+                    .insert(path, breakpoints);
                 session.send_breakpoints();
                 sender.respond(&request, json!({"breakpoints": answered}));
             }
@@ -316,42 +441,66 @@ pub fn run() -> Result<(), Error> {
                 );
             }
             "variables" => {
-                let variables: Vec<Value> = session
+                // 1 is the bindings, and what is in the value at a place of
+                // the tree is that place and 2.
+                let reference = arguments["variablesReference"].as_u64().unwrap_or(0) as usize;
+                let stop = session
                     .as_ref()
-                    .filter(|_| arguments["variablesReference"].as_u64() == Some(1))
-                    .map(|session| {
-                        let stop = session.stop.lock().expect("stop");
-                        stop.variables
-                            .iter()
-                            .map(|(name, ty, text)| {
-                                json!({
-                                    "name": name,
-                                    "value": shown(ty, text),
-                                    "type": ty,
-                                    "variablesReference": 0,
-                                })
-                            })
-                            .collect()
-                    })
+                    .map(|session| session.stop.lock().expect("stop").clone())
                     .unwrap_or_default();
+                let tree = &stop.variables;
+                let nothing = Vec::new();
+                let places = match reference {
+                    0 => &nothing,
+                    1 => &tree.roots,
+                    held => tree
+                        .nodes
+                        .get(held - 2)
+                        .map_or(&nothing, |node| &node.inside),
+                };
+                let mut variables: Vec<Value> = places
+                    .iter()
+                    .map(|place| {
+                        let node = &tree.nodes[*place];
+                        json!({
+                            "name": node.name,
+                            "value": tree.shown(*place),
+                            "type": node.ty,
+                            "variablesReference": reference_to(tree, *place),
+                        })
+                    })
+                    .collect();
+                if reference > 1 && tree.nodes.get(reference - 2).is_some_and(|node| node.cut) {
+                    variables.push(json!({
+                        "name": "…",
+                        "value": "more than the debugger shows",
+                        "variablesReference": 0,
+                    }));
+                }
                 sender.respond(&request, json!({"variables": variables}));
             }
             "evaluate" => {
-                let expression = arguments["expression"].as_str().unwrap_or("").trim();
-                let found = session.as_ref().and_then(|session| {
-                    let stop = session.stop.lock().expect("stop");
-                    stop.variables
-                        .iter()
-                        .find(|(name, _, _)| name == expression)
-                        .map(|(_, ty, text)| shown(ty, text))
-                });
-                match found {
-                    Some(result) => {
-                        sender.respond(&request, json!({"result": result, "variablesReference": 0}))
+                let text = arguments["expression"].as_str().unwrap_or("");
+                let stop = session
+                    .as_ref()
+                    .map(|session| session.stop.lock().expect("stop").clone())
+                    .unwrap_or_default();
+                let tree = &stop.variables;
+                match Expression::read(text).and_then(|expression| tree.value(&expression)) {
+                    Ok(value) => {
+                        let reference = match value {
+                            Held::Held(place) => reference_to(tree, place),
+                            _ => 0,
+                        };
+                        sender.respond(
+                            &request,
+                            json!({
+                                "result": tree.told(&value),
+                                "variablesReference": reference,
+                            }),
+                        );
                     }
-                    None => {
-                        sender.fail(&request, "only the names of bindings in scope can be shown")
-                    }
+                    Err(problem) => sender.fail(&request, &problem),
                 }
             }
             command @ ("continue" | "next" | "stepIn" | "stepOut") => {
@@ -390,12 +539,14 @@ pub fn run() -> Result<(), Error> {
     Ok(())
 }
 
-/// A binding's value as the editor shows it.
-fn shown(ty: &str, text: &Option<String>) -> String {
-    match text {
-        Some(text) if ty == "String" => format!("{text:?}"),
-        Some(text) => text.clone(),
-        None => format!("<{ty}>"),
+/// What a `variables` request asks for to see what is in the value at
+/// `place`; 0 when nothing is.
+fn reference_to(tree: &Tree, place: usize) -> usize {
+    let node = &tree.nodes[place];
+    if node.inside.is_empty() && !node.cut {
+        0
+    } else {
+        place + 2
     }
 }
 
@@ -403,6 +554,54 @@ fn canonical(path: &str) -> String {
     std::fs::canonicalize(path)
         .map(|path| crate::source::shown_path(&path))
         .unwrap_or_else(|_| path.to_string())
+}
+
+/// A program built for the debugger, and its lines of code.
+pub type Built = (PathBuf, Vec<Probe>);
+
+/// Builds `program` with debugger probes in `work`, `dst` run in `folder`
+/// with the variables `environment`. The program, unless it does not
+/// compile, and what `dst` wrote on standard error.
+pub fn build(
+    program: &str,
+    folder: &Path,
+    work: &crate::driver::WorkDirectory,
+    environment: &[(&str, &Path)],
+) -> Result<(Option<Built>, String), String> {
+    let executable = work.path.join(if cfg!(windows) {
+        "program.exe"
+    } else {
+        "program"
+    });
+    let table = work.path.join("lines");
+    let dst = std::env::current_exe().map_err(|error| error.to_string())?;
+    let built = Command::new(dst)
+        .args(["build", program])
+        .current_dir(folder)
+        .env("DESTRIER_PROBES", "debug")
+        .env("DESTRIER_DEV_OUTPUT", &executable)
+        .env("DESTRIER_PROBES_LINES", &table)
+        .envs(environment.iter().copied())
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|error| format!("cannot run dst build: {error}"))?;
+    let errors = String::from_utf8_lossy(&built.stderr).into_owned();
+    if !built.status.success() {
+        return Ok((None, errors));
+    }
+    let probes: Vec<Probe> = std::fs::read_to_string(&table)
+        .map_err(|error| format!("cannot read the table of lines: {error}"))?
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.splitn(3, '\t');
+            Some(Probe {
+                file: parts.next()?.to_string(),
+                line: parts.next()?.parse().ok()?,
+                function: parts.next()?.to_string(),
+            })
+        })
+        .collect();
+    Ok((Some((executable, probes)), errors))
 }
 
 /// Builds the program with debugger probes and starts it, stopped until
@@ -418,42 +617,12 @@ fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
         .unwrap_or_else(|| PathBuf::from("."));
     let work = crate::driver::WorkDirectory::new()
         .map_err(|_| "cannot make a temporary folder for the program".to_string())?;
-    let executable = work.path.join(if cfg!(windows) {
-        "program.exe"
-    } else {
-        "program"
-    });
-    let table = work.path.join("lines");
-    let dst = std::env::current_exe().map_err(|error| error.to_string())?;
     sender.output("console", &format!("building {program} for the debugger\n"));
-    let built = Command::new(dst)
-        .args(["build", program])
-        .current_dir(&folder)
-        .env("DESTRIER_PROBES", "debug")
-        .env("DESTRIER_DEV_OUTPUT", &executable)
-        .env("DESTRIER_PROBES_LINES", &table)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| format!("cannot run dst build: {error}"))?;
-    let errors = String::from_utf8_lossy(&built.stderr);
+    let (built, errors) = build(program, &folder, &work, &[])?;
     if !errors.is_empty() {
         sender.output("stderr", &errors);
     }
-    if !built.status.success() {
-        return Err(format!("{program} does not compile"));
-    }
-    let probes: Vec<Probe> = std::fs::read_to_string(&table)
-        .map_err(|error| format!("cannot read the table of lines: {error}"))?
-        .lines()
-        .filter_map(|line| {
-            let mut parts = line.splitn(3, '\t');
-            Some(Probe {
-                file: parts.next()?.to_string(),
-                line: parts.next()?.parse().ok()?,
-                function: parts.next()?.to_string(),
-            })
-        })
-        .collect();
+    let (executable, probes) = built.ok_or_else(|| format!("{program} does not compile"))?;
 
     let (listener, address) = debug_listener(&work.path)
         .map_err(|error| format!("cannot open the debugger's socket: {error}"))?;
@@ -520,17 +689,19 @@ fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
     let reader = socket
         .try_clone()
         .map_err(|error| format!("cannot read the debugger's socket: {error}"))?;
+    let breakpoints = Breakpoints::default();
     {
         let stop = stop.clone();
         let sender = sender.clone();
-        std::thread::spawn(move || listen(reader, stop, sender, readers));
+        let breakpoints = breakpoints.clone();
+        std::thread::spawn(move || listen(reader, stop, breakpoints, sender, readers));
     }
     Ok(Session {
         probes,
         child,
         socket,
         stop,
-        breakpoints: HashMap::default(),
+        breakpoints,
         _work: work,
     })
 }
@@ -538,21 +709,21 @@ fn launch(arguments: &Value, sender: &Sender) -> Result<Session, String> {
 /// Where the program reaches this adapter: a Unix socket in `folder`, and
 /// the path the program is given.
 #[cfg(unix)]
-fn debug_listener(folder: &Path) -> std::io::Result<(DebugListener, std::ffi::OsString)> {
+pub fn debug_listener(folder: &Path) -> std::io::Result<(DebugListener, std::ffi::OsString)> {
     let address = folder.join("debug.socket");
     Ok((DebugListener::bind(&address)?, address.into_os_string()))
 }
 
 /// On Windows: a port on the loopback address, given as `tcp:<port>`.
 #[cfg(not(unix))]
-fn debug_listener(_folder: &Path) -> std::io::Result<(DebugListener, std::ffi::OsString)> {
+pub fn debug_listener(_folder: &Path) -> std::io::Result<(DebugListener, std::ffi::OsString)> {
     let listener = DebugListener::bind(("127.0.0.1", 0))?;
     let port = listener.local_addr()?.port();
     Ok((listener, format!("tcp:{port}").into()))
 }
 
 /// Waits for the program to connect, or to end before it does.
-fn accept(listener: &DebugListener, child: &mut Child) -> Result<DebugStream, String> {
+pub fn accept(listener: &DebugListener, child: &mut Child) -> Result<DebugStream, String> {
     listener
         .set_nonblocking(true)
         .map_err(|error| error.to_string())?;
@@ -580,9 +751,11 @@ fn accept(listener: &DebugListener, child: &mut Child) -> Result<DebugStream, St
 fn listen(
     socket: DebugStream,
     stop: Arc<Mutex<Stop>>,
+    breakpoints: Breakpoints,
     sender: Sender,
     readers: Vec<std::thread::JoinHandle<()>>,
 ) {
+    let mut answers = socket.try_clone().ok();
     let mut reader = BufReader::new(socket);
     let mut current = Stop::default();
     let mut reason = String::new();
@@ -606,19 +779,26 @@ fn listen(
                 current.frames.push(probe);
             }
         } else if let Some(variable) = text.strip_prefix("var ") {
-            let mut parts = variable.splitn(3, '\t');
-            let name = unescape(parts.next().unwrap_or(""));
-            let ty = unescape(parts.next().unwrap_or(""));
-            let value = parts.next().unwrap_or("");
-            // A value without a text is sent empty; an empty String is `""`
-            // once shown, from its type.
-            let value = if value.is_empty() && ty != "String" {
-                None
-            } else {
-                Some(unescape(value))
-            };
-            current.variables.push((name, ty, value));
+            current.variables.add(variable);
         } else if text == "end" {
+            // Every breakpoint of the line counts, and logs.
+            let mut stops = false;
+            for breakpoint in breakpoints
+                .lock()
+                .expect("breakpoints")
+                .values_mut()
+                .flatten()
+                .filter(|breakpoint| current.frames.first() == Some(&breakpoint.probe))
+            {
+                stops |= breakpoint.reached(&current.variables, &sender);
+            }
+            if reason == "breakpoint" && !stops {
+                if let Some(answers) = &mut answers {
+                    let _ = answers.write_all(b"skip\n");
+                }
+                current = Stop::default();
+                continue;
+            }
             let thread = current.thread;
             *stop.lock().expect("stop") = std::mem::take(&mut current);
             sender.event(
@@ -640,33 +820,4 @@ fn listen(
         let _ = reader.join();
     }
     sender.event("terminated", json!({}));
-}
-
-fn unescape(text: &str) -> String {
-    let mut result = String::new();
-    let mut characters = text.chars();
-    while let Some(character) = characters.next() {
-        if character != '\\' {
-            result.push(character);
-            continue;
-        }
-        match characters.next() {
-            Some('n') => result.push('\n'),
-            Some('t') => result.push('\t'),
-            Some('r') => result.push('\r'),
-            Some(other) => result.push(other),
-            None => result.push('\\'),
-        }
-    }
-    result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn texts_from_the_program_are_unescaped() {
-        assert_eq!(unescape("a\\tb\\\\c\\nd"), "a\tb\\c\nd");
-    }
 }

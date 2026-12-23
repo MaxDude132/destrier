@@ -1,0 +1,13 @@
+// Greets the names given: dst run main.dst Ada Ben
+
+from system import arguments
+
+from greetings import greeting
+
+names = arguments()
+if names.is_empty() {
+    print(greeting("world"))
+}
+for name in names {
+    print(greeting(name))
+}

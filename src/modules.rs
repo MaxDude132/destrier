@@ -211,6 +211,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 34] = [
             "process_start",
             "process_control",
             "process_lines",
+            "measured",
         ],
         true,
     ),

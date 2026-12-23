@@ -1801,6 +1801,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ],
                 false,
             ),
+            "destrier_measured" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_first_finished" => pointer_return.fn_type(
                 &[pointer, self.context.i64_type().into(), pointer, pointer],
                 false,
