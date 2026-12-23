@@ -3192,10 +3192,17 @@ impl<'a> Analyzer<'a> {
     fn search_fitting_classes(&self, method: &str, receiver_type: Option<&Type>) -> Vec<ClassId> {
         let mut found = Vec::new();
         for class in 0..self.classes.len() {
+            // Few classes have the method, and whether one fits the type
+            // compares all of its members: asked last (it was an eighth of
+            // building a page again after an edit).
+            let own = self.method(class, method).is_some();
+            if !own && self.checked.types.exposed_via(class, method).is_none() {
+                continue;
+            }
             if receiver_type.is_some_and(|ty| !self.class_may_fit(class, ty)) {
                 continue;
             }
-            if self.method(class, method).is_some() {
+            if own {
                 if !found.contains(&class) {
                     found.push(class);
                 }

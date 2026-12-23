@@ -1,0 +1,151 @@
+// Maps and sets whose keys are ordered by `Int` fields keep those fields in
+// their nodes (spec item 384). The order and the answers are those of
+// `compare`, also for numbers past 32 bits, past 64 bits and below zero.
+class Point {
+    x: Int
+    y: Int
+
+    fun equals(other: Point) -> Bool {
+        self.x == other.x && self.y == other.y
+    }
+
+    fun compare(other: Point) -> Int {
+        if self.x != other.x { self.x - other.x } else { self.y - other.y }
+    }
+}
+
+// Three fields: the first two are kept, the third is compared.
+class Cell {
+    label: String
+    sheet: Int
+    row: Int
+    column: Int
+
+    fun equals(other: Cell) -> Bool {
+        self.compare(other) == 0
+    }
+
+    fun compare(other: Cell) -> Int {
+        if self.sheet != other.sheet {
+            self.sheet - other.sheet
+        } else if self.row != other.row {
+            self.row - other.row
+        } else {
+            self.column - other.column
+        }
+    }
+}
+
+// Not that order: from the last to the first.
+class Backwards {
+    at: Int
+
+    fun equals(other: Backwards) -> Bool {
+        self.at == other.at
+    }
+
+    fun compare(other: Backwards) -> Int {
+        other.at - self.at
+    }
+}
+
+class Alone {
+    at: Int
+    note: String
+
+    fun equals(other: Alone) -> Bool {
+        self.at == other.at
+    }
+
+    fun compare(other: Alone) -> Int {
+        self.at - other.at
+    }
+}
+
+fun numbers() -> List<Int> {
+    [
+        0, 1, -1, 7, -7, 2147483647, 2147483648, -2147483648, -2147483649, 4294967296,
+        4611686018427387903, 4611686018427387904, -4611686018427387904, -4611686018427387905,
+        9223372036854775807, 9223372036854775808, -9223372036854775809, 100000000000000000000000,
+    ]
+}
+
+fun points(x: Int) -> List<Point> {
+    fun with_y(y: Int) -> Point {
+        Point(x, y)
+    }
+    numbers().map(with_y)
+}
+
+fun add(map: Map<Point, Int>, point: Point) -> Map<Point, Int> {
+    map.with(point, (map.get(point) ?? 0) + point.x - point.y)
+}
+
+fun found(map: Map<Point, Int>) -> (Point) -> Bool {
+    fun is_right(point: Point) -> Bool {
+        (map.get(point) ?? 5) == point.x - point.y
+    }
+    is_right
+}
+
+fun in_order(points: List<Point>) -> Bool {
+    fun follows(pair: Pair<Point, Point>) -> Bool {
+        pair.first.compare(pair.second) < 0
+    }
+    points.zip(points.skip(1)).all(follows)
+}
+
+everywhere = numbers().flat_map(points)
+empty: Map<Point, Int> = Map()
+all = everywhere.fold(empty, add)
+print(all.length() == numbers().length() * numbers().length())
+print(everywhere.all(found(all)))
+print(in_order(all.keys()))
+print(all.get(Point(2, 2)) ?? 77)
+print(all.get(Point(2147483649, 0)) ?? 78)
+
+fun remove(map: Map<Point, Int>, point: Point) -> Map<Point, Int> {
+    map.without(point)
+}
+fewer = everywhere.take(200).fold(all, remove)
+print(fewer.length() == all.length() - 200)
+print(everywhere.skip(200).all(found(fewer)))
+print(everywhere.take(200).any(found(fewer)))
+print(in_order(fewer.keys()))
+print(all.length() == numbers().length() * numbers().length())
+
+fun cell(index: Int) -> Cell {
+    Cell("c{index}", index % 3 - 1, index % 5, index * 7919 % 1000)
+}
+cells = (0..600).map(cell).to_set()
+print(cells.length())
+print(cells.contains(Cell("other", 0, 1, 7919 % 1000)))
+print(cells.contains(Cell("other", 0, 1, 1001)))
+fun label(of: Cell) -> String {
+    of.label
+}
+print(cells.to_list().map(label).take(12).join(" "))
+
+fun backwards(at: Int) -> Backwards {
+    Backwards(at)
+}
+fun place(of: Backwards) -> Int {
+    of.at
+}
+print([3, 1, 2].map(backwards).to_set().to_list().map(place))
+
+fun alone(at: Int) -> Alone {
+    Alone(at, "n{at}")
+}
+fun note(of: Alone) -> String {
+    of.note
+}
+print(numbers().map(alone).to_set().to_list().map(note).join(" "))
+
+pairs = Map(Pair(2, 1) -> "c", Pair(1, 9) -> "b", Pair(-1, 4) -> "a", Pair(1, 10) -> "d")
+print(pairs.get(Pair(1, 9)) ?? "none")
+print(pairs.get(Pair(9, 1)) ?? "none")
+print(pairs)
+named = Map(Pair(2, "b") -> 1, Pair(2, "a") -> 2, Pair(1, "z") -> 3)
+print(named)
+print(named.get(Pair(2, "a")) ?? 0)

@@ -460,7 +460,74 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 false,
             ));
         }
+        if let Some(value) = self.borrowed_field(expression)? {
+            return Ok((value, false));
+        }
         Ok((self.lower(expression)?, true))
+    }
+
+    /// `order.customer.name` read for a short use, without counting: the
+    /// binding it starts from holds the object, and objects do not change,
+    /// so the field stays as long as the binding does. A list read for the
+    /// last time is still taken from its object (reuse.rs), and so counted.
+    fn borrowed_field(&mut self, expression: &Expression) -> Result<Option<Value<'ctx>>> {
+        let mut fields = Vec::new();
+        let mut inner = expression;
+        while let ExpressionKind::Field { object, field } = &inner.kind {
+            fields.push((inner.span, field));
+            inner = object;
+        }
+        let name = match &inner.kind {
+            ExpressionKind::Name(name) => name.as_str(),
+            ExpressionKind::SelfValue => "self",
+            _ => return Ok(None),
+        };
+        if fields.is_empty() {
+            return Ok(None);
+        }
+        let Some(local) = self.lookup(name).cloned() else {
+            return Ok(None);
+        };
+        // Every step must be a field of a class before any code is made.
+        let mut ty = local.ty.clone();
+        let mut steps = Vec::new();
+        for (span, field) in fields.into_iter().rev() {
+            let CType::Class(instance) = ty else {
+                return Ok(None);
+            };
+            let Some(index) = self.field_index(instance, &field.name) else {
+                return Ok(None);
+            };
+            let narrowed = self.checked.narrowed_fields.get(&span).copied();
+            let kept = self.instances[instance].fields[index].clone();
+            ty = match narrowed {
+                Some((none, failure)) => kept.without(none, failure),
+                None => kept.clone(),
+            };
+            steps.push((instance, index, kept, narrowed));
+        }
+        if self.last_uses.contains(&expression.span)
+            && matches!(ty, CType::List(_) | CType::Map(..) | CType::Set(_))
+        {
+            return Ok(None);
+        }
+        let mut value = Value {
+            value: local.value,
+            ty: local.ty,
+        };
+        for (instance, index, kept, narrowed) in steps {
+            let layout = self.instances[instance].llvm;
+            let loaded =
+                self.load_field(layout, value.value.into_pointer_value(), index as u32 + 2)?;
+            value = match narrowed {
+                Some((none, failure)) => self.strip(loaded, &kept, none, failure)?,
+                None => Value {
+                    value: loaded,
+                    ty: kept,
+                },
+            };
+        }
+        Ok(Some(value))
     }
 
     /// `items.get(index) ?? fallback` where `items` is a list the function

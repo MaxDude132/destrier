@@ -18,8 +18,10 @@ use std::rc::Rc;
 // pointer size: the browser's are 4 bytes).
 const MAP_ROOT: u32 = 5;
 const MAP_STAMP: u32 = 7;
+const NODE_KEY_LENGTH: u32 = 4;
 const NODE_LEFT: u32 = 5;
 const NODE_RIGHT: u32 = 6;
+const NODE_KEY_WORD: u32 = 7;
 const NODE_ENTRY: u32 = 8;
 
 impl<'ctx, 'program> Generator<'ctx, 'program> {
@@ -1740,6 +1742,113 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         Ok(function)
     }
 
+    /// The one or two `Int` fields the `compare` of a key class orders by
+    /// first, by their place in the class, and whether it looks at nothing
+    /// else: `if self.x != other.x { self.x - other.x } else { self.y -
+    /// other.y }`, as such methods are mostly written, or the parts of a
+    /// pair of `Int`s. Maps keep these fields in their nodes (`packed_key`
+    /// in runtime/runtime.c). `None` for any other `compare`.
+    pub(super) fn leading_fields(&self, ty: &CType) -> Option<(usize, Option<usize>, bool)> {
+        let CType::Class(instance) = ty else {
+            return None;
+        };
+        // With probes, `compare` tells the lines it runs.
+        if crate::probes::mode().is_some() {
+            return None;
+        }
+        let fields = &self.instances[*instance].fields;
+        if self.is_pair_instance(*instance) {
+            return match fields.as_slice() {
+                [CType::Int, CType::Int] => Some((0, Some(1), true)),
+                [CType::Int, _] => Some((0, None, false)),
+                _ => None,
+            };
+        }
+        let item = self.class_items[self.class_of(*instance)]?;
+        let method = item
+            .methods
+            .iter()
+            .find(|method| method.name.name == "compare")?;
+        let [
+            Parameter::SelfParameter(_),
+            Parameter::Named { name: other, .. },
+        ] = method.parameters.as_slice()
+        else {
+            return None;
+        };
+        // `self.x` and `other.x`, `x` an `Int`.
+        let same_field = |left: &Expression, right: &Expression| -> Option<usize> {
+            let (
+                ExpressionKind::Field { object, field },
+                ExpressionKind::Field {
+                    object: other_object,
+                    field: other_field,
+                },
+            ) = (&left.kind, &right.kind)
+            else {
+                return None;
+            };
+            let fits = matches!(object.kind, ExpressionKind::SelfValue)
+                && matches!(&other_object.kind, ExpressionKind::Name(name) if *name == other.name)
+                && field.name == other_field.name;
+            let index = self.field_index(*instance, &field.name)?;
+            (fits && fields[index] == CType::Int).then_some(index)
+        };
+        let only = |block: &'program Block| match block.statements.as_slice() {
+            [Statement::Expression(expression)] => Some(expression),
+            _ => None,
+        };
+        // `self.x - other.x`
+        let difference = |expression: &Expression| match &expression.kind {
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Subtract,
+                left,
+                right,
+            } => same_field(left, right),
+            _ => None,
+        };
+        let mut found = Vec::new();
+        let mut rest = only(&method.body)?;
+        let whole = loop {
+            if let Some(index) = difference(rest) {
+                found.push(index);
+                break true;
+            }
+            let ExpressionKind::If {
+                condition,
+                then_block,
+                else_branch: Some(otherwise),
+            } = &rest.kind
+            else {
+                break false;
+            };
+            let ExpressionKind::Binary {
+                operator: BinaryOperator::NotEqual,
+                left,
+                right,
+            } = &condition.kind
+            else {
+                break false;
+            };
+            let Some(index) = same_field(left, right) else {
+                break false;
+            };
+            if only(then_block).and_then(difference) != Some(index) {
+                break false;
+            }
+            found.push(index);
+            rest = match &otherwise.kind {
+                ExpressionKind::Block(block) => match only(block) {
+                    Some(inner) => inner,
+                    None => break false,
+                },
+                _ => otherwise,
+            };
+        };
+        let first = *found.first()?;
+        Some((first, found.get(1).copied(), whole && found.len() <= 2))
+    }
+
     /// `int64 compare(ptr left, ptr right)` for a class ordered by its
     /// `compare` method: the method's `Int` turned into -1, 0 or 1.
     fn class_compare_function(&mut self, ty: &CType, span: Span) -> Result<FunctionValue<'ctx>> {
@@ -2012,6 +2121,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         } else {
             None
         };
+        // The key's packed fields, when the class has them (`packed_key`).
+        let leading = match self.leading_fields(ty) {
+            Some((_, _, whole)) => Some((
+                whole,
+                self.type_info(ty)?,
+                self.runtime("destrier_packed_key"),
+            )),
+            None => None,
+        };
         let builder = context.create_builder();
         let entry = context.append_basic_block(function, "entry");
         let step = context.append_basic_block(function, "step");
@@ -2076,6 +2194,21 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let root = builder
             .build_load(pointer, map_field(MAP_ROOT)?, "root")?
             .into_pointer_value();
+        let packed = match leading {
+            Some((whole, info, pack)) => {
+                let slot = builder.build_alloca(i64_type, "word")?;
+                builder.build_store(slot, i64_type.const_zero())?;
+                let fits = builder
+                    .build_call(pack, &[info.into(), key.into(), slot.into()], "")?
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("a count")
+                    .into_int_value();
+                let word = builder.build_load(i64_type, slot, "word")?.into_int_value();
+                Some((whole, fits, word))
+            }
+            None => None,
+        };
         builder.build_unconditional_branch(step)?;
 
         builder.position_at_end(step);
@@ -2156,10 +2289,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             let child = builder
                 .build_select(none, node_value, child, "")?
                 .into_pointer_value();
-            let child_key = builder
-                .build_load(pointer, node_field(child, NODE_ENTRY)?, "")?
-                .into_pointer_value();
-            fetch(child_key)?;
+            // Packed keys are not read on the way.
+            if packed.is_none() {
+                let child_key = builder
+                    .build_load(pointer, node_field(child, NODE_ENTRY)?, "")?
+                    .into_pointer_value();
+                fetch(child_key)?;
+            }
             for below in [NODE_LEFT, NODE_RIGHT] {
                 let grandchild = builder
                     .build_load(pointer, node_field(child, below)?, "")?
@@ -2167,6 +2303,42 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 fetch(grandchild)?;
             }
         }
+        let mut below_from = Vec::new();
+        let mut done_from = vec![step];
+        if let Some((whole, fits, word)) = packed {
+            let quick = context.append_basic_block(function, "quick");
+            let same = context.append_basic_block(function, "same");
+            let full = context.append_basic_block(function, "full");
+            let length = builder
+                .build_load(i32_type, node_field(node_value, NODE_KEY_LENGTH)?, "")?
+                .into_int_value();
+            let length = builder.build_int_z_extend(length, i64_type, "")?;
+            let both = builder.build_and(length, fits, "")?;
+            let both = builder.build_int_compare(
+                IntPredicate::EQ,
+                both,
+                i64_type.const_int(1, false),
+                "",
+            )?;
+            builder.build_conditional_branch(both, quick, full)?;
+            builder.position_at_end(quick);
+            let other = builder
+                .build_load(i64_type, node_field(node_value, NODE_KEY_WORD)?, "")?
+                .into_int_value();
+            let below = builder.build_int_compare(IntPredicate::ULT, word, other, "")?;
+            below_from.push((below, quick));
+            let equal = builder.build_int_compare(IntPredicate::EQ, word, other, "")?;
+            builder.build_conditional_branch(equal, same, next)?;
+            builder.position_at_end(same);
+            if whole {
+                builder.build_unconditional_branch(done)?;
+                done_from.push(same);
+            } else {
+                builder.build_unconditional_branch(full)?;
+            }
+            builder.position_at_end(full);
+        }
+        let compared = builder.get_insert_block().expect("a block");
         let node_entry = node_field(node_value, NODE_ENTRY)?;
         let order = builder
             .build_call(compare, &[key.into(), node_entry.into()], "order")?
@@ -2176,11 +2348,18 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .into_int_value();
         let equal =
             builder.build_int_compare(IntPredicate::EQ, order, i64_type.const_zero(), "")?;
+        let below =
+            builder.build_int_compare(IntPredicate::SLT, order, i64_type.const_zero(), "")?;
+        below_from.push((below, compared));
+        done_from.push(compared);
         builder.build_conditional_branch(equal, done, next)?;
 
         builder.position_at_end(next);
-        let below =
-            builder.build_int_compare(IntPredicate::SLT, order, i64_type.const_zero(), "")?;
+        let below = builder.build_phi(context.bool_type(), "below")?;
+        for (value, block) in &below_from {
+            below.add_incoming(&[(value, *block)]);
+        }
+        let below = below.as_basic_value().into_int_value();
         let child = builder.build_select(below, children[0], children[1], "child")?;
         node.add_incoming(&[(&child, next)]);
         owned.add_incoming(&[(&owned_here, next)]);
@@ -2188,9 +2367,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
         builder.position_at_end(done);
         let found = builder.build_phi(pointer, "found")?;
-        found.add_incoming(&[(&node_value, step), (&node_value, compare_block)]);
         let found_owned = builder.build_phi(context.bool_type(), "found.owned")?;
-        found_owned.add_incoming(&[(&owned_value, step), (&owned_here, compare_block)]);
+        for &block in &done_from {
+            found.add_incoming(&[(&node_value, block)]);
+            let owned = if block == step {
+                owned_value
+            } else {
+                owned_here
+            };
+            found_owned.add_incoming(&[(&owned, block)]);
+        }
         let found = found.as_basic_value().into_pointer_value();
         let result = match stamp {
             Some(stamp) => builder

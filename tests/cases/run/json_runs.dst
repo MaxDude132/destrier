@@ -44,3 +44,12 @@ print(match parse(long) {
     Failure(error) => error.to_string()
     value => (value.as_text() ?? "").length().to_string()
 })
+// Written: runs of letters beyond ASCII, with what needs a `\` between them.
+for text in ["naïve café", "日本語\n😀\"é\"", "é{bell}è\\ê", "{"é".repeat(40)}\t{"a".repeat(40)}", ""] {
+    written = Json.Text(text).to_string()
+    print(written)
+    print(match parse(written) {
+        Failure(_) => false
+        value => (value.as_text() ?? "?") == text
+    })
+}

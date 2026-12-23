@@ -1,0 +1,84 @@
+// A field read for a short use is lent by its object, not counted (spec
+// item 384): the object keeps it, also when the same expression takes
+// another field of it, copies it, or drops what was made of it.
+class Address {
+    city: String
+    lines: List<String>
+}
+
+class Person {
+    name: String
+    age: Int
+    address: Address
+    nickname: String?
+    greet: (String) -> String
+
+    fun older(other: Person) -> Bool {
+        self.age > other.age
+    }
+
+    fun label() -> String {
+        self.name + "/" + self.address.city
+    }
+}
+
+fun shout(text: String) -> String {
+    text + "!"
+}
+
+fun person(index: Int) -> Person {
+    Person(
+        "person {index}",
+        9223372036854775807 + index,
+        Address("city {index}", ["line {index}", "second"]),
+        if index % 2 == 0 { "nick {index}" } else { none },
+        shout,
+    )
+}
+
+fun joined(lines: List<String>, more: List<String>) -> String {
+    lines.join("+") + "|" + more.join("+")
+}
+
+fun nick(of: Person) -> String {
+    present = of.nickname? { true } else { false }
+    if present && of.name.starts_with("person") {
+        of.nickname ?? "none"
+    } else {
+        "no nickname"
+    }
+}
+
+ada = person(1)
+bob = person(2)
+print(ada.age + bob.age)
+print(ada.age == bob.age - 1)
+print(bob.older(ada))
+print(ada.label())
+print(ada.greet(ada.address.city))
+print(nick(ada))
+print(nick(bob))
+print(bob.nickname? { bob.nickname.length() } else { 0 })
+print(joined(ada.address.lines, ada.address.lines.append("third")))
+print(ada.address.lines.length())
+print(ada.address.city == person(1).address.city)
+
+// The field taken last, beside one that is lent.
+fun moved(index: Int) -> String {
+    address = Address("here", ["one {index}"])
+    joined(address.lines, address.with(lines = address.lines.append("two")).lines) + address.city
+}
+print(moved(3))
+
+fun grown(address: Address, index: Int) -> Address {
+    Address(address.city + "{index}", address.lines.append("{address.city.length()}"))
+}
+print((0..5).fold(Address("c", []), grown).lines)
+
+for line in ada.address.lines {
+    print(line + ada.name)
+}
+print(match bob.address.lines {
+    [first, second] => first + second
+    _ => "other"
+})
