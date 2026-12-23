@@ -432,6 +432,8 @@ show(email.message_from_bytes(sys.stdin.buffer.read(), policy=email.policy.defau
         use std::io::Write;
         let mut python = Command::new("python3")
             .args(["-c", reader])
+            // Windows prints in the code page of the system otherwise.
+            .env("PYTHONIOENCODING", "utf-8")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .spawn()
