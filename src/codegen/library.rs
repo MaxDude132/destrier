@@ -1154,7 +1154,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ));
                 };
                 let info = self.type_info(&CType::Class(instance))?;
-                let builder = self.pair_builder(instance)?;
+                let builder = self.pair_builder(instance, [&CType::Int, element], span)?;
                 Value {
                     value: self.call_runtime_value(
                         "destrier_list_with_index",
@@ -1315,7 +1315,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return Err(CodegenError::new("internal error: zip gives pairs", span));
         };
         let info = self.type_info(&CType::Class(instance))?;
-        let builder = self.pair_builder(instance)?;
+        let items = |ty: &CType| match ty {
+            CType::List(item) | CType::Generator(item) => (**item).clone(),
+            _ => CType::Never,
+        };
+        let given = [items(&receiver.ty), items(&other.ty)];
+        let builder = self.pair_builder(instance, [&given[0], &given[1]], span)?;
         let lazy =
             |this: &Self, value: &Value<'ctx>| this.flag(matches!(value.ty, CType::Generator(_)));
         let zipped = self.call_runtime_value(
@@ -2666,7 +2671,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     return Err(CodegenError::new("internal error: entries are pairs", span));
                 };
                 let info = self.type_info(&CType::Class(instance))?;
-                let builder = self.pair_builder(instance)?;
+                let builder = self.pair_builder(instance, [key_type, value_type], span)?;
                 let entries = self.call_runtime_value(
                     "destrier_map_entries",
                     &[
@@ -2919,7 +2924,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     /// `void build(ptr first, ptr second, ptr out)`: a pair object from two
     /// owned values in memory, for the runtime.
-    pub(super) fn pair_builder(&mut self, instance: usize) -> Result<FunctionValue<'ctx>> {
+    pub(super) fn pair_builder(
+        &mut self,
+        instance: usize,
+        given: [&CType; 2],
+        span: Span,
+    ) -> Result<FunctionValue<'ctx>> {
         let pointer = self.pointer_type();
         let function_type = self
             .context
@@ -2930,6 +2940,11 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .module
             .add_function(&name, function_type, Some(Linkage::Private));
         let fields = self.instances[instance].fields.clone();
+        // Of a list that holds nothing, the builder is never called.
+        let given = [0, 1].map(|index| match given[index] {
+            CType::Never => fields[index].clone(),
+            ty => ty.clone(),
+        });
         let (result, _) = self.with_function(function, Returns::Known(CType::Unit), |this| {
             let first = function
                 .get_nth_param(0)
@@ -2940,19 +2955,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .expect("second")
                 .into_pointer_value();
             let out = function.get_nth_param(2).expect("out").into_pointer_value();
-            let first = Value {
-                value: this
-                    .builder
-                    .build_load(this.llvm_type(&fields[0]), first, "")?,
-                ty: fields[0].clone(),
-            };
-            let second = Value {
-                value: this
-                    .builder
-                    .build_load(this.llvm_type(&fields[1]), second, "")?,
-                ty: fields[1].clone(),
-            };
-            let pair = this.build_object(instance, vec![first, second], Span::default())?;
+            let mut parts = Vec::new();
+            for ((pointer, given), field) in [first, second].into_iter().zip(&given).zip(&fields) {
+                let value = Value {
+                    value: this
+                        .builder
+                        .build_load(this.llvm_type(given), pointer, "")?,
+                    ty: given.clone(),
+                };
+                parts.push(Value {
+                    value: this.convert(value, field, span)?,
+                    ty: field.clone(),
+                });
+            }
+            let pair = this.build_object(instance, parts, span)?;
             this.builder.build_store(out, pair.value)?;
             this.builder.build_return(None)?;
             Ok(())

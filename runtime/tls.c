@@ -42,6 +42,13 @@
 #include "mbedtls/x509_crt.h"
 #include "psa/crypto.h"
 
+// TLS 1.3 keeps its keys in one table for the whole process: without its
+// locks, connections opened at the same time on several threads now and then
+// fail.
+#if !defined(MBEDTLS_THREADING_C) || !defined(MBEDTLS_THREADING_PTHREAD)
+#error "Mbed TLS must be built with its locks (mbedtls_config.h)"
+#endif
+
 // ----- Random bytes ---------------------------------------------------------------
 
 static pthread_once_t random_once = PTHREAD_ONCE_INIT;

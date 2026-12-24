@@ -3228,7 +3228,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // An object released at the end of the scope, or when the body
         // leaves the function early, like a generator's iterator.
         self.bind(" cursor", cursor, CType::Generator(pair.clone()), true);
-        let builder = self.pair_builder(instance)?;
+        let CType::Map(key, value) = source.ty.clone() else {
+            return Err(CodegenError::new(
+                "internal error: entries of a map",
+                iterable.span,
+            ));
+        };
+        let builder = self.pair_builder(instance, [&key, &value], iterable.span)?;
         let slot = self.entry_alloca(&pair)?;
         let header = self.append_block("for.header");
         let body_start = self.append_block("for.body");
