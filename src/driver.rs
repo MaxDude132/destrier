@@ -1388,6 +1388,9 @@ impl RuntimeSource {
             }
         } else {
             flags.push("-DDESTRIER_MIMALLOC".into());
+            // What a rendered page asks its own server.
+            flags.push("-DDESTRIER_HTTP_OWN".into());
+            parts.push(("http_native.c", HTTP_NATIVE_RUNTIME));
         }
         // First: the server and the `sql` module report to it.
         if uses.observe || uses.server {

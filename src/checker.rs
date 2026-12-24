@@ -6410,12 +6410,18 @@ impl Checker {
             });
         }
         if short == "ui_kept" {
-            // `ui_kept(app, desk, like, make)`: `make()`, a list of the type
-            // `like` is, or what it gave last for the same two objects.
+            // `ui_kept(app, desk, place, like, make)`: `make()`, a list of the type
+            // `like` is, or what it gave last for the same three objects.
             let any = |name: &str| (name.to_string(), Type::Error);
-            let parameters = [any("app"), any("desk"), any("like"), any("make")];
+            let parameters = [
+                any("app"),
+                any("desk"),
+                any("place"),
+                any("like"),
+                any("make"),
+            ];
             let matched = self.match_arguments(&parameters, arguments, span, "`ui_kept`");
-            return Some(match matched.get(2) {
+            return Some(match matched.get(3) {
                 Some(Some((ty @ Type::List(_), _))) => ty.clone(),
                 _ => Type::Error,
             });
@@ -6931,6 +6937,22 @@ impl Checker {
                     ("tables".to_string(), Type::String),
                 ],
                 Type::Int,
+            ),
+            // The text with each `?` numbered from `start` on.
+            "sql_numbered" => (
+                vec![
+                    ("text".to_string(), Type::String),
+                    ("start".to_string(), Type::Int),
+                ],
+                Type::String,
+            ),
+            // `$first, $first + 1, ...`.
+            "sql_places" => (
+                vec![
+                    ("first".to_string(), Type::Int),
+                    ("count".to_string(), Type::Int),
+                ],
+                Type::String,
             ),
             // A cell of a statement's result (`sql.Rows`).
             "sql_int" => (

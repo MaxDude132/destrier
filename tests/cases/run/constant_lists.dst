@@ -1,0 +1,40 @@
+// Lists and texts written out in the program are constants: what is made
+// from one is new, and the next evaluation gives the same again.
+class Rule {
+    kinds: List<String>
+    css: String
+}
+
+fun rules() -> List<Rule> {
+    [Rule([], "a" + "b" + "c"), Rule(["x", "y"], "d")]
+}
+
+fun numbers() -> List<Int> {
+    [3, 1, 2]
+}
+
+fun doubled(number: Int) -> Int {
+    number * 2
+}
+
+fun css_of(rule: Rule) -> String {
+    rule.css + rule.kinds.join("-")
+}
+
+fun main() {
+    print(numbers().append(9))
+    print(numbers().sorted())
+    print(numbers().map(doubled))
+    print(numbers().reversed())
+    print(numbers())
+    print(rules().map(css_of))
+    print([1.5, 2.5])
+    print([true, false, true])
+    print([[1], [], [2, 3]])
+    print(["a" -> 1, "b" -> 2])
+    print([1, none, 3].present())
+    print(numbers() + numbers())
+    print(numbers())
+    print("one " + "two " + "{numbers().length()}" + " three" + " four")
+}
+main()

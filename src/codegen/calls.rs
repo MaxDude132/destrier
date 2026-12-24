@@ -1432,7 +1432,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "graphics_requests" => vec!["text".into()],
             "sound_kind" => vec!["file".into()],
             "ui_target" => Vec::new(),
-            "ui_kept" => vec!["app".into(), "desk".into(), "like".into(), "make".into()],
+            "ui_kept" => ["app", "desk", "place", "like", "make"]
+                .map(Into::into)
+                .to_vec(),
             "sound_run" => vec!["numbers".into(), "files".into(), "names".into()],
             "sound_wait" => vec!["channel".into()],
             "sound_ready" => vec![],
@@ -1507,6 +1509,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 "parameters".into(),
             ],
             "sql_version" => vec!["name".into(), "tables".into()],
+            "sql_places" => vec!["first".into(), "count".into()],
+            "sql_numbered" => vec!["text".into(), "start".into()],
             "sql_int" | "sql_float" | "sql_text" => vec!["cells".into(), "index".into()],
             "http_open" => Vec::new(),
             "http_close" => vec!["client".into()],
@@ -2084,8 +2088,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
             }
             "ui_kept" => {
-                let [app, desk, like, make] =
-                    <[Value<'ctx>; 4]>::try_from(values).expect("four arguments");
+                let [app, desk, place, like, make] =
+                    <[Value<'ctx>; 5]>::try_from(values).expect("five arguments");
                 let CType::Function(function_type) = make.ty.clone() else {
                     return Err(CodegenError::new(
                         "internal error: `ui_kept` takes a function",
@@ -2093,16 +2097,24 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ));
                 };
                 let adapter = self.adapter(&function_type)?;
+                // A state that is no object (a number, an enum's value) has
+                // no address to know it by: nothing is kept.
+                let known = if desk.value.is_pointer_value() {
+                    desk.value
+                } else {
+                    self.null().into()
+                };
                 let kept = self.call_runtime_value(
                     "destrier_ui_kept",
                     &[
                         app.value,
-                        desk.value,
+                        known,
+                        place.value,
                         make.value,
                         adapter.as_global_value().as_pointer_value().into(),
                     ],
                 )?;
-                for value in [&app, &desk, &like, &make] {
+                for value in [&app, &desk, &place, &like, &make] {
                     self.release(value.value, &value.ty)?;
                 }
                 Value {
@@ -2745,6 +2757,28 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Value {
                     value: version,
                     ty: CType::Int,
+                }
+            }
+            "sql_numbered" => {
+                let [text, start] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let numbered =
+                    self.call_runtime_value("destrier_sql_numbered", &[text.value, start.value])?;
+                self.release(text.value, &CType::String)?;
+                self.release(start.value, &CType::Int)?;
+                Value {
+                    value: numbered,
+                    ty: CType::String,
+                }
+            }
+            "sql_places" => {
+                let [first, count] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let places =
+                    self.call_runtime_value("destrier_sql_places", &[first.value, count.value])?;
+                self.release(first.value, &CType::Int)?;
+                self.release(count.value, &CType::Int)?;
+                Value {
+                    value: places,
+                    ty: CType::String,
                 }
             }
             "sql_int" | "sql_float" => {

@@ -26,6 +26,7 @@
 // TLS from the bundled libraries (tls.c), when `dst` carries them for this
 // system: weak, so that a program links without them and only HTTPS fails.
 typedef struct DestrierTls DestrierTls;
+#ifdef DESTRIER_HTTP_NATIVE
 __attribute__((weak)) DestrierTls *destrier_tls_start(int socket, const char *host, int verify,
                                                       const char *root_file, char **error);
 __attribute__((weak)) int destrier_tls_send(DestrierTls *tls, const unsigned char *bytes,
@@ -33,6 +34,11 @@ __attribute__((weak)) int destrier_tls_send(DestrierTls *tls, const unsigned cha
 __attribute__((weak)) long destrier_tls_receive(DestrierTls *tls, unsigned char *bytes,
                                                 size_t length);
 __attribute__((weak)) void destrier_tls_end(DestrierTls *tls);
+#endif
+
+// The error of a request that is libcurl's to make, where there is one
+// (DESTRIER_HTTP_OWN).
+#define HTTP_ELSEWHERE "(a request for libcurl)"
 
 struct CurlList {
     char *data;
@@ -217,15 +223,19 @@ typedef struct NativeConnection {
     size_t start, end;
     // When the request must be done (milliseconds of the monotonic clock), or 0.
     int64_t deadline;
+    // The socket's timeout as last set, in milliseconds.
+    int64_t timeout;
 } NativeConnection;
 
 static void native_close(NativeConnection *connection) {
     if (connection == NULL) {
         return;
     }
+#ifdef DESTRIER_HTTP_NATIVE
     if (connection->tls != NULL) {
         destrier_tls_end(connection->tls);
     }
+#endif
     if (connection->socket >= 0) {
         close(connection->socket);
     }
@@ -247,6 +257,12 @@ static void native_time_left(NativeConnection *connection) {
     if (left < 1) {
         left = 1;
     }
+    // Close enough as it is: a connection kept for the next request needs
+    // no two system calls each time.
+    if (connection->timeout >= left && connection->timeout - left <= left / 16) {
+        return;
+    }
+    connection->timeout = left;
     struct timeval timeout = {.tv_sec = left / 1000, .tv_usec = (left % 1000) * 1000};
     setsockopt(connection->socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
     setsockopt(connection->socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
@@ -254,9 +270,11 @@ static void native_time_left(NativeConnection *connection) {
 
 static bool native_send(NativeConnection *connection, const char *bytes, size_t length) {
     native_time_left(connection);
+#ifdef DESTRIER_HTTP_NATIVE
     if (connection->tls != NULL) {
         return destrier_tls_send(connection->tls, (const unsigned char *)bytes, length) == 0;
     }
+#endif
     while (length > 0) {
         ssize_t sent = send(connection->socket, bytes, length, MSG_NOSIGNAL);
         if (sent <= 0) {
@@ -284,10 +302,13 @@ static bool native_fill(NativeConnection *connection) {
     native_time_left(connection);
     size_t room = sizeof connection->buffer - connection->end;
     long got;
+#ifdef DESTRIER_HTTP_NATIVE
     if (connection->tls != NULL) {
         got = destrier_tls_receive(connection->tls,
                                    (unsigned char *)connection->buffer + connection->end, room);
-    } else {
+    } else
+#endif
+    {
         do {
             got = recv(connection->socket, connection->buffer + connection->end, room, 0);
         } while (got < 0 && errno == EINTR);
@@ -490,10 +511,17 @@ static int native_connect(NativeCurl *handle, NativeUrl *url, int64_t deadline) 
 // A new connection, with TLS for https; NULL (and `*result` set) when it fails.
 static NativeConnection *native_open(NativeCurl *handle, NativeUrl *url, int64_t deadline,
                                      int *result) {
+#ifdef DESTRIER_HTTP_NATIVE
     if (url->secure && destrier_tls_start == NULL) {
         *result = native_fail(handle, "HTTPS needs TLS, which this `dst` lacks for this system");
         return NULL;
     }
+#else
+    if (url->secure) {
+        *result = native_fail(handle, HTTP_ELSEWHERE);
+        return NULL;
+    }
+#endif
     NativeConnection *connection = calloc(1, sizeof(NativeConnection));
     if (connection == NULL) {
         out_of_memory();
@@ -505,6 +533,7 @@ static NativeConnection *native_open(NativeCurl *handle, NativeUrl *url, int64_t
         *result = 1;
         return NULL;
     }
+#ifdef DESTRIER_HTTP_NATIVE
     if (url->secure) {
         char *problem = NULL;
         int verify = !handle->verify_peer ? 0 : handle->verify_host ? 2 : 1;
@@ -518,6 +547,7 @@ static NativeConnection *native_open(NativeCurl *handle, NativeUrl *url, int64_t
             return NULL;
         }
     }
+#endif
     return connection;
 }
 
@@ -703,6 +733,14 @@ static int native_exchange(NativeCurl *handle, const char *url_text, const char 
                 free(*location);
                 *location = strdup(value);
             }
+#ifndef DESTRIER_HTTP_NATIVE
+            // Compressed: libcurl undoes that.
+            if (strncasecmp(header, "Content-Encoding:", 17) == 0) {
+                free(header);
+                result = native_fail(handle, HTTP_ELSEWHERE);
+                goto done;
+            }
+#endif
             free(header);
         }
         if (code >= 200 || code == 101) {
@@ -844,15 +882,15 @@ static int native_easy_perform(Curl *given) {
     return result;
 }
 
-static void native_curl(void) {
-    curl.easy_init = native_easy_init;
-    curl.easy_setopt = native_easy_setopt;
-    curl.easy_perform = native_easy_perform;
-    curl.easy_getinfo = native_easy_getinfo;
-    curl.easy_cleanup = native_easy_cleanup;
-    curl.easy_reset = native_easy_reset;
-    curl.easy_strerror = native_easy_strerror;
-    curl.slist_append = native_slist_append;
-    curl.slist_free_all = native_slist_free_all;
-    curl.global_init = native_global_init;
+static void native_curl(CurlCalls *calls) {
+    calls->easy_init = native_easy_init;
+    calls->easy_setopt = native_easy_setopt;
+    calls->easy_perform = native_easy_perform;
+    calls->easy_getinfo = native_easy_getinfo;
+    calls->easy_cleanup = native_easy_cleanup;
+    calls->easy_reset = native_easy_reset;
+    calls->easy_strerror = native_easy_strerror;
+    calls->slist_append = native_slist_append;
+    calls->slist_free_all = native_slist_free_all;
+    calls->global_init = native_global_init;
 }

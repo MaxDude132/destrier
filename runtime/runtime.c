@@ -8861,7 +8861,7 @@ List *destrier_json_decode(String *text, const JsonPlan *plan, const TypeInfo *i
 typedef void Curl;
 typedef struct CurlList CurlList;
 
-static struct {
+typedef struct CurlCalls {
     void *(*easy_init)(void);
     int (*easy_setopt)(Curl *, int, ...);
     int (*easy_perform)(Curl *);
@@ -8873,7 +8873,9 @@ static struct {
     void (*slist_free_all)(CurlList *);
     int (*global_init)(long);
     const char *problem;
-} curl;
+} CurlCalls;
+
+static CurlCalls curl;
 
 static pthread_once_t curl_once = PTHREAD_ONCE_INIT;
 
@@ -8902,13 +8904,13 @@ enum {
 };
 
 #ifdef DESTRIER_HTTP_NATIVE
-static void native_curl(void);
+static void native_curl(CurlCalls *calls);
 #endif
 
 static void load_curl(void) {
 #ifdef DESTRIER_HTTP_NATIVE
     // Requests made by the runtime itself (http_native.c).
-    native_curl();
+    native_curl(&curl);
     return;
 #endif
     const char *names[] = {"libcurl.so.4", "libcurl.so", "libcurl-gnutls.so.4",
@@ -8972,7 +8974,7 @@ static size_t http_body(char *bytes, size_t size, size_t count, void *data) {
     return size * count;
 }
 
-#ifdef DESTRIER_HTTP_NATIVE
+#if defined(DESTRIER_HTTP_NATIVE) || defined(DESTRIER_HTTP_OWN)
 #include "http_native.c"
 #endif
 
@@ -8998,12 +9000,12 @@ static size_t http_header(char *bytes, size_t size, size_t count, void *data) {
 // the status code on the first line, then the status line and the header
 // lines of the response, an empty line, and the body; on failure, NULL with
 // the reason in `error`.
-static String *http_exchange(Curl *handle, String *method, String *url, String *headers,
+static String *http_exchange(const CurlCalls *calls, Curl *handle, String *method, String *url, String *headers,
                              String *body, int64_t timeout_word, String **error);
 // The request itself; `http_exchange` is this, or puts it in a span of the
 // trace first (observe.c).
 #ifdef DESTRIER_OBSERVE
-static String *http_exchange_plain(Curl *handle, String *method, String *url, String *headers,
+static String *http_exchange_plain(const CurlCalls *calls, Curl *handle, String *method, String *url, String *headers,
                                    String *body, int64_t timeout_word, String **error);
 #else
 #define http_exchange_plain http_exchange
@@ -9026,8 +9028,75 @@ static pthread_mutex_t page_handles_lock = PTHREAD_MUTEX_INITIALIZER;
 static Curl **page_handles = NULL;
 static size_t page_handle_count = 0;
 
+#ifdef DESTRIER_HTTP_OWN
+// Reads from the page's own server, over loopback, go by the runtime's own
+// client (http_native.c): a write and a read, where libcurl sets up and
+// polls for several times that. What only libcurl does (TLS, compressed
+// bodies) is asked of it instead: `HTTP_ELSEWHERE`.
+static Curl **own_handles = NULL;
+static size_t own_handle_count = 0;
+
+static bool own_server_reads(const String *method, const String *url) {
+    if (strncmp(url->bytes, "http://", 7) != 0 || strcmp(method->bytes, "GET") != 0) {
+        return false;
+    }
+    for (int64_t index = 0; index < url->length; index++) {
+        unsigned char byte = (unsigned char)url->bytes[index];
+        if (byte <= ' ' || byte == 0x7f) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The answer, or NULL with `error` set; NULL without one when libcurl must
+// make the request.
+static String *own_server_read(String *method, String *url, String *headers, String *body,
+                               int64_t timeout_word, String **error) {
+    static CurlCalls own;
+    pthread_mutex_lock(&page_handles_lock);
+    if (own.easy_init == NULL) {
+        native_curl(&own);
+    }
+    Curl *handle = own_handle_count > 0 ? own_handles[--own_handle_count] : NULL;
+    pthread_mutex_unlock(&page_handles_lock);
+    if (handle != NULL) {
+        own.easy_reset(handle);
+    } else {
+        handle = own.easy_init();
+        if (handle == NULL) {
+            out_of_memory();
+        }
+    }
+    *error = NULL;
+    String *answer = http_exchange(&own, handle, method, url, headers, body, timeout_word, error);
+    pthread_mutex_lock(&page_handles_lock);
+    own_handles = realloc(own_handles, (own_handle_count + 1) * sizeof(Curl *));
+    if (own_handles == NULL) {
+        out_of_memory();
+    }
+    own_handles[own_handle_count++] = handle;
+    pthread_mutex_unlock(&page_handles_lock);
+    if (answer == NULL && strcmp((*error)->bytes, HTTP_ELSEWHERE) == 0) {
+        destrier_release(*error);
+        *error = NULL;
+    }
+    return answer;
+}
+#endif
+
 String *destrier_http(String *method, String *url, String *headers, String *body,
                     int64_t timeout_word, String **error) {
+#ifdef DESTRIER_HTTP_OWN
+    const char *base = page_serving ? getenv("DESTRIER_PAGE_BASE") : NULL;
+    if (base != NULL && base[0] != '\0' && strncmp(url->bytes, base, strlen(base)) == 0 &&
+        own_server_reads(method, url)) {
+        String *answer = own_server_read(method, url, headers, body, timeout_word, error);
+        if (answer != NULL || *error != NULL) {
+            return answer;
+        }
+    }
+#endif
     pthread_once(&curl_once, load_curl);
     if (curl.problem != NULL) {
         *error = string_from_c(curl.problem);
@@ -9054,7 +9123,7 @@ String *destrier_http(String *method, String *url, String *headers, String *body
         *error = string_from_c("cannot start an HTTP request");
         return NULL;
     }
-    String *answer = http_exchange(handle, method, url, headers, body, timeout_word, error);
+    String *answer = http_exchange(&curl, handle, method, url, headers, body, timeout_word, error);
     if (kept && answer != NULL) {
         pthread_mutex_lock(&page_handles_lock);
         page_handles = realloc(page_handles, (page_handle_count + 1) * sizeof(Curl *));
@@ -9147,7 +9216,7 @@ String *destrier_http_client(int64_t number_word, String *method, String *url, S
         // The options of the last request go; its connection stays.
         curl.easy_reset(handle);
     }
-    String *answer = http_exchange(handle, method, url, headers, body, timeout_word, error);
+    String *answer = http_exchange(&curl, handle, method, url, headers, body, timeout_word, error);
     bool kept = false;
     pthread_mutex_lock(&http_clients_lock);
     if (number >= 1 && (size_t)number <= http_client_count && http_clients[number - 1].open) {
@@ -9168,7 +9237,7 @@ String *destrier_http_client(int64_t number_word, String *method, String *url, S
 
 // Sets the options of one request on `handle` but those for its body and
 // headers; gives the list of header lines to free after the request.
-static CurlList *http_setup(Curl *handle, String *method, String *url, String *headers,
+static CurlList *http_setup(const CurlCalls *calls, Curl *handle, String *method, String *url, String *headers,
                             String *body, char *problem) {
     CurlList *list = NULL;
     const char *line = headers->bytes;
@@ -9178,7 +9247,7 @@ static CurlList *http_setup(Curl *handle, String *method, String *url, String *h
         char *copy = allocate_bytes(length + 1);
         memcpy(copy, line, length);
         copy[length] = '\0';
-        list = curl.slist_append(list, copy);
+        list = calls->slist_append(list, copy);
         free(copy);
         line += length + (end == NULL ? 0 : 1);
     }
@@ -9212,56 +9281,56 @@ static CurlList *http_setup(Curl *handle, String *method, String *url, String *h
                 char *copy = allocate_bytes(length + 1);
                 memcpy(copy, at, length);
                 copy[length] = '\0';
-                list = curl.slist_append(list, copy);
+                list = calls->slist_append(list, copy);
                 free(copy);
             }
             at += length + (end == NULL ? 0 : 1);
         }
     }
-    curl.easy_setopt(handle, CURL_URL, url->bytes);
-    curl.easy_setopt(handle, CURL_NOSIGNAL, 1L);
-    curl.easy_setopt(handle, CURL_FOLLOWLOCATION, 1L);
-    curl.easy_setopt(handle, CURL_ACCEPT_ENCODING, "");
-    curl.easy_setopt(handle, CURL_ERRORBUFFER, problem);
-    curl.easy_setopt(handle, CURL_HTTPHEADER, list);
+    calls->easy_setopt(handle, CURL_URL, url->bytes);
+    calls->easy_setopt(handle, CURL_NOSIGNAL, 1L);
+    calls->easy_setopt(handle, CURL_FOLLOWLOCATION, 1L);
+    calls->easy_setopt(handle, CURL_ACCEPT_ENCODING, "");
+    calls->easy_setopt(handle, CURL_ERRORBUFFER, problem);
+    calls->easy_setopt(handle, CURL_HTTPHEADER, list);
     // A page rendered by its own server asks that server over loopback
     // (DESTRIER_PAGE_BASE, https://127.0.0.1:<port> when it serves HTTPS),
     // where its certificate names another host: that server is trusted.
     const char *own = getenv("DESTRIER_PAGE_BASE");
     if (own != NULL && strncmp(own, "https://127.0.0.1:", 18) == 0 &&
         strncmp(url->bytes, own, strlen(own)) == 0) {
-        curl.easy_setopt(handle, CURL_SSL_VERIFYPEER, 0L);
-        curl.easy_setopt(handle, CURL_SSL_VERIFYHOST, 0L);
+        calls->easy_setopt(handle, CURL_SSL_VERIFYPEER, 0L);
+        calls->easy_setopt(handle, CURL_SSL_VERIFYHOST, 0L);
     }
     if (strcmp(method->bytes, "HEAD") == 0) {
-        curl.easy_setopt(handle, CURL_NOBODY, 1L);
+        calls->easy_setopt(handle, CURL_NOBODY, 1L);
     } else if (strcmp(method->bytes, "GET") != 0) {
-        curl.easy_setopt(handle, CURL_CUSTOMREQUEST, method->bytes);
-        curl.easy_setopt(handle, CURL_POSTFIELDSIZE_LARGE, (long long)body->length);
-        curl.easy_setopt(handle, CURL_POSTFIELDS, body->bytes);
+        calls->easy_setopt(handle, CURL_CUSTOMREQUEST, method->bytes);
+        calls->easy_setopt(handle, CURL_POSTFIELDSIZE_LARGE, (long long)body->length);
+        calls->easy_setopt(handle, CURL_POSTFIELDS, body->bytes);
     }
     return list;
 }
 
-static String *http_exchange_plain(Curl *handle, String *method, String *url, String *headers,
+static String *http_exchange_plain(const CurlCalls *calls, Curl *handle, String *method, String *url, String *headers,
                                    String *body, int64_t timeout_word, String **error) {
     char problem[256] = "";
     Buffer received = {0}, head = {0};
-    CurlList *list = http_setup(handle, method, url, headers, body, problem);
+    CurlList *list = http_setup(calls, handle, method, url, headers, body, problem);
     int64_t milliseconds = is_small(timeout_word) ? timeout_word >> 1 : 0;
-    curl.easy_setopt(handle, CURL_WRITEFUNCTION, http_body);
-    curl.easy_setopt(handle, CURL_WRITEDATA, &received);
-    curl.easy_setopt(handle, CURL_HEADERFUNCTION, http_header);
-    curl.easy_setopt(handle, CURL_HEADERDATA, &head);
+    calls->easy_setopt(handle, CURL_WRITEFUNCTION, http_body);
+    calls->easy_setopt(handle, CURL_WRITEDATA, &received);
+    calls->easy_setopt(handle, CURL_HEADERFUNCTION, http_header);
+    calls->easy_setopt(handle, CURL_HEADERDATA, &head);
     if (milliseconds > 0) {
-        curl.easy_setopt(handle, CURL_TIMEOUT_MS, (long)milliseconds);
+        calls->easy_setopt(handle, CURL_TIMEOUT_MS, (long)milliseconds);
     }
-    int code = curl.easy_perform(handle);
+    int code = calls->easy_perform(handle);
     long status = 0;
-    curl.easy_getinfo(handle, CURL_RESPONSE_CODE, &status);
-    curl.slist_free_all(list);
+    calls->easy_getinfo(handle, CURL_RESPONSE_CODE, &status);
+    calls->slist_free_all(list);
     if (code != 0) {
-        *error = string_from_c(problem[0] != '\0' ? problem : curl.easy_strerror(code));
+        *error = string_from_c(problem[0] != '\0' ? problem : calls->easy_strerror(code));
         free(received.bytes);
         free(head.bytes);
         return NULL;
@@ -12397,7 +12466,7 @@ static void *http_stream_thread(void *argument) {
         String *url = string_from_c(shared->url);
         String *headers = string_from_c(shared->headers);
         String *body = destrier_string_new(shared->body, shared->body_length);
-        CurlList *list = http_setup(handle, method, url, headers, body, problem);
+        CurlList *list = http_setup(&curl, handle, method, url, headers, body, problem);
         // The strings go at once (a leak check at the end of the program
         // must not find them while a stopped transfer winds down): curl
         // copied all but the body, which it reads from the plain copy.
@@ -12601,7 +12670,7 @@ String *destrier_http_download(String *method, String *url, String *headers, Str
     }
     char problem[256] = "";
     Buffer head = {0};
-    CurlList *list = http_setup(handle, method, url, headers, body, problem);
+    CurlList *list = http_setup(&curl, handle, method, url, headers, body, problem);
     int64_t milliseconds = is_small(timeout_word) ? timeout_word >> 1 : 0;
     curl.easy_setopt(handle, CURL_WRITEFUNCTION, http_file_body);
     curl.easy_setopt(handle, CURL_WRITEDATA, file);
@@ -15784,18 +15853,31 @@ static Adapter1 page_adapter;
 #include <sys/syscall.h>
 #endif
 
-// Reads exactly `length` bytes from `descriptor`. False at its end.
-static bool page_read_all(int descriptor, char *into, size_t length) {
+// The requests on standard input, read as they come: most in one piece.
+static char page_input[4096];
+static size_t page_input_start = 0;
+static size_t page_input_end = 0;
+
+// Reads exactly `length` bytes from standard input. False at its end.
+static bool page_read_all(char *into, size_t length) {
     size_t done = 0;
     while (done < length) {
-        ssize_t got = read(descriptor, into + done, length - done);
-        if (got < 0 && errno == EINTR) {
-            continue;
+        if (page_input_start == page_input_end) {
+            ssize_t got = read(0, page_input, sizeof page_input);
+            if (got < 0 && errno == EINTR) {
+                continue;
+            }
+            if (got <= 0) {
+                return false;
+            }
+            page_input_start = 0;
+            page_input_end = (size_t)got;
         }
-        if (got <= 0) {
-            return false;
-        }
-        done += (size_t)got;
+        size_t have = page_input_end - page_input_start;
+        size_t taken = have < length - done ? have : length - done;
+        memcpy(into + done, page_input + page_input_start, taken);
+        page_input_start += taken;
+        done += taken;
     }
     return true;
 }
@@ -15815,13 +15897,13 @@ static bool page_write_all(int descriptor, const char *bytes, size_t length) {
     return true;
 }
 
-// Reads a line of at most `room` - 1 bytes from `descriptor`, byte by byte
-// (the request's fields follow it). False at its end.
-static bool page_read_line(int descriptor, char *line, size_t room) {
+// Reads a line of at most `room` - 1 bytes from standard input. False at
+// its end.
+static bool page_read_line(char *line, size_t room) {
     size_t used = 0;
     for (;;) {
         char byte;
-        if (!page_read_all(descriptor, &byte, 1)) {
+        if (!page_read_all(&byte, 1)) {
             return false;
         }
         if (byte == '\n') {
@@ -15876,7 +15958,7 @@ static void page_serve(Closure *handler, Adapter1 adapter, const char *base) {
     destrier_retain(handler);
     for (;;) {
         char line[64];
-        if (!page_read_line(0, line, sizeof line)) {
+        if (!page_read_line(line, sizeof line)) {
             exit(0);
         }
         char *after = NULL;
@@ -15887,8 +15969,8 @@ static void page_serve(Closure *handler, Adapter1 adapter, const char *base) {
         }
         char *path = allocate_bytes((size_t)path_length + 1);
         char *headers = allocate_bytes((size_t)headers_length + 1);
-        if (!page_read_all(0, path, (size_t)path_length) ||
-            !page_read_all(0, headers, (size_t)headers_length)) {
+        if (!page_read_all(path, (size_t)path_length) ||
+            !page_read_all(headers, (size_t)headers_length)) {
             exit(0);
         }
         path[path_length] = '\0';
@@ -15907,10 +15989,14 @@ static void page_serve(Closure *handler, Adapter1 adapter, const char *base) {
         fflush(stderr);
         char length[32];
         int written = snprintf(length, sizeof length, "%lld\n", (long long)result->length);
-        if (!page_write_all(answers, length, (size_t)written) ||
-            !page_write_all(answers, result->bytes, (size_t)result->length)) {
+        // In one write, so that the server wakes once.
+        char *answer = allocate_bytes((size_t)written + (size_t)result->length);
+        memcpy(answer, length, (size_t)written);
+        memcpy(answer + written, result->bytes, (size_t)result->length);
+        if (!page_write_all(answers, answer, (size_t)written + (size_t)result->length)) {
             exit(0);
         }
+        free(answer);
         destrier_release(result);
     }
 }
@@ -16681,6 +16767,76 @@ bool destrier_sql_float(const List *cells, int64_t index, double *out) {
     const String *cell = sql_cell(cells, index);
     return cell != NULL && (cell->bytes[0] == 'r' || cell->bytes[0] == 'i') &&
            float_from_text(cell->bytes + 1, (size_t)cell->length - 1, out);
+}
+
+// The decimal digits of `value` (not negative) at `out`; gives their number.
+static size_t whole_digits(char *out, int64_t value) {
+    char reversed[20];
+    size_t count = 0;
+    do {
+        reversed[count++] = (char)('0' + value % 10);
+        value /= 10;
+    } while (value > 0);
+    for (size_t index = 0; index < count; index++) {
+        out[index] = reversed[count - 1 - index];
+    }
+    return count;
+}
+
+// `text` with each `?` numbered `$start`, `$start + 1`, ...
+String *destrier_sql_numbered(String *text, int64_t start_word) {
+    int64_t next = is_small(start_word) ? small_value(start_word) : 1;
+    size_t places = 0;
+    for (const char *at = text->bytes; (at = strchr(at, '?')) != NULL; at++) {
+        places++;
+    }
+    if (places == 0) {
+        destrier_retain(text);
+        return text;
+    }
+    String *numbered =
+        destrier_allocate((int64_t)sizeof(String) + text->length + (int64_t)places * 20 + 1, NULL);
+    char *out = numbered->bytes;
+    const char *from = text->bytes;
+    const char *end = text->bytes + text->length;
+    for (;;) {
+        const char *place = places > 0 ? strchr(from, '?') : NULL;
+        size_t length = (size_t)((place != NULL ? place : end) - from);
+        memcpy(out, from, length);
+        out += length;
+        if (place == NULL) {
+            break;
+        }
+        places--;
+        *out++ = '$';
+        out += whole_digits(out, next++);
+        from = place + 1;
+    }
+    *out = '\0';
+    numbered->length = out - numbered->bytes;
+    return numbered;
+}
+
+// `$first, $first + 1, ...` for `count` values.
+String *destrier_sql_places(int64_t first_word, int64_t count_word) {
+    int64_t first = is_small(first_word) ? small_value(first_word) : 1;
+    int64_t count = is_small(count_word) ? small_value(count_word) : 0;
+    if (count <= 0) {
+        return destrier_string_new("", 0);
+    }
+    char *text = allocate_bytes((size_t)count * 23);
+    size_t length = 0;
+    for (int64_t index = 0; index < count; index++) {
+        if (index > 0) {
+            text[length++] = ',';
+            text[length++] = ' ';
+        }
+        text[length++] = '$';
+        length += whole_digits(text + length, first + index);
+    }
+    String *places = destrier_string_new(text, (int64_t)length);
+    free(text);
+    return places;
 }
 
 // The text of a cell without its tag; NULL for a null one.

@@ -499,7 +499,7 @@ static void trace_send(void) {
         String *text = destrier_string_new(body.bytes, (int64_t)body.length);
         String *error = NULL;
         String *answer =
-            http_exchange_plain(handle, method, url, headers, text, small_word(10000), &error);
+            http_exchange_plain(&curl, handle, method, url, headers, text, small_word(10000), &error);
         if (answer == NULL) {
             problem = copy_text(error->bytes);
             destrier_release(error);
@@ -842,10 +842,10 @@ static char *trace_url_shown(const char *url) {
 }
 
 // An HTTP request, in a span of its own when tracing.
-static String *http_exchange(Curl *handle, String *method, String *url, String *headers,
+static String *http_exchange(const CurlCalls *calls, Curl *handle, String *method, String *url, String *headers,
                              String *body, int64_t timeout_word, String **error) {
     if (!tracing()) {
-        return http_exchange_plain(handle, method, url, headers, body, timeout_word, error);
+        return http_exchange_plain(calls, handle, method, url, headers, body, timeout_word, error);
     }
     TraceSpan span;
     trace_begin(&span, 3, method->bytes, NULL);
@@ -864,7 +864,7 @@ static String *http_exchange(Curl *handle, String *method, String *url, String *
     metric_text(&all, line);
     String *sent = destrier_string_new(all.bytes, (int64_t)all.length);
     free(all.bytes);
-    String *answer = http_exchange_plain(handle, method, url, sent, body, timeout_word, error);
+    String *answer = http_exchange_plain(calls, handle, method, url, sent, body, timeout_word, error);
     destrier_release(sent);
     if (answer == NULL) {
         span.problem = copy_text((*error)->bytes);

@@ -990,6 +990,8 @@ pub fn acts_on_nothing(short: &str) -> bool {
         | "json_token_position"
         | "sql_int"
         | "sql_float"
+        | "sql_places"
+        | "sql_numbered"
         | "sql_text"
         | "arguments"
         | "environment"

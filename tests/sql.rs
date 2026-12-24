@@ -791,6 +791,111 @@ run()!
     let _ = std::fs::remove_dir_all(&work);
 }
 
+/// On Postgres, statements stay prepared from one run to the next: what the
+/// server forgets or no longer accepts (`DEALLOCATE ALL`, a column of
+/// another type) is prepared again, alone and inside a block. Long lists go
+/// as one array, whatever is in their texts.
+#[test]
+fn postgres_kept_statements_follow_the_tables() {
+    let Ok(url) = std::env::var("DESTRIER_POSTGRES_URL") else {
+        eprintln!("skipped: set DESTRIER_POSTGRES_URL to test Postgres");
+        return;
+    };
+    let _database = postgres_lock();
+    let work = work("postgres-kept");
+    postgres_clear(&work, &url);
+    let program = build(
+        &work,
+        "kept",
+        &r##"from sql import postgres, SqlError
+
+database Shop on postgres(URL) {
+    table Item {
+        name: String unique
+        stock: Int
+    }
+}
+
+fun name_of(item: Item) -> String {
+    item.name
+}
+
+fun stock_of(name: String) -> Int ! SqlError {
+    Item.get(Item.name == name)!.stock
+}
+
+fun forget() -> () ! SqlError {
+    Shop.execute("DEALLOCATE ALL", tables = [])!
+    ()
+}
+
+fun retype_number() -> () ! SqlError {
+    Shop.execute("ALTER TABLE item ALTER COLUMN stock TYPE numeric", tables = [Item])!
+    ()
+}
+
+fun retype_int() -> () ! SqlError {
+    Shop.execute("ALTER TABLE item ALTER COLUMN stock TYPE bigint", tables = [Item])!
+    ()
+}
+
+fun run() -> () ! SqlError {
+    names = ["a", "b\"c", "d\\e", "NULL", "", "x,y", "\{z}", " s ", "é"]
+    for name in names {
+        Item.create(name, name.length())!
+    }
+    print(stock_of("x,y")! + stock_of("x,y")!)
+    forget()!
+    print(stock_of("x,y")!)
+    retype_number()!
+    print(stock_of("x,y")!)
+    // Prepared again after both, and once more in a block, where the first
+    // failure would end the transaction.
+    print(stock_of("a")!)
+    retype_int()!
+    seen = atomic {
+        before = stock_of("a")!
+        Item.create("new", 40)!
+        before + stock_of("new")!
+    }
+    print(seen)
+    forget()!
+    seen_after = atomic {
+        stock_of("a")! + stock_of("new")!
+    }
+    print(seen_after)
+
+    fun found(wanted: List<String>) -> List<String> ! SqlError {
+        Item.filter(wanted.contains(Item.name)).order_by(Item.id).all()!.map(name_of)
+    }
+    print(found(names)! == names)
+    print(found(names.skip(3))! == names.skip(3))
+    print(found(["b\"c", "nothing", "null", "\{z}", "d\\e"])!)
+    print(Item.exclude(names.contains(Item.name)).all()!.map(name_of))
+    print(Item.filter(Item.stock >= 1 && names.contains(Item.name) && Item.stock <= 2).count()!)
+    ids = (1..5000).to_list()
+    print(Item.filter(ids.contains(Item.id) && Item.name != "a").count()!)
+}
+
+run()!
+"##
+        .replace("URL", &format!("{url:?}")),
+    );
+    for threads in [1, 4] {
+        if threads == 4 {
+            postgres_clear(&work, &url);
+        }
+        let output = run(&work, &program, threads);
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            "6\n3\n3\n1\n41\n41\ntrue\ntrue\n[\"b\\\"c\", \"d\\\\e\", \"\\{z}\"]\n[\"new\"]\n2\n9\n",
+            "on {threads} threads: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// Relations the compiler refuses.
 #[test]
 fn relations_are_checked() {

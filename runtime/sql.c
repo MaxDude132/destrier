@@ -944,6 +944,8 @@ typedef struct Transaction {
     bool writer;
     // Holds a turn to read (a `:memory:` SQLite database, `reader_take`).
     bool reader;
+    // Its block only reads the database.
+    bool reads_only;
 } Transaction;
 
 #define ATOMIC_LOCK "1836413549"
@@ -1001,6 +1003,9 @@ static bool group_reads_only(Group *group, const char *database) {
     }
     return true;
 }
+
+static void postgres_later(Connection *connection, const char *command);
+static char *postgres_unwatched(Connection *connection, const char *command);
 
 // The connection a group's statements on `database` use, beginning the
 // transaction (in the outermost group) and a savepoint for each group inside
@@ -1087,14 +1092,17 @@ static char *group_connection(Database *database, const char *schema, Connection
         if (sql_log()) {
             fprintf(stderr, "sql %s: %s\n", database->name, begin);
         }
-        if (error == NULL) {
+        if (error == NULL && database->driver == DRIVER_POSTGRES) {
+            // Sent with the group's first statement. A block that only
+            // reads cannot conflict, so it need not make way for one
+            // running alone.
+            postgres_later(connection, begin);
+            if (!reads_only) {
+                postgres_later(connection,
+                               "SELECT pg_advisory_xact_lock_shared(" ATOMIC_LOCK ")");
+            }
+        } else if (error == NULL) {
             error = driver_command(connection, begin);
-        }
-        // A block that only reads cannot conflict, so it need not make way
-        // for one running alone.
-        if (error == NULL && database->driver == DRIVER_POSTGRES && !reads_only) {
-            error = driver_command(connection,
-                                   "SELECT pg_advisory_xact_lock_shared(" ATOMIC_LOCK ")");
         }
         if (error != NULL) {
             if (writer) {
@@ -1107,7 +1115,7 @@ static char *group_connection(Database *database, const char *schema, Connection
         }
         Transaction *transaction = allocate_bytes(sizeof(Transaction));
         *transaction = (Transaction){database, connection, 0, chain[first]->transactions,
-                                     alone, writer, reader};
+                                     alone, writer, reader, reads_only};
         chain[first]->transactions = transaction;
         first--;
     }
@@ -1124,6 +1132,7 @@ static char *group_connection(Database *database, const char *schema, Connection
                                      connection,
                                      number,
                                      chain[index]->transactions,
+                                     false,
                                      false,
                                      false,
                                      false};
@@ -1155,8 +1164,14 @@ static bool sql_group_commit(Group *group) {
         const char *aborted = transaction->database->driver == DRIVER_POSTGRES
                                   ? postgres_aborted(transaction->connection)
                                   : NULL;
+        // Nothing can fail at the end of a Postgres transaction that only
+        // read: nobody waits for the answer to its `COMMIT`.
+        bool unwatched = transaction->savepoint == 0 && transaction->reads_only &&
+                         !transaction->alone &&
+                         transaction->database->driver == DRIVER_POSTGRES;
         char *error = atomic_conflict    ? copy_text("conflict")
                       : aborted != NULL ? copy_text(aborted)
+                      : unwatched       ? postgres_unwatched(transaction->connection, statement)
                                         : driver_command(transaction->connection, statement);
         if (error != NULL && atomic_conflict) {
             // A savepoint of a transaction that failed: the outermost
@@ -1187,7 +1202,8 @@ static bool sql_group_commit(Group *group) {
         }
         if (transaction->savepoint == 0) {
             transaction_unlock(transaction);
-            connection_give_back(transaction->database, transaction->connection, false);
+            connection_give_back(transaction->database, transaction->connection,
+                                 transaction->connection->broken);
         }
         free(transaction);
         transaction = next;
@@ -2772,6 +2788,21 @@ int destrier_pbkdf2_sha256(const unsigned char *password, size_t password_length
                          unsigned char out[32]);
 void destrier_md5(const unsigned char *input, size_t length, unsigned char out[16]);
 
+// A statement the server keeps parsed (see `postgres_kept`).
+typedef struct Kept {
+    char *text;
+    uint64_t hash;
+    // When it was parsed (`now`), 0 when it must be again.
+    int64_t made;
+    // The hash of the statement of this slot the server may have, or 0.
+    uint64_t there;
+    // The tags of its columns, once an answer told them.
+    char *tags;
+    int64_t tag_count;
+} Kept;
+
+#define KEPT_STATEMENTS 64
+
 typedef struct Postgres {
     int socket;
     DestrierTls *tls;
@@ -2791,6 +2822,11 @@ typedef struct Postgres {
     // Each statement runs inside a savepoint of its own (a statement of an
     // atomic block, see `postgres_execute`).
     bool guard;
+    // Commands sent, or written to be sent with the next statement, whose
+    // answers are not read yet (see `postgres_later`).
+    int unanswered;
+    // KEPT_STATEMENTS slots, once one is used, by their text's hash.
+    Kept *kept;
 } Postgres;
 
 // ----- Where: the URL ---------------------------------------------------------------
@@ -3496,6 +3532,11 @@ static void postgres_close(Postgres *postgres) {
     if (postgres->socket >= 0) {
         socket_close(postgres->socket);
     }
+    for (int slot = 0; postgres->kept != NULL && slot < KEPT_STATEMENTS; slot++) {
+        free(postgres->kept[slot].text);
+        free(postgres->kept[slot].tags);
+    }
+    free(postgres->kept);
     free(postgres->received);
     free(postgres->out.bytes);
     free(postgres->aborted);
@@ -3609,12 +3650,22 @@ static char column_tag(uint32_t type) {
     }
 }
 
-// Reads the answers until ReadyForQuery, gathering rows into `cells`.
-static char *postgres_answers(Postgres *postgres, Cells *cells, int64_t *columns,
-                              int64_t *changed, char *code) {
+// Reads the answers until ReadyForQuery, gathering rows into `cells`. The
+// columns' tags are those `kept` knows, or else the server tells them, and
+// `kept` (when there is one) is told.
+static char *postgres_answers(Postgres *postgres, Kept *kept, Cells *cells,
+                              int64_t *columns, int64_t *changed, char *code) {
     char *failure = NULL;
     char *tags = NULL;
     int64_t tag_count = 0;
+    if (kept != NULL && kept->tags != NULL) {
+        tag_count = kept->tag_count;
+        tags = allocate_bytes((size_t)tag_count + 1);
+        memcpy(tags, kept->tags, (size_t)tag_count);
+        if (columns != NULL) {
+            *columns = tag_count;
+        }
+    }
     for (;;) {
         char type;
         const unsigned char *body;
@@ -3683,6 +3734,11 @@ static char *postgres_answers(Postgres *postgres, Cells *cells, int64_t *columns
             }
             break;
         case 'Z':
+            if (kept != NULL && kept->tags == NULL && failure == NULL) {
+                kept->tags = tags != NULL ? tags : allocate_bytes(1);
+                kept->tag_count = tag_count;
+                tags = NULL;
+            }
             free(tags);
             postgres->status = length > 0 ? (char)body[0] : 'I';
             if (failure == NULL && code != NULL) {
@@ -3718,12 +3774,234 @@ static void postgres_plain(Postgres *postgres, const char *statement) {
     message_end(postgres);
 }
 
+// Writes a command to be sent with the next statement, whose answer is
+// read with that statement's: `BEGIN` and what follows it cost no round
+// trip of their own. Should it fail, the statement gives its failure.
+static void postgres_later(Connection *connection, const char *command) {
+    Postgres *postgres = connection->handle;
+    message_start(postgres, 'Q');
+    out_text(postgres, command);
+    message_end(postgres);
+    postgres->unanswered++;
+}
+
+// Sends a command now, whose answer the connection's next statement reads.
+static char *postgres_unwatched(Connection *connection, const char *command) {
+    postgres_later(connection, command);
+    if (!postgres_send(connection->handle)) {
+        // What was read stands; the next statement finds the connection
+        // broken, so it is not kept.
+        connection->broken = true;
+    }
+    return NULL;
+}
+
+// Statements stay parsed on the server, one per slot of the connection:
+// parsing and planning a short query cost the server more than running it.
+// A statement is parsed again after a second, so that a plan made while a
+// table was small or not yet analyzed does not outlive it for long. When
+// the server turns out not to have one (a pooler such as PgBouncer gave
+// this connection another of its own), none is kept from then on.
+#define KEPT_FOR 1000000000
+static _Atomic bool postgres_keeps = true;
+
+static Kept *postgres_kept(Postgres *postgres, const char *statement) {
+    static const char *const words[] = {"SELECT", "INSERT", "UPDATE", "DELETE", "WITH"};
+    bool known = false;
+    for (size_t index = 0; index < sizeof words / sizeof *words; index++) {
+        known = known || strncmp(statement, words[index], strlen(words[index])) == 0;
+    }
+    if (!known || !atomic_load_explicit(&postgres_keeps, memory_order_relaxed)) {
+        return NULL;
+    }
+    if (postgres->kept == NULL) {
+        postgres->kept = calloc(KEPT_STATEMENTS, sizeof(Kept));
+        if (postgres->kept == NULL) {
+            out_of_memory();
+        }
+    }
+    uint64_t hash = store_hash(statement, strlen(statement));
+    Kept *kept = &postgres->kept[(hash ^ hash >> 32) % KEPT_STATEMENTS];
+    bool same = kept->hash == hash && kept->text != NULL && strcmp(kept->text, statement) == 0;
+    if (!same) {
+        free(kept->text);
+        kept->text = copy_text(statement);
+        kept->hash = hash;
+    }
+    if (!same || now() - kept->made > KEPT_FOR) {
+        kept->made = 0;
+        free(kept->tags);
+        kept->tags = NULL;
+    }
+    return kept;
+}
+
+// Whether a failure says that a statement kept is gone from the server, or
+// that its table changed so that it gives other columns.
+static bool postgres_stale(const char *failure, const char *code) {
+    if (strcmp(code, "26000") == 0 || strcmp(code, "42P05") == 0) {
+        atomic_store(&postgres_keeps, false);
+        return true;
+    }
+    return strcmp(code, "0A000") == 0 && strstr(failure, "cached plan") != NULL;
+}
+
+// A statement whose long lists of values, `IN ($2, $3, ..., $501)`, are each
+// one parameter: `= ANY ($2)`. The server reads and plans one value instead
+// of hundreds, and keeps one statement for lists of every length.
+typedef struct Lists {
+    char *statement;
+    // For each value, how many from it on are one parameter: 1, or the
+    // length of the list it starts.
+    int64_t *spans;
+    int64_t count;
+} Lists;
+
+// Shorter lists stay as they are.
+#define LIST_LEAST 4
+
+static const String *parameter_at(List *parameters, int64_t index) {
+    String *value;
+    memcpy(&value, parameters->data + (size_t)index * sizeof(String *), sizeof(String *));
+    return value;
+}
+
+// The number of the place at `cursor` (`$12`), or 0; `end` is past it.
+static int64_t place_number(const char *cursor, const char **end) {
+    int64_t number = 0;
+    const char *digit = cursor + 1;
+    while (*cursor == '$' && *digit >= '0' && *digit <= '9' && number < 100000) {
+        number = number * 10 + (*digit++ - '0');
+    }
+    *end = digit;
+    return number;
+}
+
+// Past a quoted part (`'text'`, `"name"`) that starts at `cursor`.
+static const char *quoted_end(const char *cursor) {
+    const char *end = strchr(cursor + 1, *cursor);
+    return end != NULL ? end + 1 : cursor + strlen(cursor);
+}
+
+// Finds the lists of `statement`: false when it has none, or places used
+// more than once or written in another order than the values.
+static bool lists_find(const char *statement, List *parameters, Lists *lists) {
+    if (parameters->length < LIST_LEAST || strstr(statement, " IN ($") == NULL) {
+        return false;
+    }
+    int64_t *spans = allocate_bytes((size_t)parameters->length * sizeof(int64_t));
+    for (int64_t index = 0; index < parameters->length; index++) {
+        spans[index] = 1;
+    }
+    Text text = {0};
+    int64_t seen = 0;     // places passed in `statement`
+    int64_t written = 0;  // places written in `text`
+    bool found = false;
+    const char *copied = statement;
+    const char *cursor = statement;
+    while (*cursor != '\0') {
+        if (*cursor == '\'' || *cursor == '"') {
+            cursor = quoted_end(cursor);
+            continue;
+        }
+        if (*cursor != '$') {
+            cursor++;
+            continue;
+        }
+        const char *end;
+        if (place_number(cursor, &end) != seen + 1 || seen >= parameters->length) {
+            found = false;
+            break;
+        }
+        // The places after it, each the next, up to the closing `)`.
+        int64_t length = 1;
+        char tag = parameter_at(parameters, seen)->bytes[0];
+        const char *next = end;
+        const char *after;
+        while (next[0] == ',' && next[1] == ' ' && seen + length < parameters->length &&
+               place_number(next + 2, &after) == seen + length + 1 &&
+               parameter_at(parameters, seen + length)->bytes[0] == tag) {
+            length++;
+            next = after;
+        }
+        bool list = length >= LIST_LEAST && *next == ')' && (tag == 'i' || tag == 't') &&
+                    cursor - copied >= 5 && strncmp(cursor - 5, " IN (", 5) == 0;
+        if (list) {
+            bool negated = cursor - copied >= 9 && strncmp(cursor - 9, " NOT IN (", 9) == 0;
+            text_add(&text, copied, (size_t)(cursor - copied) - (negated ? 9 : 5));
+            text_add_c(&text, negated ? " <> ALL (" : " = ANY (");
+            spans[seen] = length;
+            end = next;
+            seen += length;
+            found = true;
+        } else {
+            text_add(&text, copied, (size_t)(cursor - copied));
+            seen++;
+        }
+        char place[24];
+        snprintf(place, sizeof place, "$%" PRId64, ++written);
+        text_add_c(&text, place);
+        cursor = copied = end;
+    }
+    if (!found || seen != parameters->length) {
+        free(text.bytes);
+        free(spans);
+        return false;
+    }
+    text_add_c(&text, copied);
+    *lists = (Lists){text.bytes, spans, written};
+    return true;
+}
+
+// Writes the parameter holding `count` values from `index` on as an array:
+// `{1,2}`, `{"a","b \"quoted\""}`.
+static void out_array(Postgres *postgres, List *parameters, int64_t index, int64_t count) {
+    size_t start = postgres->out.length;
+    out_32(postgres, 0);
+    text_add(&postgres->out, "{", 1);
+    for (int64_t item = 0; item < count; item++) {
+        const String *value = parameter_at(parameters, index + item);
+        if (item > 0) {
+            text_add(&postgres->out, ",", 1);
+        }
+        const char *bytes = value->bytes + 1;
+        size_t length = (size_t)value->length - 1;
+        if (value->bytes[0] == 'i') {
+            text_add(&postgres->out, bytes, length);
+            continue;
+        }
+        text_add(&postgres->out, "\"", 1);
+        for (size_t at = 0; at < length;) {
+            size_t plain = strcspn(bytes + at, "\"\\");
+            text_add(&postgres->out, bytes + at, plain);
+            at += plain;
+            if (at < length) {
+                text_add(&postgres->out, "\\", 1);
+                text_add(&postgres->out, bytes + at++, 1);
+            }
+        }
+        text_add(&postgres->out, "\"", 1);
+    }
+    text_add(&postgres->out, "}", 1);
+    uint32_t length = (uint32_t)(postgres->out.length - start - 4);
+    unsigned char *at = (unsigned char *)postgres->out.bytes + start;
+    at[0] = (unsigned char)(length >> 24);
+    at[1] = (unsigned char)(length >> 16);
+    at[2] = (unsigned char)(length >> 8);
+    at[3] = (unsigned char)length;
+}
+
 // Runs the statement once; `typed` gives each parameter the type of its
 // value instead of letting the server infer it.
 static char *postgres_run(Postgres *postgres, const char *statement, List *parameters,
                           bool typed, Cells *cells, int64_t *columns, int64_t *changed,
                           char *code, bool *broken) {
     int64_t count = parameters != NULL ? parameters->length : 0;
+    Lists lists = {0};
+    if (count > 0 && !typed && lists_find(statement, parameters, &lists)) {
+        statement = lists.statement;
+    }
+    Kept *kept = parameters != NULL && !typed ? postgres_kept(postgres, statement) : NULL;
     if (parameters == NULL) {
         // A command: the simple protocol, which allows several at once.
         message_start(postgres, 'Q');
@@ -3743,54 +4021,75 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
         if (postgres->guard) {
             postgres_plain(postgres, "SAVEPOINT " STATEMENT_SAVEPOINT);
         }
-        message_start(postgres, 'P');
-        out_text(postgres, "");
-        out_text(postgres, statement);
-        out_16(postgres, (uint16_t)count);
-        for (int64_t index = 0; index < count; index++) {
+        // Named after its text: behind a pooler, another program's statement
+        // of the same name is the same statement.
+        char name[32] = "";
+        bool parse = kept == NULL || kept->made == 0;
+        if (kept != NULL && parse && kept->there != 0) {
+            snprintf(name, sizeof name, "destrier_%016" PRIx64, kept->there);
+            message_start(postgres, 'C');
+            out_byte(postgres, 'S');
+            out_text(postgres, name);
+            message_end(postgres);
+        }
+        if (kept != NULL) {
+            snprintf(name, sizeof name, "destrier_%016" PRIx64, kept->hash);
+        }
+        if (parse) {
+            message_start(postgres, 'P');
+            out_text(postgres, name);
+            out_text(postgres, statement);
+            out_16(postgres, typed ? (uint16_t)count : 0);
+        }
+        for (int64_t index = 0; typed && index < count; index++) {
             String *value;
             memcpy(&value, parameters->data + (size_t)index * sizeof(String *), sizeof(String *));
             uint32_t type = 0;
-            if (typed) {
-                switch (value->bytes[0]) {
-                case 'i':
-                    type = 20;
-                    break;
-                case 'r':
-                    type = 701;
-                    break;
-                case 'm':
-                    type = 1700;  // numeric
-                    break;
-                case 'b':
-                    type = 16;
-                    break;
-                case 't':
-                    type = 25;
-                    break;
-                case 'd':
-                    type = 1082;  // date
-                    break;
-                case 's':
-                    type = 1184;  // timestamptz
-                    break;
-                case 'u':
-                    type = 2950;  // uuid
-                    break;
-                default:
-                    type = 0;
-                    break;
-                }
+            switch (value->bytes[0]) {
+            case 'i':
+                type = 20;
+                break;
+            case 'r':
+                type = 701;
+                break;
+            case 'm':
+                type = 1700;  // numeric
+                break;
+            case 'b':
+                type = 16;
+                break;
+            case 't':
+                type = 25;
+                break;
+            case 'd':
+                type = 1082;  // date
+                break;
+            case 's':
+                type = 1184;  // timestamptz
+                break;
+            case 'u':
+                type = 2950;  // uuid
+                break;
+            default:
+                type = 0;
+                break;
             }
             out_32(postgres, type);
         }
-        message_end(postgres);
+        if (parse) {
+            message_end(postgres);
+        }
         message_start(postgres, 'B');
         out_text(postgres, "");
-        out_text(postgres, "");
+        out_text(postgres, name);
         out_16(postgres, 0);  // every parameter as text
-        out_16(postgres, (uint16_t)count);
+        out_16(postgres, (uint16_t)(lists.spans != NULL ? lists.count : count));
         for (int64_t index = 0; index < count; index++) {
+            if (lists.spans != NULL && lists.spans[index] > 1) {
+                out_array(postgres, parameters, index, lists.spans[index]);
+                index += lists.spans[index] - 1;
+                continue;
+            }
             String *value;
             memcpy(&value, parameters->data + (size_t)index * sizeof(String *), sizeof(String *));
             switch (value->bytes[0]) {
@@ -3818,10 +4117,12 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
         }
         out_16(postgres, 0);  // every result as text
         message_end(postgres);
-        message_start(postgres, 'D');
-        out_byte(postgres, 'P');
-        out_text(postgres, "");
-        message_end(postgres);
+        if (kept == NULL || kept->tags == NULL) {
+            message_start(postgres, 'D');
+            out_byte(postgres, 'P');
+            out_text(postgres, "");
+            message_end(postgres);
+        }
         message_start(postgres, 'E');
         out_text(postgres, "");
         out_32(postgres, 0);
@@ -3831,15 +4132,55 @@ static char *postgres_run(Postgres *postgres, const char *statement, List *param
         }
         message_start(postgres, 'S');
         message_end(postgres);
+        free(lists.statement);
+        free(lists.spans);
     }
     if (!postgres_send(postgres)) {
         *broken = true;
         return copy_text("the connection to Postgres broke");
     }
-    char *answer = postgres_answers(postgres, cells, columns, changed, code);
+    // The commands sent before it answer first.
+    char *early = NULL;
+    char early_code[6];
+    for (; postgres->unanswered > 0; postgres->unanswered--) {
+        Cells ignored = {0};
+        char *answer = postgres_answers(postgres, NULL, &ignored, NULL, NULL,
+                                        early == NULL ? early_code : NULL);
+        cells_free(&ignored);
+        if (answer == NULL) {
+            free(early);
+            *broken = true;
+            return copy_text("the connection to Postgres broke");
+        }
+        if (early == NULL && answer[0] != '\0') {
+            early = answer;
+        } else {
+            free(answer);
+        }
+    }
+    char *answer = postgres_answers(postgres, kept, cells, columns, changed, code);
     if (answer == NULL) {
+        free(early);
         *broken = true;
         return copy_text("the connection to Postgres broke");
+    }
+    if (kept != NULL) {
+        kept->there = kept->hash;
+        if (answer[0] != '\0') {
+            // Whether the server parsed it or not: again, the next time.
+            kept->made = 0;
+            free(kept->tags);
+            kept->tags = NULL;
+        } else if (kept->made == 0) {
+            kept->made = now();
+        }
+    }
+    if (early != NULL) {
+        free(answer);
+        if (code != NULL) {
+            memcpy(code, early_code, sizeof early_code);
+        }
+        return early;
     }
     if (answer[0] == '\0') {
         free(answer);
@@ -3884,6 +4225,17 @@ static char *postgres_execute(Connection *connection, const char *statement, Lis
     char code[6];
     char *failure = postgres_run(postgres, statement, parameters, false, cells, columns, changed,
                                  code, &connection->broken);
+    if (failure != NULL && !connection->broken && postgres_stale(failure, code)) {
+        if (current_group != NULL) {
+            // It ended the transaction: the block runs again.
+            atomic_conflict = true;
+        } else {
+            free(failure);
+            cells_free(cells);
+            failure = postgres_run(postgres, statement, parameters, false, cells, columns,
+                                   changed, code, &connection->broken);
+        }
+    }
     postgres_statement_undo(connection, failure);
     // A parameter whose type the server cannot infer (`SELECT $1`): again,
     // with the types of the values.

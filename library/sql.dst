@@ -578,14 +578,14 @@ fun like_text(text: String) -> String {
 
 // `$1, $2, ...` for `count` values.
 fun parameter_list(count: Int) -> String {
-    (1..(count + 1)).map(number_place).to_list().join(", ")
+    sql_places(1, count)
 }
 
 // `($1, $2), ($3, $4)`: the places of `rows` rows of `columns` values.
 fun row_places(rows: Int, columns: Int) -> String {
     fun place(row: Int) -> String {
         first = row * columns + 1
-        "({(first..(first + columns)).map(number_place).to_list().join(", ")})"
+        "({sql_places(first, columns)})"
     }
     (0..rows).map(place).to_list().join(", ")
 }
@@ -598,15 +598,9 @@ fun number_place(number: Int) -> String {
     "${number}"
 }
 
-// `text` with each `?` outside quotes numbered `$start`, `$start + 1`, ...
+// `text` with each `?` numbered `$start`, `$start + 1`, ...
 fun number_parameters(text: String, start: Int) -> String {
-    pieces = text.split("?")
-    number_from(pieces, 1, pieces.get(0) ?? "", start)
-}
-
-fun number_from(pieces: List<String>, index: Int, done: String, next: Int) -> String {
-    piece = pieces.get(index) ?? return done
-    number_from(pieces, index + 1, done + "$" + "{next}" + piece, next + 1)
+    sql_numbered(text, start)
 }
 
 // The same where a `Translated<T?>` is expected.
@@ -928,5 +922,5 @@ fun expand_from(
 
 // `$start, $start + 1, ...` for `count` values.
 fun parameters_from(start: Int, count: Int) -> String {
-    (start..(start + count)).map(number_place).to_list().join(", ")
+    sql_places(start, count)
 }

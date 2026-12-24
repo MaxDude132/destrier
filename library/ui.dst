@@ -5311,7 +5311,14 @@ private fun barred<S, M>(app: App<S, M>, state: S, ui: Ui<M>) -> Ui<M> {
 // What the window shows: the view, under the menus unless the system's
 // menu bar has them.
 private fun shown_in<S, M>(app: App<S, M>, desk: Desk<S>) -> Ui<M> {
-    ui = view_at(app, desk.state, desk.location)
+    // (The pointer moving, a key pressed or the caret blinking lays the
+    // window out again, but its view only changes with the state.)
+    like: List<Ui<M>> = []
+    fun make() -> List<Ui<M>> {
+        [view_at(app, desk.state, desk.location)]
+    }
+    kept = ui_kept(app, desk.state, desk.location, like, make)
+    ui = kept.first() ?? view_at(app, desk.state, desk.location)
     if desk.system_menus { ui } else { barred(app, desk.state, ui) }
 }
 
@@ -7993,7 +8000,7 @@ private fun laid_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
     fun make() -> List<Laid<M>> {
         [lay_out(app, desk)]
     }
-    ui_kept(app, desk, like, make).first() ?? lay_out(app, desk)
+    ui_kept(app, desk, desk, like, make).first() ?? lay_out(app, desk)
 }
 
 private fun lay_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
