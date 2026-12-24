@@ -34,6 +34,10 @@ pub const GENERATED_FILE: &str = "<admin>";
 /// The table of admin accounts, added to the administered database.
 pub const ACCOUNTS: &str = "AdminUser";
 
+/// The table of changes made through the admin (`Admin(Blog, history =
+/// true)`), added to the administered database.
+pub const CHANGES: &str = "AdminChange";
+
 /// What the admin of a program is made of.
 #[derive(Clone, Debug)]
 pub struct AdminSpec {
@@ -45,6 +49,8 @@ pub struct AdminSpec {
     pub server: Option<String>,
     pub title: String,
     pub per_page: i64,
+    /// Changes are recorded in the `AdminChange` table.
+    pub history: bool,
     pub tables: Vec<TableSpec>,
     /// The database's languages, the default first (for `Translated<T>`
     /// columns).
@@ -87,6 +93,21 @@ pub struct TableSpec {
     /// Its many-to-many relations (`technologies: List<Technology>`),
     /// edited as lists of the related rows.
     pub many: Vec<ManySpec>,
+    /// The rows referring to a row that its panel shows (`related`).
+    pub related: Vec<RelatedSpec>,
+    /// The form's groups: a title, and its fields.
+    pub groups: Vec<(String, Vec<String>)>,
+    /// The fields and relations in the order they are declared.
+    pub declared: Vec<String>,
+}
+
+/// Rows of another table shown in a row's panel: a post's comments.
+#[derive(Clone, Debug)]
+pub struct RelatedSpec {
+    /// The other table's index in the admin's tables.
+    pub table: usize,
+    /// Its reference to this one (`post_id`).
+    pub field: String,
 }
 
 /// A many-to-many relation of a table, from the table declaring it.
@@ -136,6 +157,27 @@ pub struct MethodSpec {
     pub instance: bool,
     /// It may fail (`-> T ! E`).
     pub fallible: bool,
+}
+
+impl TableSpec {
+    /// The names of its columns and relations in the order declared, `id`
+    /// first.
+    pub fn order_of_fields(&self) -> Vec<String> {
+        let mut found: Vec<String> = self
+            .columns
+            .iter()
+            .map(|column| column.field.clone())
+            .collect();
+        let place = |field: &str| {
+            self.declared
+                .iter()
+                .position(|name| name == field || field.strip_suffix("_id") == Some(name))
+                .map_or(0, |at| at + 1)
+        };
+        found.extend(self.many.iter().map(|many| many.field.clone()));
+        found.sort_by_key(|field| place(field));
+        found
+    }
 }
 
 impl ColumnSpec {
@@ -287,6 +329,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
     let mut database_name = None;
     let mut title = "Admin".to_string();
     let mut per_page = 50;
+    let mut history = false;
     for (index, argument) in app.arguments.iter().enumerate() {
         match (&argument.name, index) {
             (None, 0) => match &argument.value.kind {
@@ -323,13 +366,21 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
                     .with_label("not a plain number in range"),
                 ),
             },
+            (Some(name), _) if name.name == "history" => match &argument.value.kind {
+                ExpressionKind::Bool(on) => history = *on,
+                _ => problems.push(
+                    Diagnostic::error("`history` is `true` or `false`", argument.value.span)
+                        .with_label("not a plain `true` or `false`")
+                        .with_help("the admin's settings are read when the program is built"),
+                ),
+            },
             (Some(name), _) => problems.push(
                 Diagnostic::error(
                     format!("an admin has no setting `{}`", name.name),
                     name.span,
                 )
                 .with_label("unknown setting")
-                .with_help("the settings are `title` and `per_page`"),
+                .with_help("the settings are `title`, `per_page` and `history`"),
             ),
             (None, _) => problems.push(
                 Diagnostic::error(
@@ -364,34 +415,51 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
         return Err(problems);
     };
 
-    // The accounts table, in the database's module.
-    let accounts = match database_name.rsplit_once('.') {
-        Some((module, _)) => format!("{module}.{ACCOUNTS}"),
-        None => ACCOUNTS.to_string(),
-    };
+    // The admin's own tables, in the database's module.
+    let own: Vec<String> = [ACCOUNTS, CHANGES]
+        .iter()
+        .map(|name| match database_name.rsplit_once('.') {
+            Some((module, _)) => format!("{module}.{name}"),
+            None => name.to_string(),
+        })
+        .take(if history { 2 } else { 1 })
+        .collect();
     {
         let Item::Database(database) = &mut program.items[database_index] else {
             unreachable!("found above");
         };
-        let taken = database.members.iter().any(
-            |member| matches!(member, DatabaseMember::Table(table) if table.name.name == accounts),
-        );
-        if taken {
-            problems.push(
-                Diagnostic::error(
-                    format!("the admin adds a table `{ACCOUNTS}` itself"),
-                    database.name.span,
-                )
-                .with_label("this database already has one")
-                .with_help("rename your table: the admin keeps its accounts in `AdminUser`"),
+        for (name, short) in own.iter().zip([ACCOUNTS, CHANGES]) {
+            let taken = database.members.iter().any(
+                |member| matches!(member, DatabaseMember::Table(table) if table.name.name == *name),
             );
-            return Err(problems);
+            if taken {
+                problems.push(
+                    Diagnostic::error(
+                        format!("the admin adds a table `{short}` itself"),
+                        database.name.span,
+                    )
+                    .with_label("this database already has one")
+                    .with_help(format!(
+                        "rename your table: the admin keeps its {} in `{short}`",
+                        if short == ACCOUNTS {
+                            "accounts"
+                        } else {
+                            "history"
+                        }
+                    )),
+                );
+                return Err(problems);
+            }
+            database
+                .members
+                .push(DatabaseMember::Table(if short == ACCOUNTS {
+                    accounts_table(name, app.span)
+                } else {
+                    changes_table(name, app.span)
+                }));
         }
-        database
-            .members
-            .push(DatabaseMember::Table(accounts_table(&accounts, app.span)));
     }
-    program.admin_accounts.push(accounts.clone());
+    program.admin_accounts.extend(own.iter().cloned());
 
     // The server that names it.
     let mut server = None;
@@ -484,6 +552,22 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
     let Item::Database(database) = &program.items[database_index] else {
         unreachable!("found above");
     };
+    // Each table's fields and relations, in the order they are declared.
+    let declared: HashMap<String, Vec<String>> = database
+        .members
+        .iter()
+        .filter_map(|member| match member {
+            DatabaseMember::Table(table) => Some((
+                table.name.name.clone(),
+                table
+                    .columns
+                    .iter()
+                    .map(|column| column.field.name.name.clone())
+                    .collect(),
+            )),
+            _ => None,
+        })
+        .collect();
     let schema = match schema::read(database) {
         Ok(schema) => schema,
         // The sql pass reports these.
@@ -527,7 +611,9 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
         .iter()
         .enumerate()
         .filter(|(_, table)| {
-            table.class != accounts && table.made_for.is_none() && table.translation_of.is_none()
+            !own.contains(&table.class)
+                && table.made_for.is_none()
+                && table.translation_of.is_none()
         })
         .map(|(index, _)| index)
         .collect();
@@ -537,6 +623,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
         .map(|(position, index)| (*index, position))
         .collect();
     let mut tables = Vec::new();
+    let mut related: HashMap<String, Expression> = HashMap::default();
     for &index in &shown {
         let table = &schema.tables[index];
         let mut columns = vec![ColumnSpec {
@@ -649,6 +736,15 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
                 slug_from: String::new(),
             });
         }
+        // In the order they are declared: translated columns come apart.
+        let declared = declared.get(&table.class).cloned().unwrap_or_default();
+        let place = |field: &str| {
+            declared
+                .iter()
+                .position(|name| name == field || field.strip_suffix("_id") == Some(name))
+                .map_or(0, |at| at + 1)
+        };
+        columns.sort_by_key(|column| place(&column.field));
         let short = table.short.clone();
         let slug = schema::snake_case(&short);
         let mut spec = TableSpec {
@@ -679,6 +775,9 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
                     })
                 })
                 .collect(),
+            related: Vec::new(),
+            groups: Vec::new(),
+            declared: declared.clone(),
             columns,
         };
         // Defaults: the first columns, the texts, what can be picked.
@@ -706,10 +805,27 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
             })
             .map(|column| column.field.clone())
             .collect();
-        if let Some((class, span)) = annotated.remove(&table.class) {
-            read_class(&mut spec, &class, span, &mut problems);
+        if let Some((class, span)) = annotated.remove(&table.class)
+            && let Some(setting) = read_class(&mut spec, &class, span, &mut problems)
+        {
+            related.insert(table.class.clone(), setting);
         }
         tables.push(spec);
+    }
+    // `related` names tables, so it is read once all are described.
+    let found: Vec<(usize, Vec<RelatedSpec>)> = tables
+        .iter()
+        .enumerate()
+        .filter_map(|(index, table)| {
+            let setting = related.get(&table.class)?;
+            Some((
+                index,
+                related_tables(&tables, index, setting, &mut problems),
+            ))
+        })
+        .collect();
+    for (index, related) in found {
+        tables[index].related = related;
     }
     for (table, (_, span)) in annotated {
         problems.push(
@@ -735,6 +851,7 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
         server,
         title,
         per_page,
+        history,
         tables,
         languages: schema.languages.clone(),
         span: app.span,
@@ -763,8 +880,96 @@ fn table_annotation(annotation: &Expression, admin: &str) -> Option<Option<Strin
     }
 }
 
-/// The settings and methods of a table's admin class.
-fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Vec<Diagnostic>) {
+/// The tables a `related` setting names: `["Comment"]`, or
+/// `["Post.author"]` when the table refers to this one more than once.
+fn related_tables(
+    tables: &[TableSpec],
+    index: usize,
+    setting: &Expression,
+    problems: &mut Vec<Diagnostic>,
+) -> Vec<RelatedSpec> {
+    let short = &tables[index].short;
+    let ExpressionKind::List(items) = &setting.kind else {
+        problems.push(
+            Diagnostic::error("`related` is a list of table names", setting.span)
+                .with_label("not a plain list")
+                .with_help("`related: List<String> = [\"Comment\"]`"),
+        );
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for item in items {
+        let Some(name) = super::generate::string_literal(item) else {
+            problems.push(
+                Diagnostic::error("a table is named by a plain string", item.span)
+                    .with_label("not a plain string"),
+            );
+            continue;
+        };
+        let (table_name, reference) = match name.split_once('.') {
+            Some((table, reference)) => (table, Some(reference)),
+            None => (name.as_str(), None),
+        };
+        let Some(other) = tables.iter().position(|table| table.short == table_name) else {
+            problems.push(
+                Diagnostic::error(format!("the admin has no table `{table_name}`"), item.span)
+                    .with_label("not a table"),
+            );
+            continue;
+        };
+        let fields: Vec<&str> = tables[other]
+            .columns
+            .iter()
+            .filter(|column| column.reference == Some(index))
+            .map(|column| column.field.as_str())
+            .collect();
+        let bare = |field: &str| field.strip_suffix("_id").unwrap_or(field).to_string();
+        let chosen = match (reference, fields.as_slice()) {
+            (None, [only]) => Some(only.to_string()),
+            (Some(wanted), _) => fields
+                .iter()
+                .find(|field| **field == wanted || bare(field) == wanted)
+                .map(|field| field.to_string()),
+            _ => None,
+        };
+        match chosen {
+            Some(field) => found.push(RelatedSpec {
+                table: other,
+                field,
+            }),
+            None if reference.is_none() && fields.len() > 1 => {
+                let choices: Vec<String> = fields
+                    .iter()
+                    .map(|field| format!("`\"{table_name}.{}\"`", bare(field)))
+                    .collect();
+                problems.push(
+                    Diagnostic::error(
+                        format!("`{table_name}` refers to `{short}` more than once"),
+                        item.span,
+                    )
+                    .with_label("which reference?")
+                    .with_help(format!("write {}", choices.join(" or "))),
+                );
+            }
+            None => problems.push(
+                Diagnostic::error(format!("`{name}` does not refer to `{short}`"), item.span)
+                    .with_label(format!("no reference to `{short}`"))
+                    .with_help("a related table has a column of this table's type"),
+            ),
+        }
+    }
+    found
+}
+
+/// The settings and methods of a table's admin class. Gives its `related`
+/// setting, which names other tables.
+fn read_class(
+    spec: &mut TableSpec,
+    class: &Class,
+    span: Span,
+    problems: &mut Vec<Diagnostic>,
+) -> Option<Expression> {
+    let mut related = None;
     spec.admin_class = Some(class.name.name.clone());
     let fields: Vec<String> = spec
         .columns
@@ -880,6 +1085,63 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
                     }
                 }
             }
+            "related" => related = Some(value.clone()),
+            // `groups: Map<String, List<String>> = Map("Dates" -> ["day"])`.
+            "groups" => {
+                let relations: Vec<String> =
+                    spec.many.iter().map(|many| many.field.clone()).collect();
+                let mut placed: Vec<String> = Vec::new();
+                for (title, names, span) in map_entries(value, name, problems) {
+                    let Some(title) = super::generate::string_literal(title) else {
+                        problems.push(
+                            Diagnostic::error("a group's title is a plain string", span)
+                                .with_label("not a plain string"),
+                        );
+                        continue;
+                    };
+                    let ExpressionKind::List(items) = &names.kind else {
+                        problems.push(
+                            Diagnostic::error("a group is a list of column names", names.span)
+                                .with_label("not a plain list")
+                                .with_help("`Map(\"Dates\" -> [\"day\", \"created\"])`"),
+                        );
+                        continue;
+                    };
+                    let mut fields_in = Vec::new();
+                    for item in items {
+                        let found = super::generate::string_literal(item);
+                        let field = found.as_deref().and_then(|name| {
+                            field_of(name)
+                                .or_else(|| relations.iter().find(|field| *field == name).cloned())
+                        });
+                        match field {
+                            Some(field) if placed.contains(&field) => problems.push(
+                                Diagnostic::error(
+                                    format!("`{field}` is in two places of `groups`"),
+                                    item.span,
+                                )
+                                .with_label("already in a group"),
+                            ),
+                            Some(field) => {
+                                placed.push(field.clone());
+                                fields_in.push(field);
+                            }
+                            None => problems.push(
+                                Diagnostic::error(
+                                    format!(
+                                        "`{}` has no column `{}`",
+                                        spec.short,
+                                        found.unwrap_or_default()
+                                    ),
+                                    item.span,
+                                )
+                                .with_label("not a column"),
+                            ),
+                        }
+                    }
+                    spec.groups.push((title, fields_in));
+                }
+            }
             "read_only" | "hidden" => {
                 for field in names_in(value, name, problems) {
                     if let Some(column) = spec.columns.iter_mut().find(|column| column.field == field) {
@@ -983,7 +1245,7 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
                 Diagnostic::error(format!("an admin class has no setting `{name}`"), field.name.span)
                     .with_label("unknown setting")
                     .with_help(
-                        "the settings are label, columns, search, filters, order, read_only, hidden, labels, widgets, slugs and editable",
+                        "the settings are label, columns, search, filters, order, read_only, hidden, labels, widgets, slugs, editable, groups and related",
                     ),
             ),
         }
@@ -1072,12 +1334,60 @@ fn read_class(spec: &mut TableSpec, class: &Class, span: Span, problems: &mut Ve
         spec.methods.insert(name, MethodSpec { instance, fallible });
     }
     let _ = span;
+    related
 }
 
 /// The widgets a column may use.
 pub const WIDGETS: [&str; 9] = [
     "text", "textarea", "markdown", "password", "email", "url", "color", "file", "image",
 ];
+
+/// The entries of a setting written `Map(key -> value, ...)`.
+fn map_entries<'a>(
+    value: &'a Expression,
+    setting: &str,
+    problems: &mut Vec<Diagnostic>,
+) -> Vec<(&'a Expression, &'a Expression, Span)> {
+    let mut found = Vec::new();
+    let arguments = match &value.kind {
+        ExpressionKind::Call { callee, arguments } if matches!(&callee.kind, ExpressionKind::Name(name) if name == "Map") => {
+            arguments
+        }
+        _ => {
+            problems.push(
+                Diagnostic::error(
+                    if setting == "groups" {
+                        "`groups` is a `Map` of titles and column names".to_string()
+                    } else {
+                        format!("`{setting}` is a `Map` of plain strings")
+                    },
+                    value.span,
+                )
+                .with_label("not a `Map(...)`")
+                .with_help(if setting == "groups" {
+                    "`groups: Map<String, List<String>> = Map(\"Dates\" -> [\"day\"])`".to_string()
+                } else {
+                    format!("`{setting}: Map<String, String> = Map(\"title\" -> \"...\")`")
+                }),
+            );
+            return found;
+        }
+    };
+    for argument in arguments {
+        match &argument.value.kind {
+            ExpressionKind::Binary {
+                operator: BinaryOperator::Pair,
+                left,
+                right,
+            } => found.push((&**left, &**right, argument.value.span)),
+            _ => problems.push(
+                Diagnostic::error("each entry is `\"name\" -> \"value\"`", argument.value.span)
+                    .with_label("not a pair"),
+            ),
+        }
+    }
+    found
+}
 
 /// `Map("title" -> "Headline", ...)`, as plain strings.
 fn pairs(
@@ -1086,51 +1396,16 @@ fn pairs(
     problems: &mut Vec<Diagnostic>,
 ) -> Vec<(String, String, Span)> {
     let mut found = Vec::new();
-    let ExpressionKind::Call { callee, arguments } = &value.kind else {
-        problems.push(
-            Diagnostic::error(
-                format!("`{setting}` is a `Map` of plain strings"),
-                value.span,
-            )
-            .with_label("not a `Map(...)`")
-            .with_help(format!(
-                "`{setting}: Map<String, String> = Map(\"title\" -> \"...\")`"
-            )),
-        );
-        return found;
-    };
-    if !matches!(&callee.kind, ExpressionKind::Name(name) if name == "Map") {
-        problems.push(
-            Diagnostic::error(
-                format!("`{setting}` is a `Map` of plain strings"),
-                value.span,
-            )
-            .with_label("not a `Map(...)`"),
-        );
-        return found;
-    }
-    for argument in arguments {
-        let ExpressionKind::Binary {
-            operator: BinaryOperator::Pair,
-            left,
-            right,
-        } = &argument.value.kind
-        else {
-            problems.push(
-                Diagnostic::error("each entry is `\"name\" -> \"value\"`", argument.value.span)
-                    .with_label("not a pair"),
-            );
-            continue;
-        };
+    for (left, right, span) in map_entries(value, setting, problems) {
         match (
             super::generate::string_literal(left),
             super::generate::string_literal(right),
         ) {
-            (Some(key), Some(text)) => found.push((key, text, argument.value.span)),
+            (Some(key), Some(text)) => found.push((key, text, span)),
             _ => problems.push(
                 Diagnostic::error(
                     "each entry is `\"name\" -> \"value\"`, both plain strings",
-                    argument.value.span,
+                    span,
                 )
                 .with_label("not plain strings"),
             ),
@@ -1151,42 +1426,100 @@ pub fn admin_database(program: &Program) -> Option<String> {
     })
 }
 
-/// Adds the admin's accounts table to a database declared as written
-/// (short names), unless it has one: what `dst migrations make` diffs.
-pub fn add_accounts(database: &mut Database) {
-    let taken = database.members.iter().any(
-        |member| matches!(member, DatabaseMember::Table(table) if table.name.name == ACCOUNTS),
-    );
-    if !taken {
-        database.members.push(DatabaseMember::Table(accounts_table(
-            ACCOUNTS,
-            database.name.span,
-        )));
+/// Whether the program's admin records its changes (`history = true`).
+fn records_changes(program: &Program) -> bool {
+    program.items.iter().any(|item| {
+        matches!(item, Item::App(app) if app.kind == AppKind::Admin
+        && app.arguments.iter().any(|argument| {
+            argument.name.as_ref().is_some_and(|name| name.name == "history")
+                && matches!(argument.value.kind, ExpressionKind::Bool(true))
+        }))
+    })
+}
+
+/// The tables the program's admin adds to its database: `AdminUser`, and
+/// `AdminChange` when it records its changes.
+pub fn own_tables(program: &Program) -> Vec<&'static str> {
+    match records_changes(program) {
+        true => vec![ACCOUNTS, CHANGES],
+        false => vec![ACCOUNTS],
+    }
+}
+
+/// Adds the admin's own tables (`own_tables`) to a database declared as
+/// written (short names), unless it has them: what `dst migrations make`
+/// diffs.
+pub fn add_own_tables(database: &mut Database, names: &[&str]) {
+    for &name in names {
+        let taken = database.members.iter().any(
+            |member| matches!(member, DatabaseMember::Table(table) if table.name.name == name),
+        );
+        if !taken {
+            let span = database.name.span;
+            database
+                .members
+                .push(DatabaseMember::Table(if name == ACCOUNTS {
+                    accounts_table(name, span)
+                } else {
+                    changes_table(name, span)
+                }));
+        }
     }
 }
 
 /// The accounts table: `table AdminUser { name: String unique  password:
 /// String  joined: Instant }`.
 fn accounts_table(name: &str, span: Span) -> Table {
+    own_table(
+        name,
+        &[
+            ("name", "String", true),
+            ("password", "String", false),
+            ("joined", "time.Instant", false),
+        ],
+        span,
+    )
+}
+
+/// The table of changes: when, by whom, the row (its table's name in URLs,
+/// its id and its label then), what was done (`added`, `changed`, `deleted`
+/// or an action's name) and the labels of the fields changed.
+fn changes_table(name: &str, span: Span) -> Table {
+    own_table(
+        name,
+        &[
+            ("at", "time.Instant", false),
+            ("who", "String", false),
+            ("table_name", "String", false),
+            ("row_id", "Int", false),
+            ("label", "String", false),
+            ("done", "String", false),
+            ("fields", "String", false),
+        ],
+        span,
+    )
+}
+
+/// A table of the admin's own, its columns as (name, type, unique).
+fn own_table(name: &str, columns: &[(&str, &str, bool)], span: Span) -> Table {
     let identifier = |text: &str| Identifier {
         name: text.to_string(),
         span,
     };
-    let named = |text: &str| TypeExpression {
-        kind: TypeKind::Named {
-            name: identifier(text),
-            arguments: Vec::new(),
-        },
-        span,
-    };
-    let column = |field: &str, type_name: &str, unique: bool| Column {
+    let column = |(field, type_name, unique): &(&str, &str, bool)| Column {
         field: Field {
             name: identifier(field),
-            type_expression: named(type_name),
+            type_expression: TypeExpression {
+                kind: TypeKind::Named {
+                    name: identifier(type_name),
+                    arguments: Vec::new(),
+                },
+                span,
+            },
             exposed: false,
             default: None,
         },
-        unique,
+        unique: *unique,
         on_delete: None,
         through: None,
         back: None,
@@ -1195,11 +1528,7 @@ fn accounts_table(name: &str, span: Span) -> Table {
     };
     Table {
         name: identifier(name),
-        columns: vec![
-            column("name", "String", true),
-            column("password", "String", false),
-            column("joined", "time.Instant", false),
-        ],
+        columns: columns.iter().map(column).collect(),
         span,
     }
 }
@@ -1301,6 +1630,15 @@ impl Writer<'_> {
         self.n(&full)
     }
 
+    /// The table of changes (`history = true`).
+    fn changes(&mut self) -> String {
+        let full = match self.spec.database.rsplit_once('.') {
+            Some((module, _)) => format!("{module}.{CHANGES}"),
+            None => CHANGES.to_string(),
+        };
+        self.n(&full)
+    }
+
     /// Calls a method of a table's admin class.
     fn hook(&mut self, table: &TableSpec, method: &str, arguments: &str) -> Option<String> {
         let found = table.methods.get(method)?.clone();
@@ -1321,6 +1659,7 @@ impl Writer<'_> {
         let verify = self.n("security.verify_password");
         let administrator = self.n("admin.Administrator");
         let accounts = self.accounts();
+        let instant = self.n("time.Instant");
         let mut out = String::new();
         // `./app admin user add <name>`: the built program's runtime calls
         // this instead of the script, with the name and password in its
@@ -1383,6 +1722,27 @@ class admin#Deleted {{
     deleted: Int
 }}
 
+class admin#Count {{
+    table: String
+    total: Int
+    can_add: Bool
+}}
+
+class admin#Change {{
+    at: {instant}
+    who: String
+    table: String
+    row: Int
+    label: String
+    done: String
+    fields: String
+}}
+
+class admin#Home {{
+    tables: List<admin#Count>
+    changes: List<admin#Change>
+}}
+
 class admin#Stored {{
     path: String
 }}
@@ -1395,6 +1755,14 @@ fun admin#who(session: admin#Session) -> {administrator} ! admin#Problem {{
 
 fun admin#refused(error: {sql_error}) -> admin#Problem {{
     admin#Problem(error.message, "", 400)
+}}
+
+fun admin#kept(error: {sql_error}) -> admin#Problem {{
+    if error.message.lowercase().contains("foreign key") {{
+        admin#Problem("other rows still refer to this one: change or delete them first", "", 400)
+    }} else {{
+        admin#refused(error)
+    }}
 }}
 
 @{server}.post("/admin/api/sign-in", docs = false)
@@ -1433,6 +1801,42 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             joined = format!("{joined}.append_all(hits#{index})");
         }
         let _ = write!(out, "    {joined}\n}}\n\n");
+        if self.spec.history {
+            let changes = self.changes();
+            let now = self.n("time.now");
+            let _ = write!(
+                out,
+                "fun admin#note(who: {administrator}, table: String, row: Int, label: String, done: String, fields: String = \"\") -> () ! {sql_error} {{\n    {changes}.create(at = {now}(), who = who.name, table_name = table, row_id = row, label = label, done = done, fields = fields)!\n    ()\n}}\n\n\
+                 fun admin#change(change: {changes}) -> admin#Change {{\n    admin#Change(change.at, change.who, change.table_name, change.row_id, change.label, change.done, change.fields)\n}}\n\n"
+            );
+        }
+        // The home page: how many rows each table has, and what changed.
+        let mut counts = Vec::new();
+        for table in &self.spec.tables {
+            counts.push(format!("admin#{}#counted(who)!", table.slug));
+        }
+        let recent = if self.spec.history {
+            let changes = self.changes();
+            // Tables showing only some rows keep their changes to
+            // themselves: each row's panel shows its own.
+            let kept: String = self
+                .spec
+                .tables
+                .iter()
+                .filter(|table| table.methods.contains_key("can_view"))
+                .map(|table| format!(".filter({changes}.table_name != \"{}\")", table.slug))
+                .collect();
+            format!(
+                "{changes}.query#(){kept}.order_by({changes}.id.descending()).limit(20).all()!.map(admin#change)"
+            )
+        } else {
+            "[]".to_string()
+        };
+        let _ = write!(
+            out,
+            "@{server}.get(\"/admin/api/-/home\", docs = false)\nfun admin#home(session: {signed_in}<admin#Session>) -> admin#Home ! admin#Problem {{\n    who = admin#who(session)!\n    tables: List<admin#Count> = [{}]\n    changes: List<admin#Change> = {recent}\n    admin#Home(tables, changes)\n}}\n\n",
+            counts.join(", ")
+        );
         self.source.push_str(&out);
         let tables = self.spec.tables.clone();
         for table in &tables {
@@ -1445,17 +1849,19 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         if let Some(call) = self.hook(table, "label", "row") {
             return call;
         }
-        match table
-            .columns
-            .iter()
-            .find(|column| column.is_text() && !column.optional && column.widget != "password")
-        {
-            Some(column) if column.kind == "translated" => {
-                format!("row.{}.in(\"{}\")", column.field, self.default_language())
-            }
-            Some(column) => format!("row.{}", column.field),
-            None => format!("\"{} {{row.id}}\"", table.short),
-        }
+        let Some(column) = label_column(table) else {
+            return format!("\"{} {{row.id}}\"", table.short);
+        };
+        let text = if column.kind == "translated" {
+            format!("row.{}.in(\"{}\")", column.field, self.default_language())
+        } else {
+            format!("row.{}", column.field)
+        };
+        // A row left without a name still has one to be picked by.
+        format!(
+            "if {text}.trim().is_empty() {{ \"{} {{row.id}}\" }} else {{ {text} }}",
+            table.short
+        )
     }
 
     /// The database's first language: translated columns are searched,
@@ -1640,19 +2046,34 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         }
         let _ = writeln!(out, "}}\n");
 
-        // The query of a list: search, filters.
-        let mut parameters = String::new();
-        for field in &table.filters {
-            let column = table.columns.iter().find(|column| column.field == *field);
-            if column.is_some_and(|column| column.kind == "date") {
-                let _ = write!(
-                    parameters,
-                    ", where_{field}_from: String = \"\", where_{field}_to: String = \"\""
-                );
-            } else {
-                let _ = write!(parameters, ", where_{field}: String = \"\"");
+        // The query of a list: search, filters. A table shown in the panels
+        // of another is also filtered by its reference to it.
+        let mut filters = table.filters.clone();
+        for other in &tables {
+            for related in &other.related {
+                if tables[related.table].class == table.class && !filters.contains(&related.field) {
+                    filters.push(related.field.clone());
+                }
             }
         }
+        let mut names: Vec<String> = Vec::new();
+        for field in &filters {
+            let column = table.columns.iter().find(|column| column.field == *field);
+            if column.is_some_and(|column| column.kind == "date") {
+                names.push(format!("where_{field}_from"));
+                names.push(format!("where_{field}_to"));
+            } else {
+                names.push(format!("where_{field}"));
+            }
+        }
+        let parameters: String = names
+            .iter()
+            .map(|name| format!(", {name}: String = \"\""))
+            .collect();
+        let given: String = names
+            .iter()
+            .map(|name| format!(", {name} = {name}"))
+            .collect();
         let mut step = 0;
         let mut body = format!("    q#0 = {class}.query#()\n");
         if !table.search.is_empty() {
@@ -1672,7 +2093,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         let date = self.n("time.Date");
         let now = self.n("time.now");
         let duration = self.n("time.Duration");
-        for field in &table.filters {
+        for field in &filters {
             let Some(column) = table
                 .columns
                 .iter()
@@ -1778,24 +2199,129 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         );
 
         let per_page = self.spec.per_page;
-        let filter_arguments: String = table
-            .filters
-            .iter()
-            .map(|field| {
-                let column = table.columns.iter().find(|column| column.field == *field);
-                if column.is_some_and(|column| column.kind == "date") {
-                    format!(", where_{field}_from: String = \"\", where_{field}_to: String = \"\"")
-                } else {
-                    format!(", where_{field}: String = \"\"")
+        // `can_view` runs on the rows, not in the database: a table with it
+        // is read whole, so that its pages are full and its totals true.
+        let narrowed = table.methods.contains_key("can_view");
+        let visible = format!(
+            "    fun visible(row: {class}) -> Bool {{\n        {p}#can_view(who, row)\n    }}\n"
+        );
+        let read = if narrowed {
+            format!(
+                "{visible}    seen = sorted#.all()!.filter(visible)\n    {p}#Found(seen.skip(skip).take(count), seen.length())\n"
+            )
+        } else {
+            format!(
+                "    total = sorted#.count()!\n    {p}#Found(sorted#.skip(skip).limit(count).all()!, total)\n"
+            )
+        };
+        let all = "1000000000";
+        let _ = write!(
+            out,
+            "class {p}#Found {{\n    rows: List<{class}>\n    total: Int\n}}\n\n\
+             fun {p}#found(who: {administrator}, search: String, sort: String, skip: Int, count: Int{parameters}) -> {p}#Found ! {sql_error} {{\n{body}{read}}}\n\n\
+             @{server}.get(\"/admin/api/{slug}\", docs = false)\nfun {p}#list(session: {signed_in}<admin#Session>, search: String = \"\", sort: String = \"\", page: Int = 1{parameters}) -> {p}#Page ! admin#Problem {{\n    who = admin#who(session)!\n    at = if page < 1 {{ 1 }} else {{ page }}\n    found = {p}#found(who, search, sort, (at - 1) * {per_page}, {per_page}{given})!\n    fun shown(row: {class}) -> {p}#Row ! {sql_error} {{\n        {p}#shown(who, row)\n    }}\n    rows = found.rows.map(shown).all_or_failure()!\n    {p}#Page(rows, found.total, at, (found.total + {per_page} - 1) / {per_page}, {p}#can_add(who))\n}}\n\n\
+             @{server}.get(\"/admin/api/{slug}/ids\", docs = false)\nfun {p}#ids(session: {signed_in}<admin#Session>, search: String = \"\"{parameters}) -> admin#Ids ! admin#Problem {{\n    who = admin#who(session)!\n    fun id_of(row: {class}) -> Int {{\n        row.id\n    }}\n    admin#Ids({p}#found(who, search, \"\", 0, 1000{given})!.rows.map(id_of))\n}}\n\n"
+        );
+
+        // For the home page.
+        let total = if narrowed {
+            format!("{visible}    total = {class}.all()!.filter(visible).length()\n")
+        } else {
+            format!("    total = {class}.count()!\n")
+        };
+        let _ = write!(
+            out,
+            "fun {p}#counted(who: {administrator}) -> admin#Count ! {sql_error} {{\n{total}    admin#Count(\"{slug}\", total, {p}#can_add(who))\n}}\n\n"
+        );
+
+        // A spreadsheet of the rows found, or picked.
+        let response = self.n("http.Response");
+        let spreadsheet = self.n("admin.spreadsheet");
+        let cell = self.n("admin.spreadsheet_cell");
+        let mut titles: Vec<String> = Vec::new();
+        let mut cells: Vec<String> = Vec::new();
+        for field in &table.order_of_fields() {
+            if let Some(many) = table.many.iter().find(|many| many.field == *field) {
+                titles.push(many.label.clone());
+                cells.push(format!(
+                    "{cell}((shown.many.get(\"{field}\") ?? []).map(named).join(\", \"))"
+                ));
+                continue;
+            }
+            let Some(column) = table
+                .columns
+                .iter()
+                .find(|column| column.field == *field && column.widget != "password")
+            else {
+                continue;
+            };
+            let value = format!("row.{field}");
+            if let Some((enumeration, variants)) = &column.enumeration {
+                let enumeration = self.n(enumeration);
+                let _ = writeln!(
+                    out,
+                    "fun {p}#name#{field}(value: {enumeration}) -> String {{\n    match value {{"
+                );
+                for variant in variants {
+                    let _ = writeln!(out, "        {enumeration}.{variant} => \"{variant}\"");
                 }
-            })
+                let _ = writeln!(out, "    }}\n}}\n");
+            }
+            let text = |value: &str| match column.kind {
+                "string" => format!("{cell}({value})"),
+                "date" | "instant" => format!("{value}.to_string()"),
+                "enum" => format!("{p}#name#{field}({value})"),
+                _ => format!("\"{{{value}}}\""),
+            };
+            if column.kind == "translated" {
+                for language in &self.spec.languages {
+                    titles.push(format!("{} ({language})", column.label));
+                    cells.push(format!("{cell}({value}.exactly(\"{language}\") ?? \"\")"));
+                }
+                continue;
+            }
+            titles.push(if column.is_key() {
+                "id".to_string()
+            } else if column.kind == "reference" {
+                format!("{} id", column.label)
+            } else {
+                column.label.clone()
+            });
+            cells.push(if column.optional {
+                format!("{value} ? {} : \"\"", text(&value))
+            } else {
+                text(&value)
+            });
+            if column.kind == "reference" {
+                titles.push(column.label.clone());
+                cells.push(format!("{cell}(shown.labels.get(\"{field}\") ?? \"\")"));
+            }
+        }
+        for name in &table.computed {
+            titles.push(words(name));
+            cells.push(format!("{cell}(shown.computed.get(\"{name}\") ?? \"\")"));
+        }
+        let titles: Vec<String> = titles
+            .iter()
+            .map(|title| format!("\"{}\"", escaped(title)))
             .collect();
         let _ = write!(
             out,
-            "@{server}.get(\"/admin/api/{slug}\", docs = false)\nfun {p}#list(session: {signed_in}<admin#Session>, search: String = \"\", sort: String = \"\", page: Int = 1{filter_arguments}) -> {p}#Page ! admin#Problem {{\n    who = admin#who(session)!\n{body}    total = sorted#.count()!\n    at = if page < 1 {{ 1 }} else {{ page }}\n    found = sorted#.skip((at - 1) * {per_page}).limit({per_page}).all()!\n    fun visible(row: {class}) -> Bool {{\n        {p}#can_view(who, row)\n    }}\n    fun shown(row: {class}) -> {p}#Row ! {sql_error} {{\n        {p}#shown(who, row)\n    }}\n    rows = found.filter(visible).map(shown).all_or_failure()!\n    {p}#Page(rows, total, at, (total + {per_page} - 1) / {per_page}, {p}#can_add(who))\n}}\n\n"
+            "fun {p}#cells(shown: {p}#Row) -> List<String> {{\n    row = shown.row\n    fun named(choice: admin#Choice) -> String {{\n        choice.label\n    }}\n    [{cells}]\n}}\n\n\
+             @{server}.get(\"/admin/api/{slug}/export\", docs = false)\nfun {p}#export(session: {signed_in}<admin#Session>, search: String = \"\", sort: String = \"\", ids: String = \"\"{parameters}) -> {response} ! admin#Problem {{\n    who = admin#who(session)!\n    fun picked(id: String) -> {class} ! admin#Problem {{\n        {p}#find(who, id.to_int() ?? 0)\n    }}\n    fun detailed(row: {class}) -> {p}#Row ! admin#Problem {{\n        {p}#detailed(who, row)\n    }}\n    rows = if ids.is_empty() {{ {p}#found(who, search, sort, 0, {all}{given})!.rows }} else {{ ids.split(\",\").map(picked).all_or_failure()! }}\n    titles: List<String> = [{titles}]\n    lines = [titles] + rows.map(detailed).all_or_failure()!.map({p}#cells)\n    {response}.of(200, \"OK\", Map(\"content-type\" -> \"text/csv; charset=utf-8\", \"content-disposition\" -> \"attachment; filename=\\\"{slug}.csv\\\"\", \"cache-control\" -> \"no-store\"), {spreadsheet}(lines))\n}}\n\n",
+            cells = cells.join(", "),
+            titles = titles.join(", "),
         );
-        let _ = parameters;
 
+        // The first rows of a query that the administrator may see.
+        let seen = if narrowed { visible.as_str() } else { "" };
+        let first = |count: usize| -> String {
+            if narrowed {
+                format!(".all()!.filter(visible).take({count})")
+            } else {
+                format!(".limit({count}).all()!")
+            }
+        };
         // The jump box's hits.
         if !table.search.is_empty() {
             let conditions: Vec<String> = table
@@ -1805,9 +2331,10 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
                 .collect();
             let _ = write!(
                 out,
-                "fun {p}#hits(who: {administrator}, q: String) -> List<admin#Hit> ! {sql_error} {{\n    found = {class}.filter({}).order_by({}).limit(5).all()!\n    fun visible(row: {class}) -> Bool {{\n        {p}#can_view(who, row)\n    }}\n    fun hit(row: {class}) -> admin#Hit {{\n        admin#Hit(\"{slug}\", row.id, {p}#label(row))\n    }}\n    found.filter(visible).map(hit)\n}}\n\n",
+                "fun {p}#hits(who: {administrator}, q: String) -> List<admin#Hit> ! {sql_error} {{\n{seen}    found = {class}.filter({}).order_by({}){}\n    fun hit(row: {class}) -> admin#Hit {{\n        admin#Hit(\"{slug}\", row.id, {p}#label(row))\n    }}\n    found.map(hit)\n}}\n\n",
                 conditions.join(" || "),
                 order_of(&table.order),
+                first(5),
             );
         }
 
@@ -1827,8 +2354,9 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         };
         let _ = write!(
             out,
-            "@{server}.get(\"/admin/api/{slug}/choices\", docs = false)\nfun {p}#choices(session: {signed_in}<admin#Session>, search: String = \"\") -> List<admin#Choice> ! admin#Problem {{\n    who = admin#who(session)!\n    picked = {search_choice}\n    found = picked.order_by({}).limit(20).all()!\n    fun visible(row: {class}) -> Bool {{\n        {p}#can_view(who, row)\n    }}\n    fun choice(row: {class}) -> admin#Choice {{\n        admin#Choice(row.id, {p}#label(row))\n    }}\n    found.filter(visible).map(choice)\n}}\n\n",
+            "@{server}.get(\"/admin/api/{slug}/choices\", docs = false)\nfun {p}#choices(session: {signed_in}<admin#Session>, search: String = \"\") -> List<admin#Choice> ! admin#Problem {{\n    who = admin#who(session)!\n{seen}    picked = {search_choice}\n    found = picked.order_by({}){}\n    fun choice(row: {class}) -> admin#Choice {{\n        admin#Choice(row.id, {p}#label(row))\n    }}\n    found.map(choice)\n}}\n\n",
             order_of(&table.order),
+            first(20),
         );
 
         // One row.
@@ -1859,6 +2387,51 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             "fun {p}#checked(row: {class}) -> {class} ! admin#Problem {{\n{validate}}}\n\n"
         );
         let _ = invalid;
+        // Text the form marks as required is not blank. A row already saved
+        // without it can still be changed.
+        let required: Vec<(&ColumnSpec, String)> = table
+            .columns
+            .iter()
+            .filter(|column| {
+                column.is_text()
+                    && !column.optional
+                    && !column.has_default
+                    && !column.read_only
+                    && !column.hidden
+            })
+            .map(|column| {
+                let value = if column.kind == "translated" {
+                    format!("{}.in(\"{}\")", column.field, self.default_language())
+                } else {
+                    column.field.clone()
+                };
+                (column, value)
+            })
+            .collect();
+        let missing = |before: bool| -> String {
+            required
+                .iter()
+                .map(|(column, value)| {
+                    let new = if before {
+                        format!(" && !before.{value}.trim().is_empty()")
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "    if row.{value}.trim().is_empty(){new} {{\n        fail admin#Problem(\"{} is required\", \"{}\", 422)\n    }}\n",
+                        escaped(&column.label),
+                        column.field
+                    )
+                })
+                .collect()
+        };
+        let _ = write!(
+            out,
+            "fun {p}#complete(row: {class}) -> () ! admin#Problem {{\n{}    ()\n}}\n\n\
+             fun {p}#still_complete(row: {class}, before: {class}) -> () ! admin#Problem {{\n{}    ()\n}}\n\n",
+            missing(false),
+            missing(true),
+        );
 
         // Creating and changing rows.
         let editable: Vec<&ColumnSpec> = table
@@ -1879,11 +2452,85 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             .filter(|column| !column.read_only)
             .map(|column| format!("{field} = input.{field}", field = column.field))
             .collect();
+        // What the history keeps (`history = true`).
+        let history = self.spec.history;
+        let note = |row: &str, done: &str, fields: &str| -> String {
+            if !history {
+                return String::new();
+            }
+            let fields = if fields.is_empty() { "\"\"" } else { fields };
+            format!(
+                "        admin#note(who, \"{slug}\", {row}.id, {p}#label({row}), \"{done}\", {fields})!\n"
+            )
+        };
+        let mut compared = String::new();
+        if history {
+            let mut index = 0;
+            let _ = writeln!(compared, "        names#0: List<String> = []");
+            for column in &editable {
+                if column.read_only {
+                    continue;
+                }
+                let field = &column.field;
+                let same = if column.kind == "translated" {
+                    self.spec
+                        .languages
+                        .iter()
+                        .map(|language| {
+                            format!(
+                                "found.{field}.exactly(\"{language}\") == saved.{field}.exactly(\"{language}\")"
+                            )
+                        })
+                        .collect::<Vec<String>>()
+                        .join(" && ")
+                } else {
+                    format!("found.{field} == saved.{field}")
+                };
+                let _ = writeln!(
+                    compared,
+                    "        names#{} = if {same} {{ names#{index} }} else {{ names#{index}.append(\"{}\") }}",
+                    index + 1,
+                    escaped(&column.label),
+                );
+                index += 1;
+            }
+            for (at, many) in table.many.iter().enumerate() {
+                let _ = writeln!(
+                    compared,
+                    "        names#{} = if linked#{at} == {p}#linked#{at}(saved)! {{ names#{index} }} else {{ names#{index}.append(\"{}\") }}",
+                    index + 1,
+                    escaped(&many.label),
+                );
+                index += 1;
+            }
+            let _ = writeln!(compared, "        changed# = names#{index}.join(\", \")");
+            let _ = write!(
+                compared,
+                "        if !changed#.is_empty() {{\n    {}        }}\n",
+                note("saved", "changed", "changed#")
+            );
+            for (at, many) in table.many.iter().enumerate() {
+                let target = self.n(&tables[many.target].class);
+                let _ = write!(
+                    out,
+                    "fun {p}#linked#{at}(row: {class}) -> List<Int> ! {sql_error} {{\n    fun id_of(linked: {target}) -> Int {{\n        linked.id\n    }}\n    row.{}.all()!.map(id_of).sorted()\n}}\n\n",
+                    many.field
+                );
+            }
+        }
+        let linked: String = if history {
+            (0..table.many.len())
+                .map(|at| format!("        linked#{at} = {p}#linked#{at}(found)!\n"))
+                .collect()
+        } else {
+            String::new()
+        };
         let _ = write!(
             out,
-            "@{server}.post(\"/admin/api/{slug}\", status = 201, docs = false)\nfun {p}#create(session: {signed_in}<admin#Session>, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    row = {class}(id = 0, {all})\n    if !{p}#can_add(who) {{\n        fail admin#Problem(\"you may not add rows here\", \"\", 403)\n    }}\n    checked = {p}#checked(row)!\n    if !{p}#can_edit(who, checked) {{\n        fail admin#Problem(\"you may not add this\", \"\", 403)\n    }}\n    made = {class}.create({created}).map_failure(admin#refused)!\n    {p}#link(who, made, input)!\n    {p}#detailed(who, made)!\n}}\n\n",
+            "@{server}.post(\"/admin/api/{slug}\", status = 201, docs = false)\nfun {p}#create(session: {signed_in}<admin#Session>, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    row = {class}(id = 0, {all})\n    if !{p}#can_add(who) {{\n        fail admin#Problem(\"you may not add rows here\", \"\", 403)\n    }}\n    checked = {p}#checked(row)!\n    if !{p}#can_edit(who, checked) {{\n        fail admin#Problem(\"you may not add this\", \"\", 403)\n    }}\n    {p}#complete(checked)!\n    atomic {{\n        made = {class}.create({created}).map_failure(admin#refused)!\n        {p}#link(who, made, input)!\n{added}        {p}#detailed(who, made)!\n    }}\n}}\n\n",
             all = all_fields.join(", "),
             created = created_fields.join(", "),
+            added = note("made", "added", ""),
         );
         let changed = if changed_fields.is_empty() {
             "found".to_string()
@@ -1892,9 +2539,19 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         };
         let _ = write!(
             out,
-            "@{server}.put(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#update(session: {signed_in}<admin#Session>, id: Int, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    found = {p}#find(who, id)!\n    if !{p}#can_edit(who, found) {{\n        fail admin#Problem(\"you may not change this\", \"\", 403)\n    }}\n    checked = {p}#checked({changed})!\n    saved = checked.save().map_failure(admin#refused)!\n    {p}#link(who, saved, input)!\n    {p}#detailed(who, saved)!\n}}\n\n\
-             @{server}.delete(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#delete(session: {signed_in}<admin#Session>, id: Int) -> admin#Deleted ! admin#Problem {{\n    who = admin#who(session)!\n    found = {p}#find(who, id)!\n    if !{p}#can_delete(who, found) {{\n        fail admin#Problem(\"you may not delete this\", \"\", 403)\n    }}\n    gone = found.delete().map_failure(admin#refused)!\n    admin#Deleted(gone)\n}}\n\n"
+            "@{server}.put(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#update(session: {signed_in}<admin#Session>, id: Int, input: {p}#Input) -> {p}#Row ! admin#Problem {{\n    who = admin#who(session)!\n    found = {p}#find(who, id)!\n    if !{p}#can_edit(who, found) {{\n        fail admin#Problem(\"you may not change this\", \"\", 403)\n    }}\n    checked = {p}#checked({changed})!\n    {p}#still_complete(checked, found)!\n    atomic {{\n{linked}        saved = checked.save().map_failure(admin#refused)!\n        {p}#link(who, saved, input)!\n{compared}        {p}#detailed(who, saved)!\n    }}\n}}\n\n\
+             @{server}.delete(\"/admin/api/{slug}/{{id}}\", docs = false)\nfun {p}#delete(session: {signed_in}<admin#Session>, id: Int) -> admin#Deleted ! admin#Problem {{\n    who = admin#who(session)!\n    found = {p}#find(who, id)!\n    if !{p}#can_delete(who, found) {{\n        fail admin#Problem(\"you may not delete this\", \"\", 403)\n    }}\n    atomic {{\n        gone = found.delete().map_failure(admin#kept)!\n{deleted}        admin#Deleted(gone)\n    }}\n}}\n\n\
+             @{server}.post(\"/admin/api/{slug}/delete\", status = 200, docs = false)\nfun {p}#delete_picked(session: {signed_in}<admin#Session>, picked: admin#Ids) -> admin#Deleted ! admin#Problem {{\n    who = admin#who(session)!\n    fun one(id: Int) -> {class} ! admin#Problem {{\n        {p}#find(who, id)\n    }}\n    rows = picked.ids.map(one).all_or_failure()!\n    for row in rows {{\n        if !{p}#can_delete(who, row) {{\n            fail admin#Problem(\"you may not delete {{{p}#label(row)}}\", \"\", 403)\n        }}\n    }}\n    atomic {{\n        for row in rows {{\n            row.delete().map_failure(admin#kept)!\n    {gone}        }}\n    }}\n    admin#Deleted(rows.length())\n}}\n\n",
+            deleted = note("found", "deleted", ""),
+            gone = note("row", "deleted", ""),
         );
+        if history {
+            let changes = self.changes();
+            let _ = write!(
+                out,
+                "@{server}.get(\"/admin/api/{slug}/{{id}}/changes\", docs = false)\nfun {p}#changes(session: {signed_in}<admin#Session>, id: Int) -> List<admin#Change> ! admin#Problem {{\n    who = admin#who(session)!\n    {p}#find(who, id)!\n    {changes}.filter({changes}.table_name == \"{slug}\" && {changes}.row_id == id).order_by({changes}.id.descending()).limit(50).all()!.map(admin#change)\n}}\n\n"
+            );
+        }
 
         // Files and pictures, stored in the server's media folder under the
         // table's name; the form then saves the path.
@@ -1934,7 +2591,15 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
             };
             let _ = write!(
                 out,
-                "@{server}.post(\"/admin/api/{slug}/actions/{action}\", status = 200, docs = false)\nfun {p}#action#{action}(session: {signed_in}<admin#Session>, picked: admin#Ids) -> admin#Done ! admin#Problem {{\n    who = admin#who(session)!\n    fun one(id: Int) -> {class} ! admin#Problem {{\n        {p}#find(who, id)\n    }}\n    rows = picked.ids.map(one).all_or_failure()!\n{run}    admin#Done(message)\n}}\n\n"
+                "@{server}.post(\"/admin/api/{slug}/actions/{action}\", status = 200, docs = false)\nfun {p}#action#{action}(session: {signed_in}<admin#Session>, picked: admin#Ids) -> admin#Done ! admin#Problem {{\n    who = admin#who(session)!\n    fun one(id: Int) -> {class} ! admin#Problem {{\n        {p}#find(who, id)\n    }}\n    rows = picked.ids.map(one).all_or_failure()!\n{run}{noted}    admin#Done(message)\n}}\n\n",
+                noted = if history {
+                    format!(
+                        "    atomic {{\n        for row in rows {{\n    {}        }}\n    }}\n",
+                        note("row", &words(action), "")
+                    )
+                } else {
+                    String::new()
+                },
             );
         }
         // Conditions and order name a translated column's language.
@@ -1960,6 +2625,36 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         }
         self.source.push_str(&out);
     }
+}
+
+/// The column a row is named by where its table has no `label`: the first
+/// text it must have, but not one made from another (a slug), nor a file or
+/// a long text when there is a better one.
+fn label_column(table: &TableSpec) -> Option<&ColumnSpec> {
+    let texts = || {
+        table
+            .columns
+            .iter()
+            .filter(|column| column.is_text() && !column.optional && column.widget != "password")
+    };
+    texts()
+        .find(|column| {
+            column.slug_from.is_empty()
+                && column.field != "slug"
+                && !matches!(
+                    column.widget.as_str(),
+                    "file" | "image" | "color" | "textarea" | "markdown"
+                )
+        })
+        .or_else(|| texts().next())
+}
+
+/// `text` inside a generated string literal.
+fn escaped(text: &str) -> String {
+    text.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('{', "\\{")
+        .replace('}', "\\}")
 }
 
 /// `fun name() -> Type { default }`, for a column's default value.

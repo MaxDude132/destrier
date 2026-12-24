@@ -1413,12 +1413,13 @@ fn make_migrations(arguments: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // The admin adds its accounts table to the database it shows, which the
-    // migrations then make like any table.
+    // The admin adds its accounts table (and its history's) to the database
+    // it shows, which the migrations then make like any table.
     if let Some(admin) = destrier::web::admin::admin_database(&program) {
+        let own = destrier::web::admin::own_tables(&program);
         for migrations in &mut program.migrations {
             if migrations.database == admin {
-                destrier::web::admin::add_accounts(&mut migrations.declared);
+                destrier::web::admin::add_own_tables(&mut migrations.declared, &own);
             }
         }
     }

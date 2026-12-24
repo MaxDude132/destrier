@@ -2799,6 +2799,17 @@ enum Command<M> {
         headers: Map<String, String>
         done: (Fetched) -> M
     }
+    // A file sent with its progress told (see `upload`).
+    Upload {
+        url: String
+        input: String
+        field: String
+        headers: Map<String, String>
+        progress: (Int) -> M
+        done: (Fetched) -> M
+    }
+    // Gives the keyboard's focus to an element (see `focus`).
+    Focus { element: String }
     After { milliseconds: Int, message: M }
     Save { key: String, value: String, done: ((() ! String) -> M)? = none }
     Load { key: String, done: (String?) -> M }
@@ -2887,15 +2898,32 @@ fun fetch<M>(
 // (`input(kind = "file", id = "photo")`) to
 // `url`, as a form with the file under `field`: a POST the server reads
 // with `Form<...>` and an `Upload` or `Image` field. No file chosen sends an
-// empty form.
+// empty form. `progress` is sent how much of it has gone, from 0 to 100, as
+// it goes.
 fun upload<M>(
     url: String,
     input: String,
     done: (Fetched) -> M,
     field: String = "file",
     headers: Map<String, String> = Map(),
+    progress: ((Int) -> M)? = none,
 ) -> Command<M> {
-    Command.Fetch("POST", url, "", headers.with("x-destrier-upload", "{input} {field}"), done)
+    match progress {
+        none => Command.Fetch(
+            "POST",
+            url,
+            "",
+            headers.with("x-destrier-upload", "{input} {field}"),
+            done,
+        )
+        told => Command.Upload(url, input, field, headers, told, done)
+    }
+}
+
+// Gives the keyboard's focus to the element with the id `id`, once the page
+// shows the new state; nothing when it shows no such element.
+fun focus<M>(id: String) -> Command<M> {
+    Command.Focus(id)
 }
 
 // Opens a websocket to `url` (`ws://` or `wss://`; a path such as
@@ -4024,15 +4052,13 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             none => none
         }
         "fetched" => match running.waiting.get(number) {
-            Command.Fetch { method, url, body, headers, done } => {
-                status = (rest.get(0) ?? "").to_int() ?? 0
-                text = rest.skip(1).join("\n")
-                if status == 0 {
-                    done(Fetched(0, "", problem = text))
-                } else {
-                    done(Fetched(status, text))
-                }
-            }
+            Command.Fetch { method, url, body, headers, done } => done(answer_read(rest))
+            Command.Upload { done, .. } => done(answer_read(rest))
+            _ => none
+        }
+        // "uploading id", then how much of the file has gone, in percent.
+        "uploading" => match running.waiting.get(number) {
+            Command.Upload { progress, .. } => progress((rest.get(0) ?? "").to_int() ?? 0)
             _ => none
         }
         "timer" => match running.waiting.get(number) {
@@ -4173,6 +4199,13 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             render(running.with(waiting = waiting), step.state, step.run, false)
         }
     }
+}
+
+// A server's answer: its status (0 when it gave none, then why), its body.
+private fun answer_read(lines: List<String>) -> Fetched {
+    status = (lines.get(0) ?? "").to_int() ?? 0
+    text = lines.skip(1).join("\n")
+    if status == 0 { Fetched(0, "", problem = text) } else { Fetched(status, text) }
 }
 
 // The answer for a new state: its view, its handlers, the new commands.
@@ -4379,10 +4412,20 @@ private fun notice_json<M>(command: Command<M>) -> Json {
 private fun command_json<M>(id: Int, command: Command<M>) -> Json {
     number = number_json(id.to_float())
     match command {
+        Command.Upload { url, input, field, headers, .. } => object(
+            [
+                "do" -> text_json("upload"),
+                "id" -> number,
+                "url" -> text_json(url),
+                "input" -> text_json(input),
+                "field" -> text_json(field),
+                "headers" -> object(headers.entries().map(header_json)),
+            ],
+        )
+        Command.Focus { element } => object(
+            ["do" -> text_json("focus"), "element" -> text_json(element)],
+        )
         Command.Fetch { method, url, body, headers, done } => {
-            fun header(each: Pair<String, String>) -> Pair<String, Json> {
-                each.first -> text_json(each.second)
-            }
             object(
                 [
                     "do" -> text_json("fetch"),
@@ -4390,7 +4433,7 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
                     "method" -> text_json(method),
                     "url" -> text_json(url),
                     "body" -> text_json(body),
-                    "headers" -> object(headers.entries().map(header)),
+                    "headers" -> object(headers.entries().map(header_json)),
                 ],
             )
         }
@@ -4546,6 +4589,10 @@ private fun command_json<M>(id: Int, command: Command<M>) -> Json {
         // Played by the program (`render`), never sent to the script.
         Command.Sound { sound } => object(["do" -> text_json("none")])
     }
+}
+
+private fun header_json(each: Pair<String, String>) -> Pair<String, Json> {
+    each.first -> text_json(each.second)
 }
 
 // JSON values typed as `Json` (not as one of its variants), so that they

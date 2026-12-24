@@ -7602,6 +7602,20 @@ private fun obeyed<S, M>(
                     with(Order.Fetch(method, server_url(app.server, url), body, headers, answered))
                 }
             }
+            Command.Upload { done, .. } => with(
+                Order.Send(
+                    Felt.Message(
+                        done(
+                            Fetched(
+                                0,
+                                "",
+                                problem = "`upload` sends a file chosen in a page: a window has no file input",
+                            ),
+                        ),
+                    ),
+                ),
+            )
+            Command.Focus => sofar
             Command.After { milliseconds, message } => with(
                 Order.After(milliseconds, Felt.Message(message), 0),
             )
