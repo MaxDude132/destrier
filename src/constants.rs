@@ -124,7 +124,7 @@ impl Settling<'_> {
         }
         Some(match &expression.kind {
             ExpressionKind::Integer(value) => Known::Int(*value),
-            ExpressionKind::Float(value) => Known::Float(*value),
+            ExpressionKind::Float(value) => Known::Float(value.0),
             ExpressionKind::Bool(value) => Known::Bool(*value),
             ExpressionKind::String(parts) => match parts.as_slice() {
                 [] => Known::Text(String::new()),
@@ -229,8 +229,8 @@ fn written(known: Known, span: Span) -> ExpressionKind {
             negated(ExpressionKind::Integer(-value))
         }
         Known::Int(value) => ExpressionKind::Integer(value),
-        Known::Float(value) if value < 0.0 => negated(ExpressionKind::Float(-value)),
-        Known::Float(value) => ExpressionKind::Float(value),
+        Known::Float(value) if value < 0.0 => negated(ExpressionKind::Float(Real(-value))),
+        Known::Float(value) => ExpressionKind::Float(Real(value)),
         Known::Bool(value) => ExpressionKind::Bool(value),
         Known::Text(text) if text.is_empty() => ExpressionKind::String(Vec::new()),
         Known::Text(text) => ExpressionKind::String(vec![StringPart::Text(text)]),

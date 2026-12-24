@@ -1488,7 +1488,7 @@ impl Formatter<'_> {
                 text(value.to_string())
             }
             ExpressionKind::Float(value) if expression.span.start == expression.span.end => {
-                let written = value.to_string();
+                let written = value.0.to_string();
                 text(if written.contains(['.', 'e', 'i', 'N']) {
                     written
                 } else {

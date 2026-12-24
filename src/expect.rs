@@ -37,8 +37,12 @@ pub const COMPARED: &str = "expect#compared";
 pub const GENERATED_FILE: &str = "<expect>";
 
 /// Checks the program, rewriting its printable `expect` comparisons first.
-pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
-    let (checked, diagnostics) = crate::equality::check_with(program, sources);
+pub fn check_with(
+    program: &mut Program,
+    sources: &mut SourceMap,
+    known: Option<Checked>,
+) -> (Checked, Vec<Diagnostic>) {
+    let (checked, diagnostics) = crate::equality::check_with(program, sources, known);
     if !diagnostics.is_empty() {
         return (checked, diagnostics);
     }
@@ -69,7 +73,7 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
     sources
         .files
         .push(SourceFile::new(GENERATED_FILE, " ".repeat(rewriter.next - base + 1)).at(base));
-    crate::equality::check_with(program, sources)
+    crate::equality::check_with(program, sources, Some(checked))
 }
 
 struct Rewriter<'a> {

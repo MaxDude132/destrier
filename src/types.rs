@@ -8,9 +8,9 @@
 
 use crate::stable::HashMap;
 use crate::syntax::PrivateMember;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::fmt::Write;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 pub type ClassId = usize;
 pub type EnumId = usize;
@@ -137,6 +137,8 @@ pub struct ClassInfo {
     /// from and its type arguments. Its fields and methods are the template's
     /// with the arguments put in.
     pub instance_of: Option<(ClassId, Vec<Type>)>,
+    /// Its members, once asked for (see [`Types::members`]).
+    pub(crate) members: OnceLock<Arc<Members>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -155,6 +157,8 @@ pub struct EnumInfo {
     /// For a generic enum filled in, such as `Tree<Int>`: the enum it comes
     /// from and its type arguments.
     pub instance_of: Option<(EnumId, Vec<Type>)>,
+    /// Its members, once asked for (see [`Types::members`]).
+    pub(crate) members: OnceLock<Arc<Members>>,
 }
 
 /// `Self` in a shape (`type Equatable = { fun equals(other: Self) -> Bool
@@ -371,6 +375,16 @@ thread_local! {
     /// the same pairs over and over (a migration's `User` and the
     /// program's), which without this took exponential time.
     static MISFITS: RefCell<Vec<(ClassId, ClassId)>> = const { RefCell::new(Vec::new()) };
+    /// Whether a comparison went by all the members of a class, or by a
+    /// missing `equals`: giving a class another method may change its answer
+    /// (see [`took_shape`]).
+    static TOOK_SHAPE: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether an answer given since the last call would be another one if some
+/// class or enum had one more method, and starts over.
+pub fn took_shape() -> bool {
+    TOOK_SHAPE.replace(false)
 }
 
 /// The class table and the operations that need it.
@@ -433,8 +447,6 @@ impl Types {
         self.classes[class].name == "Pair"
     }
 
-    /// The fields and methods of a type, including built-in methods. `None`
-    /// for types that have no members, such as optionals.
     /// `Int ! NegativeExponent`, what `Int.power(exponent)` gives unless the
     /// exponent is a literal.
     pub fn int_power_type(&self) -> Type {
@@ -472,7 +484,49 @@ impl Types {
         }
     }
 
-    pub fn members(&self, ty: &Type) -> Option<Members> {
+    /// The fields and methods of a type, including built-in methods. `None`
+    /// for types that have no members, such as optionals. Those of classes
+    /// and enums are worked out once, when the declarations are all known.
+    pub fn members(&self, ty: &Type) -> Option<Arc<Members>> {
+        let kept = match ty {
+            _ if !self.enums_ready => None,
+            Type::Class(id) => Some(&self.classes[*id].members),
+            // The common members of its variants are found by comparing
+            // classes, which a comparison under way may have assumed to fit.
+            Type::Enum(id) if ASSUMPTIONS.with_borrow(Vec::is_empty) => {
+                Some(&self.enums[*id].members)
+            }
+            _ => None,
+        };
+        let Some(kept) = kept else {
+            return self.list_members(ty).map(Arc::new);
+        };
+        if let Some(members) = kept.get() {
+            return Some(members.clone());
+        }
+        let took_before = TOOK_SHAPE.replace(false);
+        let members = self.list_members(ty).map(Arc::new);
+        let took = TOOK_SHAPE.get();
+        TOOK_SHAPE.set(took || took_before);
+        // Not kept when they rest on the shapes of other classes: every use
+        // has to say so.
+        if took {
+            return members;
+        }
+        members.map(|members| kept.get_or_init(|| members).clone())
+    }
+
+    /// Forgets the members worked out so far, as some class has more.
+    pub fn forget_members(&mut self) {
+        for class in &mut self.classes {
+            class.members = OnceLock::new();
+        }
+        for info in &mut self.enums {
+            info.members = OnceLock::new();
+        }
+    }
+
+    fn list_members(&self, ty: &Type) -> Option<Members> {
         let methods = match ty {
             Type::Int => vec![
                 method("to_string", Type::String),
@@ -696,14 +750,14 @@ impl Types {
                     let Some(inner) = self.members(&class.fields[index].1) else {
                         continue;
                     };
-                    for (name, ty) in inner.fields {
-                        if !members.has(&name) {
-                            members.fields.push((name, ty));
+                    for (name, ty) in &inner.fields {
+                        if !members.has(name) {
+                            members.fields.push((name.clone(), ty.clone()));
                         }
                     }
-                    for method in inner.methods {
+                    for method in &inner.methods {
                         if !members.has(&method.name) {
-                            members.methods.push(method);
+                            members.methods.push(method.clone());
                         }
                     }
                 }
@@ -724,7 +778,7 @@ impl Types {
                     let own = self.own_members(variant);
                     common = Some(match common {
                         None => own,
-                        Some(previous) => self.common_shape(&previous, &own),
+                        Some(previous) => self.shared_shape(&previous, &own),
                     });
                 }
                 let mut members = match common {
@@ -749,7 +803,7 @@ impl Types {
             Type::Parameter(parameter) => {
                 return parameter.bound.as_ref().and_then(|bound| match bound {
                     Type::Shape(shape) => Some(shape_members(shape, ty)),
-                    _ => self.members(bound),
+                    _ => self.members(bound).map(Arc::unwrap_or_clone),
                 });
             }
             Type::Function(signature) => {
@@ -767,9 +821,9 @@ impl Types {
 
     /// What `expected` asks of a value of type `actual`: its members, with a
     /// shape's `Self` read as `actual`.
-    fn requirements_of(&self, actual: &Type, expected: &Type) -> Option<Members> {
+    fn requirements_of(&self, actual: &Type, expected: &Type) -> Option<Arc<Members>> {
         match expected {
-            Type::Shape(shape) => Some(shape_members(shape, actual)),
+            Type::Shape(shape) => Some(Arc::new(shape_members(shape, actual))),
             _ => self.requirements(expected),
         }
     }
@@ -790,7 +844,8 @@ impl Types {
     /// The members of a variant without its enum's methods, as a shape: what
     /// the variants have in common is worked out from these.
     fn own_members(&self, class: ClassId) -> Type {
-        let mut members = self.members(&Type::Class(class)).unwrap_or_default();
+        let mut members =
+            Arc::unwrap_or_clone(self.members(&Type::Class(class)).unwrap_or_default());
         if let Some(enumeration) = self.classes[class].enumeration {
             let shared = &self.enums[enumeration].methods;
             members
@@ -809,7 +864,7 @@ impl Types {
     /// The enum's own methods are left out: they are functions, called
     /// directly rather than through the value's table.
     pub fn enum_shape(&self, ty: &Type) -> Arc<Shape> {
-        let mut members = self.members(ty).unwrap_or_default();
+        let mut members = Arc::unwrap_or_clone(self.members(ty).unwrap_or_default());
         if let Some(id) = self.enum_of(ty) {
             let shared = &self.enums[id].methods;
             members
@@ -865,7 +920,10 @@ impl Types {
     }
 
     /// The members a type requires of the values that fit it.
-    fn requirements(&self, ty: &Type) -> Option<Members> {
+    fn requirements(&self, ty: &Type) -> Option<Arc<Members>> {
+        if matches!(ty, Type::Class(_) | Type::Enum(_)) {
+            TOOK_SHAPE.set(true);
+        }
         match ty {
             Type::Class(_) | Type::Shape(_) | Type::Function(_) | Type::Enum(_) => self.members(ty),
             _ => None,
@@ -993,7 +1051,7 @@ impl Types {
                     .iter()
                     .all(|method| self.equals_built_in(actual, method));
         };
-        required.fields.iter().all(|(name, required_type)| {
+        let fits = required.fields.iter().all(|(name, required_type)| {
             offered
                 .field(name)
                 .is_some_and(|offered_type| self.fits(offered_type, required_type))
@@ -1006,7 +1064,11 @@ impl Types {
                         self.signature_fits(offered_method, required_method)
                     })
                     && !self.keeps(actual, &required_method.name)
-        })
+        });
+        if !fits && required.method("equals").is_some() {
+            TOOK_SHAPE.set(true);
+        }
+        fits
     }
 
     /// Explains why `actual` does not have the shape `expected`, naming the
@@ -1290,6 +1352,25 @@ impl Types {
             bindings.push((own.name.clone(), Type::Parameter(Arc::new(renamed))));
         }
         self.substitute_signature(method, &bindings)
+    }
+
+    /// Fills in again the classes made from `template`, which has more
+    /// methods.
+    pub fn refill_class(&mut self, template: ClassId) {
+        for id in 0..self.classes.len() {
+            if matches!(self.classes[id].instance_of, Some((from, _)) if from == template) {
+                self.fill_instance(id);
+            }
+        }
+    }
+
+    /// The same for the enums made from `template`.
+    pub fn refill_enum(&mut self, template: EnumId) {
+        for id in 0..self.enums.len() {
+            if matches!(self.enums[id].instance_of, Some((from, _)) if from == template) {
+                self.fill_enum(id);
+            }
+        }
     }
 
     /// Marks every template's fields and methods as known, and fills in
@@ -1777,6 +1858,11 @@ impl Types {
     /// field when both have it with types that fit one another, a method
     /// when both have it with the same parameters.
     pub fn common_shape(&self, left: &Type, right: &Type) -> Type {
+        TOOK_SHAPE.set(true);
+        self.shared_shape(left, right)
+    }
+
+    fn shared_shape(&self, left: &Type, right: &Type) -> Type {
         let (Some(left), Some(right)) = (self.members(left), self.members(right)) else {
             return Type::Shape(Arc::new(Shape::default()));
         };

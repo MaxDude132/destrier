@@ -10,6 +10,7 @@
 
 use super::*;
 use crate::types::Members;
+use std::sync::Arc;
 
 /// Stands for the name being typed, so that the text parses.
 const PLACEHOLDER: &str = "destrier_completion_";
@@ -214,7 +215,8 @@ impl Server {
                 object.start < member.file.start || object.end > member.file.end
             })
         };
-        if let Some(Members { fields, methods }) = types.members(ty) {
+        if let Some(members) = types.members(ty) {
+            let Members { fields, methods } = Arc::unwrap_or_clone(members);
             for (name, ty) in fields {
                 if hidden(&name) {
                     continue;
