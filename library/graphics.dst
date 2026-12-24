@@ -1096,12 +1096,13 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
             closed,
             glow,
         )
-        Solid.Sphere { pose, radius, color, material, clicked } => Solid.Sphere(
+        Solid.Sphere { pose, radius, color, material, clicked, sides } => Solid.Sphere(
             pose,
             radius,
             color,
             material,
             mapped_clicks(clicked, change),
+            sides,
         )
         Solid.Plane { pose, width, depth, color, material, clicked } => Solid.Plane(
             pose,
@@ -1299,15 +1300,16 @@ class Material {
 }
 
 // A round shape, or one with equal faces, around its center: the ones that
-// have an axis stand along y.
+// have an axis stand along y. `sides` is how many flat sides stand for a
+// round one.
 enum Shape {
-    Cylinder { top_radius: Float, bottom_radius: Float, height: Float }
-    Torus { radius: Float, tube: Float }
-    Capsule { radius: Float, height: Float }
-    Ring { inner_radius: Float, radius: Float }
+    Cylinder { top_radius: Float, bottom_radius: Float, height: Float, sides: Int = 48 }
+    Torus { radius: Float, tube: Float, sides: Int = 48 }
+    Capsule { radius: Float, height: Float, sides: Int = 48 }
+    Ring { inner_radius: Float, radius: Float, sides: Int = 48 }
     // Of `faces` equal faces: 4, 8, 12 or 20.
     Regular { faces: Int, radius: Float }
-    Tube { points: List<Vector>, radius: Float, closed: Bool }
+    Tube { points: List<Vector>, radius: Float, closed: Bool, sides: Int = 16 }
 }
 
 // Something in a 3D scene: a solid, a group of them, or a light.
@@ -1326,7 +1328,14 @@ enum Solid<M> {
     Shaped { pose: Pose, shape: Shape, color: Color, material: Material, clicked: List<Click<M>> }
     // Copies of `solids`, one at each of `poses`.
     Instances { solids: List<Solid<M>>, poses: List<Pose>, colors: List<Color> }
-    Sphere { pose: Pose, radius: Float, color: Color, material: Material, clicked: List<Click<M>> }
+    Sphere {
+        pose: Pose
+        radius: Float
+        color: Color
+        material: Material
+        clicked: List<Click<M>>
+        sides: Int = 48
+    }
     Plane {
         pose: Pose
         width: Float
@@ -1462,6 +1471,9 @@ fun cube<M>(
     )
 }
 
+// A sphere of `radius`. `sides` is how many flat sides go around it, as on
+// every round shape: fewer (8 for a spark, 16 for a wheel) draw faster, more
+// make a large one rounder.
 fun sphere<M>(
     at: Vector = Vector(0.0, 0.0, 0.0),
     rotate: Vector = Vector(0.0, 0.0, 0.0),
@@ -1472,6 +1484,7 @@ fun sphere<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    sides: Int = 48,
 ) -> Solid<M> {
     Solid.Sphere(
         Pose(at, rotate, 1.0),
@@ -1479,6 +1492,7 @@ fun sphere<M>(
         color,
         material,
         gestured(on_click, on_enter, on_leave, on_hold),
+        sides,
     )
 }
 
@@ -1557,8 +1571,9 @@ fun cylinder<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    sides: Int = 48,
 ) -> Solid<M> {
-    shape = Shape.Cylinder(top_radius ?? radius, radius, height)
+    shape = Shape.Cylinder(top_radius ?? radius, radius, height, sides)
     Solid.Shaped(
         Pose(at, rotate, 1.0),
         shape,
@@ -1580,8 +1595,9 @@ fun cone<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    sides: Int = 48,
 ) -> Solid<M> {
-    shape = Shape.Cylinder(0.0, radius, height)
+    shape = Shape.Cylinder(0.0, radius, height, sides)
     Solid.Shaped(
         Pose(at, rotate, 1.0),
         shape,
@@ -1603,8 +1619,9 @@ fun torus<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    sides: Int = 48,
 ) -> Solid<M> {
-    shape = Shape.Torus(radius, tube)
+    shape = Shape.Torus(radius, tube, sides)
     Solid.Shaped(
         Pose(at, rotate, 1.0),
         shape,
@@ -1626,8 +1643,9 @@ fun capsule<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    sides: Int = 48,
 ) -> Solid<M> {
-    shape = Shape.Capsule(radius, height)
+    shape = Shape.Capsule(radius, height, sides)
     Solid.Shaped(
         Pose(at, rotate, 1.0),
         shape,
@@ -1650,8 +1668,9 @@ fun ring<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    sides: Int = 48,
 ) -> Solid<M> {
-    shape = Shape.Ring(inner_radius, radius)
+    shape = Shape.Ring(inner_radius, radius, sides)
     Solid.Shaped(
         Pose(at, rotate, 1.0),
         shape,
@@ -1763,8 +1782,9 @@ fun tube<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
+    sides: Int = 16,
 ) -> Solid<M> {
-    shape = Shape.Tube(points, radius, closed)
+    shape = Shape.Tube(points, radius, closed, sides)
     Solid.Shaped(
         Pose(at, rotate, 1.0),
         shape,
@@ -5560,7 +5580,7 @@ private fun in_window<S, M>(running: Running<S, M>, lines: List<String>) -> Runn
 //     19 shadow: color(4) x y blur, under the polygon, rectangle, ellipse or
 //        text after it
 //     20 box: pose(7) material(9) width height depth corner_radius
-//     21 sphere: pose(7) material(9) radius
+//     21 sphere: pose(7) material(9) radius sides
 //     22 plane: pose(7) material(9) width depth
 //     23 mesh: pose(7) material(9) smooth count points(3 * count) triangles indices(3 * triangles)
 //        count normals(3 * count) count places(2 * count)
@@ -5568,8 +5588,8 @@ private fun in_window<S, M>(running: Running<S, M>, lines: List<String>) -> Runn
 //     25 label: at(3) color(4) font size align line_height crisp pick count bytes(count)
 //     26 shape: pose(7) material(9) kind (2 cylinder: top_radius bottom_radius height, 3 torus:
 //        radius tube, 4 capsule: radius height, 5 ring: inner_radius radius, 6 equal faces:
-//        faces radius) numbers(3)
-//     27 tube: pose(7) material(9) radius closed count points(3 * count)
+//        faces radius) numbers(3) sides
+//     27 tube: pose(7) material(9) radius closed sides count points(3 * count)
 //     28 instances: colored (1 or 0) count length solid(length) then count places: pose(7), and
 //        color(4) when colored
 //     29 line: color(4) width closed glow count points(3 * count)
@@ -6068,23 +6088,36 @@ private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
         }
         Solid.Shaped { pose, shape, color, material, clicked } => {
             body = material_list(color, material, first, pick, clicked)
-            fun shaped(kind: Float, one: Float, two: Float, three: Float = 0.0) -> Encoded {
-                plain([26.0] + posed(pose)).then(body).then(plain([kind, one, two, three]))
+            fun shaped(
+                kind: Float,
+                one: Float,
+                two: Float,
+                three: Float = 0.0,
+                sides: Int = 0,
+            ) -> Encoded {
+                numbers = [kind, one, two, three, sides.to_float()]
+                plain([26.0] + posed(pose)).then(body).then(plain(numbers))
             }
             match shape {
-                Shape.Cylinder { top_radius, bottom_radius, height } => shaped(
+                Shape.Cylinder { top_radius, bottom_radius, height, sides } => shaped(
                     2.0,
                     top_radius,
                     bottom_radius,
                     height,
+                    sides,
                 )
-                Shape.Torus { radius, tube } => shaped(3.0, radius, tube)
-                Shape.Capsule { radius, height } => shaped(4.0, radius, height)
-                Shape.Ring { inner_radius, radius } => shaped(5.0, inner_radius, radius)
+                Shape.Torus { radius, tube, sides } => shaped(3.0, radius, tube, sides = sides)
+                Shape.Capsule { radius, height, sides } => {
+                    shaped(4.0, radius, height, sides = sides)
+                }
+                Shape.Ring { inner_radius, radius, sides } => {
+                    shaped(5.0, inner_radius, radius, sides = sides)
+                }
                 Shape.Regular { faces, radius } => shaped(6.0, faces.to_float(), radius)
-                Shape.Tube { points, radius, closed } => {
+                Shape.Tube { points, radius, closed, sides } => {
                     round = if closed { 1.0 } else { 0.0 }
-                    along = [radius, round, points.length().to_float()] + vectors(points)
+                    along = [radius, round, sides.to_float(), points.length().to_float()] +
+                        vectors(points)
                     plain([27.0] + posed(pose)).then(body).then(plain(along))
                 }
             }
@@ -6095,9 +6128,9 @@ private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
                 .then(body)
                 .then(plain([width, height, depth, corner_radius]))
         }
-        Solid.Sphere { pose, radius, color, material, clicked } => {
+        Solid.Sphere { pose, radius, color, material, clicked, sides } => {
             body = material_list(color, material, first, pick, clicked)
-            plain([21.0] + posed(pose)).then(body).then(plain([radius]))
+            plain([21.0] + posed(pose)).then(body).then(plain([radius, sides.to_float()]))
         }
         Solid.Plane { pose, width, depth, color, material, clicked } => {
             body = material_list(color, material, first, pick, clicked)
@@ -6696,7 +6729,8 @@ private fun solid_text<M>(solid: Solid<M>, indent: String) -> String {
             color,
             material,
             clicked,
-        } => "{indent}sphere {shown_pose(pose)} radius {shown(radius)}{shown_material(color, material)}{shown_click(clicked)}\n"
+            sides,
+        } => "{indent}sphere {shown_pose(pose)} radius {shown(radius)}{shown_sides(sides)}{shown_material(color, material)}{shown_click(clicked)}\n"
         Solid.Plane {
             pose,
             width,
@@ -6774,25 +6808,30 @@ private fun solid_text<M>(solid: Solid<M>, indent: String) -> String {
     }
 }
 
+// How many sides a round shape has, when not the usual number.
+private fun shown_sides(sides: Int, usual: Int = 48) -> String {
+    if sides == usual { "" } else { " sides {sides}" }
+}
+
 private fun shown_shape(shape: Shape, pose: String) -> String {
     match shape {
-        Shape.Cylinder { top_radius, bottom_radius, height } => {
+        Shape.Cylinder { top_radius, bottom_radius, height, sides } => {
             top = if top_radius == bottom_radius { "" } else { " top {shown(top_radius)}" }
-            "cylinder {pose} radius {shown(bottom_radius)}{top} height {shown(height)}"
+            "cylinder {pose} radius {shown(bottom_radius)}{top} height {shown(height)}{shown_sides(sides)}"
         }
-        Shape.Torus { radius, tube } => "torus {pose} radius {shown(radius)} tube {shown(tube)}"
-        Shape.Capsule {
-            radius,
-            height,
-        } => "capsule {pose} radius {shown(radius)} height {shown(height)}"
-        Shape.Ring {
-            inner_radius,
-            radius,
-        } => "ring {pose} radius {shown(inner_radius)} to {shown(radius)}"
+        Shape.Torus { radius, tube, sides } => {
+            "torus {pose} radius {shown(radius)} tube {shown(tube)}{shown_sides(sides)}"
+        }
+        Shape.Capsule { radius, height, sides } => {
+            "capsule {pose} radius {shown(radius)} height {shown(height)}{shown_sides(sides)}"
+        }
+        Shape.Ring { inner_radius, radius, sides } => {
+            "ring {pose} radius {shown(inner_radius)} to {shown(radius)}{shown_sides(sides)}"
+        }
         Shape.Regular { faces, radius } => "{faces} faces {pose} radius {shown(radius)}"
-        Shape.Tube { points, radius, closed } => {
+        Shape.Tube { points, radius, closed, sides } => {
             around = if closed { " closed" } else { "" }
-            "tube {pose} {points.length()} points radius {shown(radius)}{around}"
+            "tube {pose} {points.length()} points radius {shown(radius)}{around}{shown_sides(sides, 16)}"
         }
     }
 }

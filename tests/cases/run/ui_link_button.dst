@@ -17,6 +17,8 @@ fun view(state: Int) -> Ui<Msg> {
             text("B")
         }
         link("Plain", to = "/plain")
+        link("Tab", to = "https://example.com/tab", new_tab = true)
+        button("Tab", to = "https://example.com/tab", new_tab = true)
     }
 }
 

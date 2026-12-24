@@ -141,7 +141,13 @@ enum Ui<M> {
     Press { items: List<Ui<M>>, enabled: Bool, look: Look<M>, item: MenuEntry? = none }
     // A link to another page, of the app or elsewhere; it looks like a
     // button when `button` is true.
-    Link { to: String, items: List<Ui<M>>, look: Look<M>, button: Bool = false }
+    Link {
+        to: String
+        items: List<Ui<M>>
+        look: Look<M>
+        button: Bool = false
+        new_tab: Bool = false
+    }
     // A line between widgets.
     Rule { look: Look<M> }
     // Empty room taking a share of what is left.
@@ -1255,7 +1261,8 @@ fun image<M>(
 // (shown so, and pressing it does nothing) unless `enabled`. With a block,
 // the block is its content instead (an icon and a word). With `to`, it is a
 // link that looks like a button: it opens a page of the app or an address
-// elsewhere, as `link` does, and sends nothing. An email can show that one.
+// elsewhere, as `link` does (in a new tab with `new_tab`), and sends nothing.
+// An email can show that one.
 fun button<M>(
     value: String = "",
     on_click: M? = none,
@@ -1269,6 +1276,7 @@ fun button<M>(
     label: String = "",
     to: String? = none,
     items: List<Ui<M>> = [],
+    new_tab: Bool = false,
 ) -> Ui<M> {
     plain: Ui<M> = Ui.Words(value, Role.Plain, Look())
     content = if items.is_empty() { [plain] } else { items }
@@ -1283,7 +1291,7 @@ fun button<M>(
         none => pressed
         address => if enabled {
             look = Style(underline = false).merge(style).merge(given)
-            Ui.Link(address, content, Look(look, id, tooltip, hidden, label), true)
+            Ui.Link(address, content, Look(look, id, tooltip, hidden, label), true, new_tab)
         } else {
             pressed
         }
@@ -1292,7 +1300,9 @@ fun button<M>(
 
 // A link showing `value` (or its block) to `to`: a page of the app
 // (`url_for(post, slug = "x")`, `/about`), which opens without loading
-// again, or an address elsewhere.
+// again, or an address elsewhere. With `new_tab`, a browser opens it in
+// another tab and leaves the page as it is; a window already opens addresses
+// elsewhere in the browser.
 fun link<M>(
     value: String = "",
     to: String = "/",
@@ -1302,10 +1312,11 @@ fun link<M>(
     hidden: Bool = false,
     label: String = "",
     items: List<Ui<M>> = [],
+    new_tab: Bool = false,
 ) -> Ui<M> {
     plain: Ui<M> = Ui.Words(value, Role.Plain, Look())
     content = if items.is_empty() { [plain] } else { items }
-    Ui.Link(to, content, Look(style, id, tooltip, hidden, label))
+    Ui.Link(to, content, Look(style, id, tooltip, hidden, label), false, new_tab)
 }
 
 // ----- Inputs -------------------------------------------------------------------
@@ -3347,7 +3358,10 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
             state = if enabled { "" } else { " (off)" }
             items.fold(["{indent}button{state}{look_text(look)}"], inner)
         }
-        Ui.Link { to, items, look, .. } => items.fold(["{indent}link {to}{look_text(look)}"], inner)
+        Ui.Link { to, items, look, new_tab, .. } => {
+            tab = if new_tab { " in a new tab" } else { "" }
+            items.fold(["{indent}link {to}{tab}{look_text(look)}"], inner)
+        }
         Ui.Rule { look } => ["{indent}divider"]
         Ui.Space { grow, look } => ["{indent}spacer"]
         Ui.Field { value, kind, lines, label, error, enabled, look, .. } => {
@@ -3669,11 +3683,17 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                 shortcut_told(item),
             all(items),
         )
-        Ui.Link { to, items, look, button } => element(
+        Ui.Link { to, items, look, button, new_tab } => element(
             "a",
             if button { "button" } else { "link" },
             look,
-            [Attribute.Property("href", to)],
+            [Attribute.Property("href", to)] +
+                (if new_tab {
+                    // (The page opened is given no way back to this one.)
+                    [Attribute.Property("target", "_blank"), Attribute.Property("rel", "noopener")]
+                } else {
+                    []
+                }),
             all(items),
         )
         Ui.Rule { look } => element("hr", "divider", look, [], [])

@@ -600,14 +600,14 @@ In 3D, `label3d(text, at, size, color)` draws text whose box is centered on `at`
 |---|---|
 | `box(at, rotate, scale, width, height, depth, color, material, corner_radius)` | A box around its center, its edges round with a `corner_radius`. |
 | `cube(at, rotate, size, color, material)` | A cube around its center. |
-| `sphere(at, rotate, radius, color, material)` | A sphere around its center, smoothly lit. |
+| `sphere(at, rotate, radius, color, material, sides)` | A sphere around its center, smoothly lit. |
 | `plane(at, rotate, width, depth, color, material)` | A flat rectangle in x and z, facing up: a floor. |
-| `cylinder(at, rotate, radius, height, top_radius, color, material)` | A cylinder standing along y; with a `top_radius`, narrower or wider at its top. |
-| `cone(at, rotate, radius, height, color, material)` | A cone, its point up. |
-| `torus(at, rotate, radius, tube, color, material)` | A ring lying flat, `tube` the radius of its tube. |
-| `capsule(at, rotate, radius, height, color, material)` | A cylinder with round ends, `height` tall with them. |
-| `ring(at, rotate, inner_radius, radius, color, material)` | A flat ring facing up, or a disc when `inner_radius` is 0.0. |
-| `tube(points, at, rotate, radius, closed, color, material)` | A tube along a smooth curve through `points`: a wire, a rail. |
+| `cylinder(at, rotate, radius, height, top_radius, color, material, sides)` | A cylinder standing along y; with a `top_radius`, narrower or wider at its top. |
+| `cone(at, rotate, radius, height, color, material, sides)` | A cone, its point up. |
+| `torus(at, rotate, radius, tube, color, material, sides)` | A ring lying flat, `tube` the radius of its tube. |
+| `capsule(at, rotate, radius, height, color, material, sides)` | A cylinder with round ends, `height` tall with them. |
+| `ring(at, rotate, inner_radius, radius, color, material, sides)` | A flat ring facing up, or a disc when `inner_radius` is 0.0. |
+| `tube(points, at, rotate, radius, closed, color, material, sides)` | A tube along a smooth curve through `points`: a wire, a rail. |
 | `tetrahedron`, `octahedron`, `dodecahedron`, `icosahedron` `(at, rotate, radius, color, material)` | Solids of 4, 8, 12 and 20 equal faces, their corners `radius` from the center. |
 | `model(file, at, rotate, scale, color)` | A glTF model (see [Models](#models)). |
 | `mesh(points, triangles, at, rotate, scale, color, material)` | Triangles through `points` (`Vector`s): `triangles` holds three indices into them for each, counterclockwise as seen from outside. Each triangle is lit flat, unless `smooth = true` or `normals` are given (see [Meshes](#meshes)). |
@@ -619,6 +619,8 @@ In 3D, `label3d(text, at, size, color)` draws text whose box is centered on `at`
 | `spot(at, direction, color, intensity, range, angle, softness)` | A lamp shining only along `direction`, in a cone of `angle` degrees, its edge fading over a `softness` share of it. |
 | `label3d(text, at, size, color)` | Text facing the eye, centered on `at` (see [Text](#text)). |
 | `group3d(at, rotate, scale) { ... }` | Its solids, scaled, turned and moved as one; lamps in it move with it. |
+
+`sides` is how many flat sides stand for a round one: 48 around a round solid and 16 around a `tube`, unless you say otherwise (3 to 512). A small or far solid looks as round with 12, with far fewer triangles for the GPU to draw: see [Many solids](#many-solids).
 
 `rotate` is a `Vector` of radians around x, then y, then z. `Camera(eye, target, up, field_of_view, near, far)` looks from `eye` at `target` (default: from (0, 1.5, 5) at the origin, a 50 degree field of view). `Light(direction, ambient, color, intensity)` is the scene's main sun, and `ambient` the share of light every side gets; up to 8 lights count in a scene, this sun among them. With a `ground` color, the ambient light comes from above in the light's color and from below in the ground's, as outdoors. With `shadows = true`, the solids cast [shadows](#shadows-in-3d) from this sun.
 
@@ -696,7 +698,25 @@ fun draw(angle: Float) -> Scene<Msg> {
 
 ### Many solids
 
-A thousand solids moving at once are fine: measured in Chromium on a cloud machine, 1,000 turning boxes take about 4 ms of each frame. `instances(solid, poses, colors)` costs about half that, and says it in one line: `solid` (or a whole `group3d`) is drawn once at each `Pose(at, rotate, scale)`, its color multiplied by the one of `colors` at the same place, if given. A click on any of them is a click on `solid`.
+A thousand solids moving at once are fine. The shape of a solid (its triangles) is kept on the GPU from the second frame that shows it. After that, a solid that moves, turns or changes color costs a few numbers a frame, however many triangles it has, and so does a moving camera.
+
+`instances(solid, poses, colors)` says it in one line, and spares your program from making each solid: `solid` (or a whole `group3d`) is drawn once at each `Pose(at, rotate, scale)`, its color multiplied by the one of `colors` at the same place, if given. A click on any of them is a click on `solid`.
+
+What a frame takes of the page's main thread, the median in headless Chromium with WebGL2 on a cloud machine with 4 cores, at 800 by 600 (no phone was measured):
+
+| Scene, moving | Time |
+|---|---|
+| 1,000 turning cubes | 2.1 ms |
+| A board of 64 balls, the camera turning | 0.5 ms |
+| 8 runners, 60 platforms, 560 particles | 1.5 ms |
+| A race: scenery, 3 karts, 560 particles, shadows | 2.3 ms |
+
+What still costs more:
+
+- **Triangles are still drawn**, by the GPU, and once more for shadows. On a phone, give small round solids fewer `sides`: `sphere(radius = 0.05, sides = 8)`.
+- **A shape that changes each frame** (a `mesh` with new points, a `tube` along a moving curve) is computed and sent again each time. Move a solid with `at`, `rotate`, `scale` or a `group3d`, not by changing its points.
+- **A `mesh`** is read point by point from the scene each frame, even when it stays the same: a round solid with fewer `sides` costs less than the same shape as a `mesh`.
+- **A [model](#models) that moves its own parts** (`animation`) is computed on the processor.
 
 ```destrier check
 from graphics import Color, Pose, Scene, Vector, cone, instances, scene, scene3d
@@ -1090,7 +1110,7 @@ jobs:
 
 ## How it works
 
-Each time the app changes, the module turns the scene into a **draw list**, a `List<Float>`: each item is a kind number followed by its values (a rectangle is `11`, its 2D transform, its fill color, its outline, then `x y width height corner_radius`; a 3D view starts with `2` and its camera and light, and ends with `3`), plus the images the items name. The runtime (`runtime/graphics.c`, the same C on the desktop and in WebAssembly) turns the list into triangles: 2D shapes in pixels to the GPU's coordinates (concave polygons cut into triangles, outlines and lines into strips), 3D solids through the camera with their normals and places in the world, models read with cgltf, images decoded (stb_image) into the atlas, text laid out and its glyphs drawn into the atlas as distance fields (stb_truetype). A click on a 3D scene encodes it the same way and tests the triangles under the pointer. The triangles are drawn with the WebGPU API: in passes that each begin with a 3D scene (its shadow map first), solids before see-through ones: wgpu-native on the desktop, the browser's own `navigator.gpu` in a page, or WebGL2 when the page has no WebGPU (`destrier.js` reads the triangles, the lights and the atlas's changed rows straight from the program's memory). The same shader (in GLSL for WebGL2) lights 3D pixels and samples images everywhere. Pictures are smoothed with 4x multisampling.
+Each time the app changes, the module turns the scene into a **draw list**, a `List<Float>`: each item is a kind number followed by its values (a rectangle is `11`, its 2D transform, its fill color, its outline, then `x y width height corner_radius`; a 3D view starts with `2` and its camera and light, and ends with `3`), plus the images the items name. The runtime (`runtime/graphics.c`, the same C on the desktop and in WebAssembly) turns the list into triangles: 2D shapes in pixels to the GPU's coordinates (concave polygons cut into triangles, outlines and lines into strips), 3D solids through the camera with their normals and places in the world, models read with cgltf, images decoded (stb_image) into the atlas, text laid out and its glyphs drawn into the atlas as distance fields (stb_truetype). A solid's shape seen in two frames is kept on the GPU, its triangles sent once; from then on a frame only gives each copy's place, color and material, and the vertex shader puts its corners in the world. A click on a 3D scene computes all the triangles and tests those under the pointer. The triangles are drawn with the WebGPU API: in passes that each begin with a 3D scene (its shadow map first), solids before see-through ones: wgpu-native on the desktop, the browser's own `navigator.gpu` in a page, or WebGL2 when the page has no WebGPU (`destrier.js` reads the triangles, the lights and the atlas's changed rows straight from the program's memory). The same shader (in GLSL for WebGL2) lights 3D pixels and samples images everywhere. Pictures are smoothed with 4x multisampling.
 
 `examples/gallery.dst` draws one of everything.
 

@@ -2918,6 +2918,91 @@ App(0, draw, update).start()
 }
 
 #[test]
+fn a_3d_scene_keeps_its_shapes_on_the_gpu() {
+    // Issue #435: from the second frame on, a shape is a draw of its copies.
+    if !tools() {
+        return;
+    }
+    let work = work("kept_shapes");
+    std::fs::write(
+        work.join("balls.dst"),
+        r##"from graphics import App, Camera, Color, Light, Scene, Solid, Step, Vector, label, mesh, plane, scene, scene3d, sphere
+
+enum Msg {
+    Frame { seconds: Float }
+    Hit
+}
+
+class State {
+    turn: Float = 0.0
+    hits: Int = 0
+}
+
+fun draw(state: State) -> Scene<Msg> {
+    fun ball(index: Int) -> Solid<Msg> {
+        at = Vector(index.to_float() - 5.0, 0.0, 0.0)
+        sphere(at = at, sides = 8, on_click = Msg.Hit)
+    }
+    // Other points in each frame: never kept.
+    high = state.turn.sine() + 1.0
+    flag: Solid<Msg> = mesh([Vector(0.0, 0.0, 0.0), Vector(1.0, 0.0, 0.0), Vector(0.0, high, 0.0)], [0, 1, 2])
+    floor: Solid<Msg> = plane(width = 20.0, depth = 20.0, at = Vector(0.0, -1.0, 0.0))
+    scene {
+        scene3d(Camera(eye = Vector(state.turn.sine(), 1.0, 9.0)), Light(shadows = true), [floor, flag] + (0..11).to_list().map(ball))
+        label("{state.hits} hits", 0.0, 0.0)
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Frame { seconds } => Step(state.with(turn = state.turn + 0.1))
+        Msg.Hit => {
+            print("hit")
+            Step(state.with(hits = state.hits + 1))
+        }
+    }
+}
+
+App(State(), draw, update, width = 800, height = 600, on_frame = Msg.Frame).start()
+"##,
+    )
+    .unwrap();
+    let steps = r#"[{"frames":2},{"frames":1},{"click":[400,320]}]"#;
+    let drawn = |drawer: &str| -> Vec<Vec<String>> {
+        app_drawn_with(&work, "balls.dst", steps, drawer)
+            .iter()
+            .map(|line| {
+                line.split(" | ")
+                    .filter(|part| !part.ends_with(" passes"))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect()
+    };
+    let webgpu = drawn("webgpu");
+    // The balls are copies of one (48 triangles each), casting their shadows
+    // too; what has few corners stays with the vertices. (The app was asked
+    // for more than one frame before this first one shown.)
+    for line in &webgpu[..3] {
+        let draws = line.iter().find(|part| part.starts_with("draws "));
+        assert!(
+            draws.unwrap().starts_with(
+                "draws shadow 0+9 view 1, shadow 144 corners x11 view 1, 3d 0+9 view 1, 3d 144 corners x11 view 1, 2d "
+            ),
+            "{webgpu:?}"
+        );
+    }
+    // The camera moves.
+    assert_ne!(webgpu[1].last(), webgpu[2].last(), "{webgpu:?}");
+    // A click still finds a ball.
+    assert!(
+        webgpu.iter().flatten().any(|part| part == "hit"),
+        "{webgpu:?}"
+    );
+    assert_eq!(webgpu, drawn("webgl2"));
+}
+
+#[test]
 fn a_graphics_app_draws_text_the_same_with_webgpu_and_webgl2() {
     if !tools() {
         return;
