@@ -1345,21 +1345,17 @@ static const GraphicsGlyph *text_picture_glyph(const GraphicsFont *font, int32_t
         }
     }
     free(picture.pixels);
-    if (graphics_atlas.pixels == NULL) {
-        graphics_atlas.pixels = calloc((size_t)GRAPHICS_ATLAS * GRAPHICS_ATLAS, 4);
+    int32_t layer = 0;
+    if (!graphics_atlas_place(width, height, &x, &y, &layer)) {
+        free(pixels_of);
+        return NULL;
     }
-    if (!graphics_atlas_place(width, height, &x, &y)) {
-        graphics_atlas_clear();
-        slot->generation = graphics_atlas.generation;
-        if (!graphics_atlas_place(width, height, &x, &y)) {
-            free(pixels_of);
-            return NULL;
-        }
-    }
-    graphics_atlas_copy(pixels_of, width, height, x, y);
+    slot->generation = graphics_atlas.generation;
+    graphics_atlas_copy(pixels_of, width, height, x, y, layer);
     free(pixels_of);
     slot->x = x;
     slot->y = y;
+    slot->layer = layer;
     slot->width = width;
     slot->height = height;
     slot->left = picture.left;

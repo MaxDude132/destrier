@@ -1301,15 +1301,16 @@ class Material {
 
 // A round shape, or one with equal faces, around its center: the ones that
 // have an axis stand along y. `sides` is how many flat sides stand for a
-// round one.
+// round one; without it, up to 48 (a tube 16), fewer when it is small on
+// the screen.
 enum Shape {
-    Cylinder { top_radius: Float, bottom_radius: Float, height: Float, sides: Int = 48 }
-    Torus { radius: Float, tube: Float, sides: Int = 48 }
-    Capsule { radius: Float, height: Float, sides: Int = 48 }
-    Ring { inner_radius: Float, radius: Float, sides: Int = 48 }
+    Cylinder { top_radius: Float, bottom_radius: Float, height: Float, sides: Int? = none }
+    Torus { radius: Float, tube: Float, sides: Int? = none }
+    Capsule { radius: Float, height: Float, sides: Int? = none }
+    Ring { inner_radius: Float, radius: Float, sides: Int? = none }
     // Of `faces` equal faces: 4, 8, 12 or 20.
     Regular { faces: Int, radius: Float }
-    Tube { points: List<Vector>, radius: Float, closed: Bool, sides: Int = 16 }
+    Tube { points: List<Vector>, radius: Float, closed: Bool, sides: Int? = none }
 }
 
 // Something in a 3D scene: a solid, a group of them, or a light.
@@ -1334,7 +1335,7 @@ enum Solid<M> {
         color: Color
         material: Material
         clicked: List<Click<M>>
-        sides: Int = 48
+        sides: Int? = none
     }
     Plane {
         pose: Pose
@@ -1484,7 +1485,7 @@ fun sphere<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
-    sides: Int = 48,
+    sides: Int? = none,
 ) -> Solid<M> {
     Solid.Sphere(
         Pose(at, rotate, 1.0),
@@ -1571,7 +1572,7 @@ fun cylinder<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
-    sides: Int = 48,
+    sides: Int? = none,
 ) -> Solid<M> {
     shape = Shape.Cylinder(top_radius ?? radius, radius, height, sides)
     Solid.Shaped(
@@ -1595,7 +1596,7 @@ fun cone<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
-    sides: Int = 48,
+    sides: Int? = none,
 ) -> Solid<M> {
     shape = Shape.Cylinder(0.0, radius, height, sides)
     Solid.Shaped(
@@ -1619,7 +1620,7 @@ fun torus<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
-    sides: Int = 48,
+    sides: Int? = none,
 ) -> Solid<M> {
     shape = Shape.Torus(radius, tube, sides)
     Solid.Shaped(
@@ -1643,7 +1644,7 @@ fun capsule<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
-    sides: Int = 48,
+    sides: Int? = none,
 ) -> Solid<M> {
     shape = Shape.Capsule(radius, height, sides)
     Solid.Shaped(
@@ -1668,7 +1669,7 @@ fun ring<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
-    sides: Int = 48,
+    sides: Int? = none,
 ) -> Solid<M> {
     shape = Shape.Ring(inner_radius, radius, sides)
     Solid.Shaped(
@@ -1782,7 +1783,7 @@ fun tube<M>(
     on_enter: M? = none,
     on_leave: M? = none,
     on_hold: M? = none,
-    sides: Int = 16,
+    sides: Int? = none,
 ) -> Solid<M> {
     shape = Shape.Tube(points, radius, closed, sides)
     Solid.Shaped(
@@ -3025,6 +3026,15 @@ class App<S, M> {
     canvas_whole: Bool = true
     canvas_border: Color = Color(0.0, 0.0, 0.0)
     canvas_grow: Bool = false
+    // The most device pixels drawn for each logical pixel, each way: a phone
+    // often has 3, and an app that draws much on each of them is faster with
+    // 2, or 1.5, its picture then stretched, smoothly, to the screen. None:
+    // all the device has. (An app with a `canvas` has its own pixels.)
+    max_pixel_ratio: Float? = none
+    // Shows, in the corner, how many frames a second the app makes, and how
+    // many milliseconds its program takes for one (its update, its view and
+    // telling the GPU what to draw, not the GPU's own time).
+    frame_times: Bool = false
     // Files dropped on the window from the system (a file manager, the
     // desktop), read whole: their names, their paths (none in a page) and
     // their bytes, and where they were let go. Not on phones.
@@ -3087,7 +3097,10 @@ class App<S, M> {
             none => "0"
             _ => "1"
         }
-        settings = "{self.title}\n{self.width}\n{self.height}\n{frames}\n{back}\n{drawn_on}\n{pads}\n{prefers}"
+        told = "{self.title}\n{self.width}\n{self.height}\n{frames}\n{back}\n{drawn_on}\n{pads}\n{prefers}"
+        ratio = self.max_pixel_ratio ?? 0.0
+        timed = if self.frame_times { "1" } else { "0" }
+        settings = "{told}\n{ratio}\n{timed}"
         size = self.canvas ?? Size(self.width.to_float(), self.height.to_float())
         graphics_run(settings, app_handler(Running(self, self.state, size, self.run)))
     }
@@ -5710,9 +5723,35 @@ private fun color_numbers(color: Color) -> List<Float> {
     [color.red, color.green, color.blue, color.alpha]
 }
 
-private fun stroke_numbers(stroke: Stroke) -> List<Float> {
-    width = if stroke.color.alpha > 0.0 { stroke.width } else { 0.0 }
-    color_numbers(stroke.color) + [width]
+// What a 2D shape starts with, `kind`, its transform, its colors and the
+// width of its stroke, then its `own` numbers, all in one list.
+private fun shape_numbers(
+    kind: Float,
+    around: Affine,
+    fill: Color,
+    stroke: Stroke,
+    own: List<Float>,
+) -> List<Float> {
+    line = stroke.color
+    start = [
+        kind,
+        around.a,
+        around.b,
+        around.c,
+        around.d,
+        around.e,
+        around.f,
+        fill.red,
+        fill.green,
+        fill.blue,
+        fill.alpha,
+        line.red,
+        line.green,
+        line.blue,
+        line.alpha,
+        if line.alpha > 0.0 { stroke.width } else { 0.0 },
+    ]
+    start + own
 }
 
 // A dash pattern as the draw list has it: its count, then its lengths.
@@ -5758,7 +5797,6 @@ private fun encode<M>(scene: Scene<M>, size: Size) -> Encoded {
 // An item's numbers and images, the first of its images being the frame's
 // image number `first`.
 private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Encoded {
-    head = around.numbers()
     match item {
         Drawing.Group { place, items } => {
             inner = around.times(placed(place))
@@ -5781,49 +5819,33 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             all_encoded(plain(none_yet), items, one)
         }
         Drawing.Polygon { points, fill, stroke, clicked } => {
-            shape = [points.length().to_float()] + point_numbers(points)
-            plain(
-                [10.0] +
-                    head +
-                    color_numbers(fill) +
-                    stroke_numbers(stroke) +
-                    shape +
-                    dash_numbers(stroke.dash),
-            )
+            count = points.length().to_float()
+            along = point_numbers(points) + dash_numbers(stroke.dash)
+            plain(shape_numbers(10.0, around, fill, stroke, [count] + along))
         }
         Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
-            box = [x, y, width, height, corner_radius]
-            plain(
-                [11.0] +
-                    head +
-                    color_numbers(fill) +
-                    stroke_numbers(stroke) +
-                    box +
-                    dash_numbers(stroke.dash),
-            )
+            box = [x, y, width, height, corner_radius, stroke.dash.length().to_float()]
+            plain(shape_numbers(11.0, around, fill, stroke, box + stroke.dash))
         }
         Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } => {
-            shape = [x, y, radius_x, radius_y]
-            plain(
-                [12.0] +
-                    head +
-                    color_numbers(fill) +
-                    stroke_numbers(stroke) +
-                    shape +
-                    dash_numbers(stroke.dash),
-            )
+            shape = [x, y, radius_x, radius_y, stroke.dash.length().to_float()]
+            plain(shape_numbers(12.0, around, fill, stroke, shape + stroke.dash))
         }
         Drawing.Clip { area, items, corner_radius } => {
             fun one(each: Drawing<M>, images: Int, picks: Int) -> Encoded {
                 drawing_list(each, around, first + images)
             }
-            opened = plain([16.0] + head + [area.x, area.y, area.width, area.height, corner_radius])
+            opened = plain(
+                [16.0] +
+                    around.numbers() +
+                    [area.x, area.y, area.width, area.height, corner_radius],
+            )
             all_encoded(opened, items, one).then(plain([17.0]))
         }
         Drawing.Line { points, width, color, closed, dash } => {
             closing = if closed { 1.0 } else { 0.0 }
             shape = [width, closing, points.length().to_float()] + point_numbers(points)
-            plain([14.0] + head + color_numbers(color) + shape + dash_numbers(dash))
+            plain([14.0] + around.numbers() + color_numbers(color) + shape + dash_numbers(dash))
         }
         Drawing.Sprite {
             image,
@@ -5840,7 +5862,18 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             swap,
         } => {
             area = part ?? Area(0.0, 0.0, -1.0, -1.0)
-            placing = [
+            start = [
+                13.0,
+                around.a,
+                around.b,
+                around.c,
+                around.d,
+                around.e,
+                around.f,
+                tint.red,
+                tint.green,
+                tint.blue,
+                tint.alpha,
                 first.to_float(),
                 x,
                 y,
@@ -5850,19 +5883,21 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
                 area.y,
                 area.width,
                 area.height,
+                flag(smooth),
+                flag(flip_x),
+                flag(flip_y),
+                swap.length().to_float(),
             ]
-            look = [flag(smooth), flag(flip_x), flag(flip_y), swap.length().to_float()]
             fun add(done: List<Float>, each: ColorSwap) -> List<Float> {
                 done + color_numbers(each.from) + color_numbers(each.to)
             }
-            numbers = swap.fold([13.0] + head + color_numbers(tint) + placing + look, add)
-            Encoded(numbers, [image])
+            Encoded(swap.fold(start, add), [image])
         }
         Drawing.Text { text, x, y, style, width, color, clicked } => {
             fonts = style_fonts(style)
             font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
             numbers = [15.0] +
-                head +
+                around.numbers() +
                 color_numbers(color) +
                 [font_number, style.size, width ?? -1.0]
             looks = [style.slant, style.spacing, flag(style.crisp), x, y]
@@ -5874,7 +5909,7 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             }
             spread = [if shape.radial { 1.0 } else { 0.0 }, shape.center_x, shape.center_y]
             box = [x, y, width, height, corner_radius, angle]
-            start = [18.0] + head + box + spread + [colors.length().to_float()]
+            start = [18.0] + around.numbers() + box + spread + [colors.length().to_float()]
             plain(colors.fold(start, add) + gradient_stops(shape.stops, colors.length()))
         }
         Drawing.View { camera, light, solids, area, fog, tone, exposure } => {
@@ -6013,14 +6048,18 @@ private fun vectors(points: List<Vector>) -> List<Float> {
     points.fold(none_yet, add)
 }
 
-// A material's numbers; its texture, if any, is the frame's image `first`;
-// the solid is pick number `pick` when it takes clicks.
-private fun material_list<M>(
+// A solid's numbers and images: `kind`, its pose, its material, then its
+// `own` numbers, all in one list. Its texture, if any, is the frame's image
+// `first`; it is pick number `pick` when it takes clicks.
+private fun solid_numbers<M>(
+    kind: Float,
+    pose: Pose,
     color: Color,
     material: Material,
     first: Int,
     pick: Int,
     clicked: List<Click<M>>,
+    own: List<Float>,
 ) -> Encoded {
     physical = material.metalness > 0.0 || (material.roughness? { true } else { false })
     // (GRAPHICS_EMISSIVE and the others in runtime/graphics.c.)
@@ -6032,9 +6071,7 @@ private fun material_list<M>(
         (if physical { 32.0 } else { 0.0 })
     first_part = if physical { material.metalness } else { material.specular }
     second_part = if physical { material.roughness ?? 0.5 } else { material.shininess }
-    base = color_numbers(color) + [first_part, second_part, flags]
-    picked = picked_list(pick, clicked)
-    images: List<Bytes> = [material.texture, material.normal_map].flat_map(one_or_none)
+    images: List<Bytes> = one_or_none(material.texture) + one_or_none(material.normal_map)
     image = material.texture? { first.to_float() } else { -1.0 }
     // (GRAPHICS_BUMPS: a million for each number of the normal map, from 1.)
     bumps = material.normal_map? {
@@ -6042,7 +6079,29 @@ private fun material_list<M>(
     } else {
         0.0
     }
-    Encoded(base + [image + bumps] + picked.numbers, images, picked.picks)
+    takes = !clicked.is_empty()
+    at = pose.at
+    turned = pose.rotate
+    numbers = [
+        kind,
+        at.x,
+        at.y,
+        at.z,
+        turned.x,
+        turned.y,
+        turned.z,
+        pose.scale,
+        color.red,
+        color.green,
+        color.blue,
+        color.alpha,
+        first_part,
+        second_part,
+        flags,
+        image + bumps,
+        if takes { pick.to_float() } else { -1.0 },
+    ]
+    Encoded(numbers + own, images, if takes { 1 } else { 0 })
 }
 
 private fun one_or_none(image: Bytes?) -> List<Bytes> {
@@ -6052,6 +6111,11 @@ private fun one_or_none(image: Bytes?) -> List<Bytes> {
 // A solid's pick: `pick`, counted, when it takes clicks; -1 otherwise.
 private fun picked_list<M>(pick: Int, clicked: List<Click<M>>) -> Encoded {
     if clicked.is_empty() { plain([-1.0]) } else { Encoded([pick.to_float()], [], 1) }
+}
+
+// How many sides a round shape has, 0 when the runtime picks.
+private fun side_number(sides: Int?) -> Float {
+    (sides ?? 0).to_float()
 }
 
 // A solid's numbers and images; its first image is the frame's image
@@ -6087,16 +6151,15 @@ private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
             Encoded(head + inner.numbers + places, inner.images, inner.picks)
         }
         Solid.Shaped { pose, shape, color, material, clicked } => {
-            body = material_list(color, material, first, pick, clicked)
             fun shaped(
-                kind: Float,
+                shape_kind: Float,
                 one: Float,
                 two: Float,
                 three: Float = 0.0,
-                sides: Int = 0,
+                sides: Int? = none,
             ) -> Encoded {
-                numbers = [kind, one, two, three, sides.to_float()]
-                plain([26.0] + posed(pose)).then(body).then(plain(numbers))
+                numbers = [shape_kind, one, two, three, side_number(sides)]
+                solid_numbers(26.0, pose, color, material, first, pick, clicked, numbers)
             }
             match shape {
                 Shape.Cylinder { top_radius, bottom_radius, height, sides } => shaped(
@@ -6116,25 +6179,22 @@ private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
                 Shape.Regular { faces, radius } => shaped(6.0, faces.to_float(), radius)
                 Shape.Tube { points, radius, closed, sides } => {
                     round = if closed { 1.0 } else { 0.0 }
-                    along = [radius, round, sides.to_float(), points.length().to_float()] +
+                    along = [radius, round, side_number(sides), points.length().to_float()] +
                         vectors(points)
-                    plain([27.0] + posed(pose)).then(body).then(plain(along))
+                    solid_numbers(27.0, pose, color, material, first, pick, clicked, along)
                 }
             }
         }
         Solid.Box { pose, width, height, depth, color, material, clicked, corner_radius } => {
-            body = material_list(color, material, first, pick, clicked)
-            plain([20.0] + posed(pose))
-                .then(body)
-                .then(plain([width, height, depth, corner_radius]))
+            own = [width, height, depth, corner_radius]
+            solid_numbers(20.0, pose, color, material, first, pick, clicked, own)
         }
         Solid.Sphere { pose, radius, color, material, clicked, sides } => {
-            body = material_list(color, material, first, pick, clicked)
-            plain([21.0] + posed(pose)).then(body).then(plain([radius, sides.to_float()]))
+            own = [radius, side_number(sides)]
+            solid_numbers(21.0, pose, color, material, first, pick, clicked, own)
         }
         Solid.Plane { pose, width, depth, color, material, clicked } => {
-            body = material_list(color, material, first, pick, clicked)
-            plain([22.0] + posed(pose)).then(body).then(plain([width, depth]))
+            solid_numbers(22.0, pose, color, material, first, pick, clicked, [width, depth])
         }
         Solid.Mesh {
             pose,
@@ -6147,19 +6207,16 @@ private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
             normals,
             places,
         } => {
-            body = material_list(color, material, first, pick, clicked)
-            fun add_index(done: List<Float>, index: Int) -> List<Float> {
-                done.append(index.to_float())
-            }
-            fun add_place(done: List<Float>, place: Point) -> List<Float> {
-                done + [place.x, place.y]
+            fun number(index: Int) -> Float {
+                index.to_float()
             }
             count = triangles.length() / 3
             start = [if smooth { 1.0 } else { 0.0 }, points.length().to_float()] + vectors(points)
-            indices = triangles.slice(0, count * 3).fold([count.to_float()], add_index)
+            indices = [count.to_float()] + triangles.slice(0, count * 3).map(number)
             turned = [normals.length().to_float()] + vectors(normals)
-            placed = places.fold([places.length().to_float()], add_place)
-            plain([23.0] + posed(pose)).then(body).then(plain(start + indices + turned + placed))
+            placed = [places.length().to_float()] + point_numbers(places)
+            own = start + indices + turned + placed
+            solid_numbers(23.0, pose, color, material, first, pick, clicked, own)
         }
         Solid.Model { pose, file, color, clicked, motion } => {
             head = [24.0] + posed(pose) + color_numbers(color) + [first.to_float()]
@@ -6808,9 +6865,9 @@ private fun solid_text<M>(solid: Solid<M>, indent: String) -> String {
     }
 }
 
-// How many sides a round shape has, when not the usual number.
-private fun shown_sides(sides: Int, usual: Int = 48) -> String {
-    if sides == usual { "" } else { " sides {sides}" }
+// How many sides a round shape has, when the app says.
+private fun shown_sides(sides: Int?) -> String {
+    sides? { " sides {sides}" } else { "" }
 }
 
 private fun shown_shape(shape: Shape, pose: String) -> String {
@@ -6831,7 +6888,7 @@ private fun shown_shape(shape: Shape, pose: String) -> String {
         Shape.Regular { faces, radius } => "{faces} faces {pose} radius {shown(radius)}"
         Shape.Tube { points, radius, closed, sides } => {
             around = if closed { " closed" } else { "" }
-            "tube {pose} {points.length()} points radius {shown(radius)}{around}{shown_sides(sides, 16)}"
+            "tube {pose} {points.length()} points radius {shown(radius)}{around}{shown_sides(sides)}"
         }
     }
 }

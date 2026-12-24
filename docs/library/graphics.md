@@ -103,6 +103,8 @@ built spinning_cube-web
 | `windows` | `(S) -> List<Window<M>>`: the app's other windows, read after each update (see [Other windows](#other-windows)). |
 | `run` | Commands done as the app starts, as if `update` had given them (`run = [load("save", Msg.Loaded)]`). |
 | `on_drop` | `(Dropped) -> M`: files dropped on the window (or the page's canvas) from a file manager or the desktop: `files`, each a `PickedFile` (`name`, `bytes`, read whole, and `path`, the full path on the desktop, `""` in a page), and `at`, where they were let go. Not sent on phones. |
+| `max_pixel_ratio` | `Float?`: the most device pixels drawn for each logical pixel, each way. A phone often has 3; an app that covers its screen many times over, or lights all of it, draws less than half as many pixels with `max_pixel_ratio = 2.0`, and its picture is stretched smoothly to the screen. `none` (all the device has) unless given. An app with a `canvas` has its own pixels. |
+| `frame_times` | `true` shows, in the corner, how many frames a second the app draws and how many milliseconds its program takes for one (`update`, `draw` and telling the GPU what to draw, not the GPU's own time): see [What a frame costs](#what-a-frame-costs). |
 | `canvas`, `canvas_whole`, `canvas_border`, `canvas_grow` | `Size?`: pixel art drawn on a canvas of this size (the least size with `canvas_grow`), shown scaled up by whole numbers; see [Pixel art](#pixel-art). |
 
 `.start()` opens the window and runs the app until the window is closed or `update` gives `quit()`.
@@ -391,7 +393,7 @@ scene #000000
 
 `sprite` draws an image at its own size in pixels, or at `width` and `height` when given; `part = Area(x, y, width, height)` draws only that rectangle of it (a frame of a sprite sheet); `tint` multiplies its colors. `image_size(bytes)` gives an image's size in pixels (`Size?`, none when the bytes are not a PNG or JPEG), read from its header.
 
-The runtime packs the images a frame draws into one texture (an atlas of 2048 by 2048 pixels) the first time they are drawn, so that a scene of many sprites is drawn in one go; images are told apart by their bytes, so the same image drawn many times is copied once.
+The runtime packs the images a frame draws into one texture (an atlas of up to 8 layers of 2048 by 2048 pixels) the first time they are drawn, so that a scene of many sprites is drawn in one go; images are told apart by their bytes, so the same image drawn many times is copied once.
 
 ### Pixel art
 
@@ -620,7 +622,7 @@ In 3D, `label3d(text, at, size, color)` draws text whose box is centered on `at`
 | `label3d(text, at, size, color)` | Text facing the eye, centered on `at` (see [Text](#text)). |
 | `group3d(at, rotate, scale) { ... }` | Its solids, scaled, turned and moved as one; lamps in it move with it. |
 
-`sides` is how many flat sides stand for a round one: 48 around a round solid and 16 around a `tube`, unless you say otherwise (3 to 512). A small or far solid looks as round with 12, with far fewer triangles for the GPU to draw: see [Many solids](#many-solids).
+`sides` is how many flat sides stand for a round one (3 to 512). Left out, the module picks it from how large the solid shows: 48 around a round solid and 16 around a `tube` for one near the eye, fewer for a small or far one, where the difference would be less than a pixel. A number you give is always kept: 6 for a pencil, 200 for a planet that fills the screen.
 
 `rotate` is a `Vector` of radians around x, then y, then z. `Camera(eye, target, up, field_of_view, near, far)` looks from `eye` at `target` (default: from (0, 1.5, 5) at the origin, a 50 degree field of view). `Light(direction, ambient, color, intensity)` is the scene's main sun, and `ambient` the share of light every side gets; up to 8 lights count in a scene, this sun among them. With a `ground` color, the ambient light comes from above in the light's color and from below in the ground's, as outdoors. With `shadows = true`, the solids cast [shadows](#shadows-in-3d) from this sun.
 
@@ -713,10 +715,10 @@ What a frame takes of the page's main thread, the median in headless Chromium wi
 
 What still costs more:
 
-- **Triangles are still drawn**, by the GPU, and once more for shadows. On a phone, give small round solids fewer `sides`: `sphere(radius = 0.05, sides = 8)`.
+- **Triangles are still drawn**, by the GPU, and once more for shadows while something that casts them moves. Solids behind the eye or out of its view are left out, and small ones have fewer sides. A `sides` you give is kept: leave it out unless you want the flat sides to show.
 - **A shape that changes each frame** (a `mesh` with new points, a `tube` along a moving curve) is computed and sent again each time. Move a solid with `at`, `rotate`, `scale` or a `group3d`, not by changing its points.
-- **A `mesh`** is read point by point from the scene each frame, even when it stays the same: a round solid with fewer `sides` costs less than the same shape as a `mesh`.
-- **A [model](#models) that moves its own parts** (`animation`) is computed on the processor.
+- **A `mesh`** is read point by point from the scene each frame, even when it stays the same: a `sphere` costs less than the same shape as a `mesh`.
+- **A [model](#models) that moves its own parts** (`animation`): the processor works out where its joints are, and the GPU moves its points. One whose shape changes too (morph targets) is computed on the processor.
 
 ```destrier check
 from graphics import Color, Pose, Scene, Vector, cone, instances, scene, scene3d
@@ -737,6 +739,14 @@ fun forest(seconds: Float) -> Scene<Msg> {
     }
 }
 ```
+
+### What a frame costs
+
+`App(..., frame_times = true)` shows in the corner how many frames a second the app draws, and the milliseconds its program takes for one:
+
+- **Few frames and few milliseconds:** the GPU is the slow part. Fewer pixels help (`max_pixel_ratio = 2.0` on phones, fewer large see-through shapes one over another), and so do fewer lamps and no shadows.
+- **Many milliseconds:** the program is. Look for lists made again each frame that could be kept in the state, for a `mesh` of many points, and for shapes that change each frame.
+- **An app that stands still** draws nothing: a frame that would be the same as the one shown is not drawn, with `on_frame` too.
 
 ### Models
 

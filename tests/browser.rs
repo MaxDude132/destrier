@@ -3103,6 +3103,90 @@ App(State(), draw, update, width = 800, height = 600, on_frame = Msg.Frame).star
 }
 
 #[test]
+fn a_3d_scene_draws_only_what_shows_and_what_changed() {
+    if !tools() {
+        return;
+    }
+    let work = work("only_changes");
+    std::fs::write(
+        work.join("still.dst"),
+        r##"from graphics import App, Camera, Light, Scene, Solid, Step, Vector, plane, rectangle, scene, scene3d, sphere
+
+enum Msg {
+    Frame { seconds: Float }
+    Turn
+}
+
+class State {
+    turning: Bool = false
+    turn: Float = 0.0
+}
+
+fun draw(state: State) -> Scene<Msg> {
+    fun near(index: Int) -> Solid<Msg> {
+        sphere(at = Vector(index.to_float() - 1.0, 0.0, 0.0))
+    }
+    fun far(index: Int) -> Solid<Msg> {
+        sphere(at = Vector(index.to_float() - 1.0, 0.0, -60.0))
+    }
+    fun behind(index: Int) -> Solid<Msg> {
+        sphere(at = Vector(index.to_float(), 0.0, 900.0), sides = 9)
+    }
+    three = (0..3).to_list()
+    balls = three.map(near) + three.map(far) + three.map(behind)
+    floor: List<Solid<Msg>> = [plane(width = 20.0, depth = 20.0, at = Vector(0.0, -1.0, 0.0))]
+    scene {
+        scene3d(Camera(eye = Vector(state.turn, 1.0, 9.0)), Light(shadows = true), floor + balls)
+        rectangle(0.0, 0.0, 40.0, 40.0, on_click = Msg.Turn)
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Frame { seconds } => Step(if state.turning { state.with(turn = state.turn + 0.01) } else { state })
+        Msg.Turn => Step(state.with(turning = true))
+    }
+}
+
+App(State(), draw, update, width = 800, height = 600, on_frame = Msg.Frame).start()
+"##,
+    )
+    .unwrap();
+    let part = |line: &str, end: &str| -> String {
+        let found = line.split(" | ").find(|part| {
+            if end == "draws" {
+                part.starts_with("draws ")
+            } else {
+                part.ends_with(end)
+            }
+        });
+        found
+            .unwrap_or_else(|| panic!("{end} in {line}"))
+            .to_string()
+    };
+    for drawer in ["webgpu", "webgl2"] {
+        let steps = r#"[{"frames":3},{"frames":5},{"click":[20,20]},{"frames":3}]"#;
+        let shown = app_drawn_with(&work, "still.dst", steps, drawer);
+        // A frame like the one before is not drawn.
+        assert_eq!(part(&shown[1], " drawn"), part(&shown[2], " drawn"));
+        assert_ne!(part(&shown[3], " drawn"), part(&shown[4], " drawn"));
+        // Only the eye moves: the shadow map stays.
+        let draws = part(&shown[4], "draws");
+        assert!(!draws.contains("shadow"), "{draws}");
+        // The balls behind the eye are not drawn, and those far away have
+        // fewer sides than the near ones.
+        let corners: Vec<usize> = draws
+            .split(", ")
+            .filter(|draw| draw.contains(" corners x3 "))
+            .map(|draw| draw.split(' ').nth(1).unwrap().parse().unwrap())
+            .collect();
+        assert_eq!(corners.len(), 2, "{draws}");
+        let (most, least) = (corners.iter().max(), corners.iter().min());
+        assert!(most.unwrap() > &(2 * least.unwrap()), "{draws}");
+    }
+}
+
+#[test]
 fn a_graphics_app_draws_text_the_same_with_webgpu_and_webgl2() {
     if !tools() {
         return;

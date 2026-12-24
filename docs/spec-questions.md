@@ -2774,3 +2774,14 @@ Build step 5 (the thread pool) needed these.
     - **Tests:** `ui_disclosure.dst` in `tests/cases/run`.
 395. **A collection whose items are all of one variant (issue #444).** Built on 2026-12-24. `[Effect.Grow(1)]` passed where a `List<Effect>` is declared kept its narrower item type inside the function. `with_index()`, `zip` and a map's `entries()` then read each item as an `Effect` without making it one, which took the wrong branch of a `match` and gave no error; the same happened to a class passed where a shape is declared. They now convert each item. A list or a map declared with an enum's items also becomes one of that enum when it is passed, so that `effects.append(Effect.Rest)` compiles in such a function. **Tests:** `variant_lists_paired.dst` in `tests/cases/run`.
 396. **Secure connections opened on several threads at once.** Built on 2026-12-24, after a Postgres test failed once in CI. Mbed TLS was compiled without its locks, while TLS 1.3 keeps its keys in one table for the whole process: a handshake could fail with `This is a bug in the library`. The locks are now on (`MBEDTLS_THREADING_C`), and `runtime/tls.c` does not compile without them. Seen by making and using keys on 4 threads: 3 of 1,200 rounds failed before, none after.
+397. **Less work for each frame of an app.** Built on 2026-12-24, nine changes Maxime picked from measured ones, and three options:
+    - **2D shapes** (rectangles, circles, the pieces of lines and curves, sprites, letters) go to the GPU as 64 bytes each instead of triangles, and the shader draws their round edges. Round edges differ slightly from before, by less than a pixel; letters are the same.
+    - **The atlas has up to 8 layers.** Images that did not fit in one were unpacked again each frame, and could show another image's pixels.
+    - **Models that move** are moved by the GPU, from where their joints are. Those with morph targets are not.
+    - **Solids out of view are left out**, except from the shadow map when their shadow may show. Shapes are sent with indices.
+    - **What did not change is not done again:** a frame like the one before is not drawn, and a shadow map stays while nothing that casts moves.
+    - **`sides`** is now `Int?`: left out, it depends on how large the solid shows. Decided by Maxime; a number given is always kept, so an app that wants 48 says so.
+    - **`max_pixel_ratio`**, a `Float?`, limits the resolution, and is off by default (decided by Maxime). **`frame_times`** shows the frames a second and the program's time for one.
+    - **Not measured:** a phone, a real graphics card.
+    - **Not done:** a `mesh` is still read point by point each frame.
+    - **Tests:** `more_images_than_one_atlas_holds_keep_their_own_pixels`, `a_solid_out_of_view_still_casts_its_shadow` and `an_app_can_limit_its_resolution_and_show_its_frame_times` in `tests/graphics.rs`, `a_3d_scene_draws_only_what_shows_and_what_changed` in `tests/browser.rs`.
