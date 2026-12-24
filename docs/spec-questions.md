@@ -2773,7 +2773,7 @@ Build step 5 (the thread pool) needed these.
     - **Left for Maxime:** a theme color for cards, which the issue mentions in passing.
     - **Tests:** `ui_disclosure.dst` in `tests/cases/run`.
 397. **Less work for each frame of an app.** Built on 2026-12-24, nine changes Maxime picked from measured ones, and three options:
-    - **2D shapes** (rectangles, circles, the pieces of lines and curves, sprites, letters) go to the GPU as 64 bytes each instead of triangles, and the shader draws their round edges. Edges differ slightly from before, by less than a pixel.
+    - **2D shapes** (rectangles, circles, the pieces of lines and curves, sprites, letters) go to the GPU as 64 bytes each instead of triangles, and the shader draws their round edges. Round edges differ slightly from before, by less than a pixel; letters are the same.
     - **The atlas has up to 8 layers.** Images that did not fit in one were unpacked again each frame, and could show another image's pixels.
     - **Models that move** are moved by the GPU, from where their joints are. Those with morph targets are not.
     - **Solids out of view are left out**, except from the shadow map when their shadow may show. Shapes are sent with indices.

@@ -1686,6 +1686,9 @@ function showProblem(root, text) {
 // shaders.
 
 const GRAPHICS_SHADER = `
+// (A letter's edge is measured after a test on what a whole triangle shares:
+// the four pixels measured together always took the same way.)
+diagnostic(off, derivative_uniformity);
 struct Light { position: vec4f, color: vec4f }
 struct View {
     eye: vec4f, ambient: vec4f, lights: array<Light, 8>,
@@ -1842,9 +1845,7 @@ fn painted(in: Out, across: vec2f, down: vec2f) -> vec4f {
     let sampled = textureSampleLevel(atlas, atlas_sampler, place, layer, 0.0);
     if (textured > 1.5 && textured < 2.5) {
         // A letter: its atlas tells how far its edge is.
-        let right = textureSampleLevel(atlas, atlas_sampler, place + across, layer, 0.0).a;
-        let below = textureSampleLevel(atlas, atlas_sampler, place + down, layer, 0.0).a;
-        let edge = max(abs(right - sampled.a) + abs(below - sampled.a), 0.0001) * 0.75;
+        let edge = max(fwidth(sampled.a), 0.0001) * 0.75;
         let coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);
         if (coverage < 0.004) {
             discard;
@@ -2767,9 +2768,7 @@ vec4 painted(vec2 across, vec2 down) {
     }
     vec4 sampled = textureLod(atlas, vec3(place, layer), 0.0);
     if (textured > 1.5 && textured < 2.5) {
-        float right = textureLod(atlas, vec3(place + across, layer), 0.0).a;
-        float below = textureLod(atlas, vec3(place + down, layer), 0.0).a;
-        float edge = max(abs(right - sampled.a) + abs(below - sampled.a), 0.0001) * 0.75;
+        float edge = max(fwidth(sampled.a), 0.0001) * 0.75;
         float coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);
         if (coverage < 0.004) {
             discard;

@@ -8103,6 +8103,9 @@ static struct {
 // metalness and roughness), in the shadow of what the main one meets first,
 // and fade into the fog.
 static const char graphics_shader[] =
+    "// (A letter's edge is measured after a test on what a whole triangle shares:\n"
+    "// the four pixels measured together always took the same way.)\n"
+    "diagnostic(off, derivative_uniformity);\n"
     "struct Light { position: vec4f, color: vec4f }\n"
     "struct View {\n"
     "    eye: vec4f, ambient: vec4f, lights: array<Light, 8>,\n"
@@ -8259,9 +8262,7 @@ static const char graphics_shader[] =
     "    let sampled = textureSampleLevel(atlas, atlas_sampler, place, layer, 0.0);\n"
     "    if (textured > 1.5 && textured < 2.5) {\n"
     "        // A letter: its atlas tells how far its edge is.\n"
-    "        let right = textureSampleLevel(atlas, atlas_sampler, place + across, layer, 0.0).a;\n"
-    "        let below = textureSampleLevel(atlas, atlas_sampler, place + down, layer, 0.0).a;\n"
-    "        let edge = max(abs(right - sampled.a) + abs(below - sampled.a), 0.0001) * 0.75;\n"
+    "        let edge = max(fwidth(sampled.a), 0.0001) * 0.75;\n"
     "        let coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);\n"
     "        if (coverage < 0.004) {\n"
     "            discard;\n"
