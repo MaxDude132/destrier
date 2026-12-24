@@ -53,6 +53,7 @@ let width = 800;
 let height = 600;
 let last = null;
 let vertexData = null;
+let copyData = new Float32Array(0);
 let atlasRows = 0;
 const passes = [];
 
@@ -151,7 +152,9 @@ const how = (depth, writes, glows) => (!depth ? "2d" : writes ? "3d" : glows ? "
 // A WebGPU that keeps what it is asked to draw.
 const device = {
   createShaderModule: () => ({}),
-  createRenderPipeline: ({ fragment, depthStencil }) => ({
+  createRenderPipeline: ({ vertex, fragment, depthStencil }) => ({
+    // It draws copies of a shape kept on the GPU.
+    copied: vertex.entryPoint.startsWith("copy_"),
     how: !fragment
       ? "shadow"
       : how(
@@ -175,6 +178,7 @@ const device = {
         return {
           setPipeline: (pipeline) => {
             pass.how = pipeline.how;
+            pass.copied = pipeline.copied;
           },
           setBindGroup: (index, group, offsets) => {
             pass.view = (offsets?.[0] ?? 0) / 768;
@@ -183,9 +187,16 @@ const device = {
             pass.viewport = place;
           },
           setScissorRect: () => {},
-          setVertexBuffer: () => {},
-          draw: (count, instances, first) =>
-            pass.draws.push(`${pass.how} ${first}+${count} view ${pass.view}${pass.viewport ? ` at ${pass.viewport.slice(0, 4).join(",")}` : ""}`),
+          setVertexBuffer: (slot, buffer) => {
+            if (slot === 1) copyData = buffer.data;
+            else pass.buffer = buffer;
+          },
+          draw: (count, instances, first) => {
+            // (The 3 vertices showing a canvas of fixed size come from none.)
+            if (!pass.copied && pass.buffer) vertexData = pass.buffer.data;
+            const drawn = pass.copied ? `${count} corners x${instances}` : `${first}+${count}`;
+            pass.draws.push(`${pass.how} ${drawn} view ${pass.view}${pass.viewport ? ` at ${pass.viewport.slice(0, 4).join(",")}` : ""}`);
+          },
           end: () => {},
         };
       },
@@ -195,7 +206,6 @@ const device = {
   queue: {
     writeBuffer: (buffer, offset, data) => {
       buffer.data = Float32Array.from(data);
-      if (buffer.usage & GPUBufferUsage.VERTEX) vertexData = buffer.data;
     },
     writeTexture: (destination, data, layout, [, rows]) => {
       atlasRows += rows;
@@ -209,6 +219,10 @@ const device = {
 };
 // A WebGL2 that keeps what it is asked to draw.
 const glState = { depthMask: true, depthFunc: 0, glows: false, shadow: null, target: null, view: 0, buffer: null };
+const glDrawn = () =>
+  glState.target && glState.target === glState.shadow
+    ? "shadow"
+    : how(glState.depthFunc === 7, glState.depthMask, glState.glows);
 const gl = new Proxy(
   {
     ARRAY_BUFFER: 1, UNIFORM_BUFFER: 2, CULL_FACE: 3, LESS: 7, ONE: 8, DEPTH_ATTACHMENT: 9, COLOR_BUFFER_BIT: 16384, DEPTH_BUFFER_BIT: 256,
@@ -216,11 +230,16 @@ const gl = new Proxy(
     getShaderParameter: () => true,
     getProgramParameter: () => true,
     getParameter: () => 256,
-    bindBuffer: (target) => {
-      glState.buffer = target;
+    bindBuffer: (target, buffer) => {
+      if (target === 1) glState.buffer = buffer;
     },
     bufferData: (target, data) => {
-      if (target === 1) vertexData = Float32Array.from(data);
+      if (target === 1 && typeof data !== "number") glState.buffer.data = Float32Array.from(data);
+    },
+    // Vertices take 80 bytes, copies of shapes 112.
+    vertexAttribPointer: (index, size, type, normalized, stride) => {
+      if (stride === 80) glState.vertices = glState.buffer;
+      if (stride === 112) glState.copies = glState.buffer;
     },
     texSubImage2D: (target, level, x, y, width, rows) => {
       atlasRows += rows;
@@ -248,9 +267,12 @@ const gl = new Proxy(
       glState.view = offset / 768;
     },
     drawArrays: (mode, first, count) => {
-      const shadow = glState.target && glState.target === glState.shadow;
-      const drawn = shadow ? "shadow" : how(glState.depthFunc === 7, glState.depthMask, glState.glows);
-      last.passes.push({ draws: [`${drawn} ${first}+${count} view ${glState.view}`] });
+      if (glState.vertices.data) vertexData = glState.vertices.data;
+      last.passes.push({ draws: [`${glDrawn()} ${first}+${count} view ${glState.view}`] });
+    },
+    drawArraysInstanced: (mode, first, count, copies) => {
+      copyData = glState.copies.data;
+      last.passes.push({ draws: [`${glDrawn()} ${count} corners x${copies} view ${glState.view}`] });
     },
   },
   { get: (target, key) => (key in target ? target[key] : () => ({})) },
@@ -305,7 +327,10 @@ const shown = () => {
   if (!last) return `title ${document.title} | nothing drawn`;
   const vertices = last.passes.reduce(
     (most, pass) =>
-      Math.max(most, ...pass.draws.map((draw) => draw.match(/\d+\+\d+/)[0].split("+").map(Number).reduce((a, b) => a + b))),
+      Math.max(
+        most,
+        ...pass.draws.map((draw) => (draw.match(/\d+\+\d+/)?.[0] ?? "0").split("+").map(Number).reduce((a, b) => a + b)),
+      ),
     0,
   );
   const draws = last.passes.flatMap((pass) => pass.draws);
@@ -314,6 +339,12 @@ const shown = () => {
   let sum = 0;
   for (let index = 0; index < vertices * 20; index += 20) {
     sum += (vertexData[index] + vertexData[index + 1] + vertexData[index + 2]) * (index / 20 + 1);
+  }
+  // The same for where copies of shapes are and how they are turned.
+  if (draws.some((draw) => draw.includes(" corners x"))) {
+    copyData.forEach((value, index) => {
+      if (index % 28 < 12) sum += value * (index + 1);
+    });
   }
   const own = screen ? ` | canvas ${appCanvas.width}x${appCanvas.height}` : "";
   return `title ${document.title} | ${vertices} vertices | ${last.passes.length} passes | draws ${draws.join(", ")} | atlas ${atlasRows} rows | sum ${sum.toFixed(2)}${own}`;

@@ -263,5 +263,10 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `updates`: an app checks, installs and restarts its newer version, signed with ES256; `[update]` in destrier.toml, `pack` for the site | 2026-12-23 | [item 375](spec-questions.md#item-375) |
 | Emails are written with widgets (`html = column { ... }`), not HTML; a widget an email cannot show is a compile error | 2026-12-23 | [item 379](spec-questions.md#item-379) |
 | The admin on phones as on desktops: rows as cards, a menu, panels over panels, Back closes them; its styles built in instead of Tailwind's CDN; `history`, `groups`, `related`; bulk delete, CSV, home page | 2026-12-24 | [item 387](spec-questions.md#item-387) |
+| `sides` sets the detail of round solids (48 as before); a solid's shape is kept on the GPU from the second frame that shows it | 2026-12-24 | [item 388](spec-questions.md#item-388) |
+| `new_tab = true` on `link` and on `button` with `to` opens the address in a new tab, without `window.opener` | 2026-12-24 | [item 389](spec-questions.md#item-389) |
+| A request's `url` is its path alone, in `app.test` as over the network | 2026-12-24 | [item 390](spec-questions.md#item-390) |
+| What is typed and clicked in a page before its program runs is done again once it does | 2026-12-24 | [item 391](spec-questions.md#item-391) |
+| `disclosure(title, open, on_toggle) { ... }` shows and hides a part of the page, and tells screen readers | 2026-12-24 | [item 394](spec-questions.md#item-394) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

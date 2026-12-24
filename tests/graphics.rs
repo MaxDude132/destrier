@@ -2675,6 +2675,95 @@ App(0, draw, update, width = 800, height = 600).start()
 }
 
 #[test]
+fn shapes_look_the_same_once_the_gpu_keeps_them() {
+    // The first frame gives every triangle as vertices; from the second on,
+    // the shapes are kept on the GPU and the frame says where their copies
+    // are (issue #435). The scene stands still, so both must look the same.
+    let work = work("kept_shapes");
+    std::fs::create_dir_all(work.join("images")).unwrap();
+    std::fs::create_dir_all(work.join("models")).unwrap();
+    for file in ["images/checker.png", "models/toys.glb"] {
+        std::fs::copy(root().join("examples").join(file), work.join(file)).unwrap();
+    }
+    std::fs::write(
+        work.join("kept.dst"),
+        r##"from graphics import App, Camera, Color, Fog, Light, Material, Pose, Scene, Solid, Step, Tone, Vector, asset
+from graphics import box, capsule, cone, cylinder, group3d, instances, label3d, lamp, mesh, model, plane, ring, scene, scene3d, sphere, torus, tube
+
+enum Msg {
+    Nothing
+}
+
+fun toys(at: Vector, turn: Float) -> Solid<Msg> {
+    checker = asset("images/checker.png")
+    group3d(at = at, rotate = Vector(0.0, turn, 0.2), scale = 0.8) {
+        box(at = Vector(-2.0, 0.0, 0.0), width = 0.6, height = 1.2, depth = 0.4, material = Material(texture = checker))
+        box(at = Vector(-1.0, 0.0, 0.0), corner_radius = 0.2, color = Color.hex("#d94f70"))
+        sphere(material = Material(texture = checker, normal_map = checker))
+        cylinder(at = Vector(1.0, 0.0, 0.0), top_radius = 0.2, sides = 7, color = Color.hex("#4f7cd9"))
+        cone(at = Vector(2.0, 0.0, 0.0), material = Material(metalness = 1.0, roughness = 0.4))
+        torus(at = Vector(-1.5, 1.0, 0.0), rotate = Vector(1.0, 0.0, 0.0), sides = 20, color = Color(0.9, 0.8, 0.2, 0.5))
+        capsule(at = Vector(0.0, 1.2, 0.0), radius = 0.2, sides = 12, material = Material(glow = true, emissive = true), color = Color(0.3, 0.1, 0.0))
+        ring(at = Vector(1.5, 1.0, 0.0), rotate = Vector(2.0, 0.0, 0.0), material = Material(double_sided = true))
+        tube([Vector(-2.0, -0.8, 0.0), Vector(0.0, -0.5, 0.5), Vector(2.0, -0.8, 0.0)], sides = 6)
+        mesh(
+            [Vector(0.0, 0.0, 0.0), Vector(0.5, 0.0, 0.0), Vector(0.0, 0.5, 0.0), Vector(0.0, 0.0, 0.5)],
+            [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3],
+            at = Vector(0.0, -0.9, 0.8),
+            smooth = true,
+        )
+        model(asset("models/toys.glb"), at = Vector(0.0, -1.2, 0.0), scale = 0.4)
+    }
+}
+
+fun draw(state: Int) -> Scene<Msg> {
+    fun ball(index: Int) -> Pose {
+        Pose(at = Vector(index.to_float() * 0.5 - 5.0, 0.2, 3.0), scale = 0.4)
+    }
+    light = Light(shadows = true, ground = Color.hex("#806040"))
+    scene {
+        scene3d(Camera(eye = Vector(1000.0, 4.0, 1008.0), target = Vector(1000.0, 0.5, 1000.0)), light, fog = Fog(Color.hex("#99aabb"), 8.0, 40.0), tone = Tone.Filmic) {
+            group3d(at = Vector(1000.0, 0.0, 1000.0)) {
+                plane(width = 30.0, depth = 30.0, color = Color.hex("#7c9a5e"))
+                toys(Vector(-2.2, 1.0, 0.0), 0.4)
+                toys(Vector(2.2, 1.2, 0.5), 2.6)
+                instances(sphere(sides = 10), (0..20).to_list().map(ball))
+                label3d("Toys", at = Vector(0.0, 2.6, 0.0))
+                lamp(at = Vector(0.0, 2.0, 2.0), range = 6.0)
+            }
+        }
+    }
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+App(0, draw, update, width = 800, height = 600).start()
+"##,
+    )
+    .unwrap();
+    let Some(before) = capture(&work, "kept.dst", 0) else {
+        return;
+    };
+    let after = capture(&work, "kept.dst", 3).unwrap();
+    let mut shades = std::collections::HashSet::new();
+    let mut differ = 0;
+    for y in 0..before.height {
+        for x in 0..before.width {
+            let [red, green, blue, _] = before.at(x, y);
+            shades.insert([red, green, blue]);
+            if !near(after.at(x, y), [red, green, blue], 6) {
+                differ += 1;
+            }
+        }
+    }
+    assert!(shades.len() > 1000, "only {} colors", shades.len());
+    // (A few pixels on edges may fall on the other side.)
+    assert!(differ < 200, "{differ} pixels differ");
+}
+
+#[test]
 fn files_dropped_on_a_window_are_read() {
     let work = work("drop");
     std::fs::write(work.join("notes.txt"), "first notes").unwrap();

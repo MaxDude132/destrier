@@ -539,7 +539,9 @@ class App {
         } else {
             ""
         }
+        // (Its `url` is the path alone, as over the network.)
         given = request.with(
+            url = path,
             headers = headers,
             client = client,
             attributes = if multipart { attributes.with("form", parts) } else { attributes },
@@ -1780,9 +1782,7 @@ fun languages(
             }
             spoken.find(same)
         }
-        split = request.url.index_of("?")
-        query_text = split ? request.url.slice(split + 1, request.url.length()) : ""
-        asked = query_of(query_text).get(query) ?? []
+        asked = query_values(request).get(query) ?? []
         from_query = known(asked.first())
         from_cookie = known(cookies_of(request).get(cookie))
         from_header = best_language(request.headers.get("accept-language") ?? "", spoken)
@@ -2153,9 +2153,7 @@ private fun from_bucket(bucket: Bucket, path: String, request: Request) -> Respo
 // sends in its place while the response keeps the status and the
 // `x-destrier-file` header.
 private fun file_at(call: Int, pages: Bool) -> Response? {
-    given = fields(
-        server_state("file", field("{call}") + field(if pages { "1" } else { "" })),
-    )
+    given = fields(server_state("file", field("{call}") + field(if pages { "1" } else { "" })))
     status = (given.get(0) ?? return none).to_int() ?? return none
     headers = header_map(given.slice(2, given.length())).with("x-destrier-file", "1")
     Response.of(status, given.get(1) ?? "", headers, "")

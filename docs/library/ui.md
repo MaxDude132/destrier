@@ -82,8 +82,8 @@ Every widget takes its content as a block, and a string written where a widget g
 | `paragraph(value)` | A paragraph | `p` |
 | `image(source, description)` | An image from a URL or path; the description is read by screen readers | `img` |
 | `button(value, on_click, enabled)` | A button; turned off, it is shown so and sends nothing | `button` |
-| `button(value, to = "/page")` | A link that looks like a button: it opens a page of the app or an address, as `link` does, and sends no message, even with `on_click`. An [email](mail.md#messages-made-of-widgets) can show it | `a` |
-| `link(value, to)` | A link to a page of the app (`url_for(post, slug = "x")`) or elsewhere | `a` |
+| `button(value, to = "/page", new_tab)` | A link that looks like a button: it opens a page of the app or an address, as `link` does (in a new tab too), and sends no message, even with `on_click`. An [email](mail.md#messages-made-of-widgets) can show it | `a` |
+| `link(value, to, new_tab)` | A link to a page of the app (`url_for(post, slug = "x")`) or elsewhere. With `new_tab = true`, a browser opens it in a new tab (`target="_blank" rel="noopener"`), and the page stays as it is | `a` |
 | `page_header`, `page_footer`, `navigation`, `main_area`, `section`, `article` | Columns that say which part of the page they are | `header`, `footer`, `nav`, `main`, `section`, `article` |
 
 Every widget also takes `id` (a stable name, for tests and lists), `tooltip`, `hidden`, and most take `label` (what a screen reader says when the content does not tell) and `on_click`.
@@ -195,6 +195,7 @@ On the desktop the inputs are drawn by Destrier and work as text boxes do elsewh
 | `switch(on, on_change, label)` | A switch for a setting that takes effect at once | `input type="checkbox" role="switch"` |
 | `select(selected, options, on_change, label, names)` | One of `options` in a drop-down list | `select` |
 | `menu(label, style, content, list_style, align) { menu_item(text, on_click, style) ... }` | A button opening a list of items under it; choosing one, a click elsewhere or Escape closes it. `style` is the button's, as `button`'s; `content` is a widget it shows in place of the label (an icon, a row), the label then naming it for screen readers; the list takes `list_style`, and `align` says which of its sides is at the button's (`Align.Start` the left, `Align.End` the right, for a menu at the right of the window, `Align.Center`, `Align.Stretch`) | `details` and `summary` |
+| `disclosure(title, open, on_toggle) { ... }` | A button that shows and hides the widgets of its block: they are there while `open`, and a press sends `on_toggle`. Screen readers say whether it is open. `title_style` is the button's style | a `button` with `aria-expanded`, its content under it |
 | `dialog(on_close, title) { ... }` | A dialog in the middle of the window, over a dimmed page that does nothing until it closes; `on_close` is sent on Escape or a click beside it. It takes the keyboard's focus when it is shown (a field with `autofocus` in it keeps it), Tab stays in it, and the focus goes back to what opened it when it closes | a fixed `div role="dialog"` over a backdrop |
 | `toast(on_close) { ... }` | A short note at the bottom of the window; the page under it still works, and a click sends `on_close` | a fixed `div role="status"` |
 

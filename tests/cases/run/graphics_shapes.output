@@ -20,6 +20,13 @@ scene #000000
     line3d 0,0,0 1,0,0 width 2 color #ffffff closed glow
     sprite3d 5 bytes at 0,0,0 2x1 color #ffffff
     spot at 0,2,0 0,-1,0 #ffffff 1 range 10 angle 30
+    sphere at 0,0,0 radius 0.5 sides 8 color #ffffff
+    cylinder at 0,0,0 radius 0.5 height 1 sides 6 color #ffffff
+    cylinder at 0,0,0 radius 0.5 top 0 height 1 sides 3 color #ffffff
+    torus at 0,0,0 radius 0.5 tube 0.2 sides 24 color #ffffff
+    capsule at 0,0,0 radius 0.25 height 1 sides 96 color #ffffff
+    ring at 0,0,0 radius 0.3 to 0.5 sides 5 color #ffffff
+    tube at 0,0,0 2 points radius 0.1 sides 5 color #ffffff
 
 cylinder
 nothing

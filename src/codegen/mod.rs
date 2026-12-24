@@ -2769,6 +2769,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     None => return Err(missing(self)),
                 },
             },
+            // An empty map or set (`goal(Map())`) is one of the declared type.
+            Type::Map(..) | Type::Set(_) if matches!(actual, CType::Map(key, _) | CType::Set(key) if **key == CType::Never) => {
+                self.concretize(declared).unwrap_or_else(|| actual.clone())
+            }
             Type::Generator(_) => match actual {
                 CType::Generator(actual_element) if **actual_element != CType::Never => {
                     actual.clone()

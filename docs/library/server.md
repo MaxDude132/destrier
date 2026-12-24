@@ -719,7 +719,7 @@ for _ in 1..=3 {
 
 **`sessions(secret)`** is described in [Signing in](#signing-in), and **`oauth(providers, secret)`** in [Signing in with Google, GitHub and others](oauth.md).
 
-A request's `client` is the address it came from, and its `attributes` hold what the server attaches to it: `"scheme"` (`"http"` or `"https"`) and, behind `sessions`, `"signed_in"`. A middleware reads the request's query values with `query_values(request)` (a `Map<String, List<String>>`) and its cookies with `request_cookies(request)` (a `Map<String, String>`), both from `server`.
+A request's `client` is the address it came from, and its `attributes` hold what the server attaches to it: `"scheme"` (`"http"` or `"https"`) and, behind `sessions`, `"signed_in"`. A middleware reads the request's query values with `query_values(request)` (a `Map<String, List<String>>`) and its cookies with `request_cookies(request)` (a `Map<String, String>`), both from `server`. Its `url` is the path alone (`/users/3`), in `app.test` as over the network.
 
 Middleware runs for a websocket's upgrade request too, before `on_open`: a middleware's own answer refuses the connection.
 

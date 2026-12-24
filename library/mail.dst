@@ -700,7 +700,7 @@ private fun html_of(ui: Ui<Mail>, around: Around) -> String {
             look.style,
             around,
         )
-        Ui.Link { to, items, look, button } => {
+        Ui.Link { to, items, look, button, .. } => {
             style = if button { button_look(look.style, around) } else { look.style }
             link_html(to, style, items, around)
         }

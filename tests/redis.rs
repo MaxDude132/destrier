@@ -90,6 +90,15 @@ database Cache on redis("URL") {
     hash Profiles: Message
 }
 
+// `get()` where the key is not written (issue #440).
+fun hits(page: String) -> Hits {
+    Hits(page)
+}
+
+fun seen(counter: Hits) -> Int ! RedisError {
+    counter.get()!
+}
+
 fun main() -> Unit ! RedisError {
     Cache.run(["FLUSHDB"])!
     print(Greeting.get()! ?? "none")
@@ -98,6 +107,8 @@ fun main() -> Unit ! RedisError {
     print(Hits("/").add()!)
     print(Hits("/").add(5)!)
     print(Hits("/about").get()!)
+    home = Hits("/")
+    print("{hits("/").get()!} {home.get()!} {seen(home)!}")
     Inbox(5).push(Message("hi", 1))!
     Inbox(5).push(Message("there", 2))!
     Inbox(5).push_front(Message("first", 3))!
@@ -155,7 +166,7 @@ fn keys_of_every_kind() {
     let program = build(&work.path, "keys", KEYS, &url);
     assert_eq!(
         stdout(&run(&program)),
-        "none\nhello\n1\n6\n0\n3\n3: first\n1: hi\n2: there\nfirst\nthere\n1\nempty\n1\ntrue\n\
+        "none\nhello\n1\n6\n0\n6 6 6\n3\n3: first\n1: hi\n2: there\nfirst\nthere\n1\nempty\n1\ntrue\n\
          false\n1\n[\"ana\"]\ntrue\nno\nInbox:5\nfalse\nPONG\n\
          failed: a value in Redis is not of its key's type\nfailed: ERR unknown com\n"
     );

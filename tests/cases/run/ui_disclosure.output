@@ -1,0 +1,24 @@
+column
+  column
+    button expanded [clickable]
+      text "▾"
+      text "How to play"
+    paragraph "Draw a card."
+  text "Next"
+<div class="ui-column s588e29356bec"><div class="ui-column sab3ce24f3459"><button class="ui-button s65aa6c280cad" aria-label="How to play" type="button" aria-expanded="false"><span class="ui-text">▸</span><span class="ui-text">How to play</span></button></div><span class="ui-text seed7e6fcf641">Next</span></div></div>
+<div class="ui-column s588e29356bec"><div class="ui-column sab3ce24f3459"><button class="ui-button s65aa6c280cad" aria-label="How to play" type="button" aria-expanded="true"><span class="ui-text">▾</span><span class="ui-text">How to play</span></button><p class="ui-paragraph">Draw a card.</p></div><span class="ui-text seed7e6fcf641">Next</span></div></div>
+false
+focus 1
+language en
+1	-	window	0.0 0.0 300.0 200.0	0		Destrier		
+2	1	button	93.69140625 0.0 112.6171875 32.0	0	fcx	How to play		
+3	1	label	100.0 32.0 100.0 24.0	0		Next		
+
+true
+focus 2
+language en
+1	-	window	0.0 0.0 300.0 200.0	0		Destrier		
+2	1	button	93.69140625 0.0 112.6171875 32.0	0	fce	How to play		
+4	1	paragraph	93.69140625 40.0 101.90625 24.0	0		Draw a card.		
+3	1	label	100.0 64.0 100.0 24.0	0		Next		
+

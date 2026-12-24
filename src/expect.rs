@@ -132,6 +132,13 @@ impl Rewriter<'_> {
         if !shown(left) || !shown(right) {
             return None;
         }
+        // A binding would lose what the other side tells of an empty `[]`,
+        // `Map()` or `Set()`: it is written in the comparison itself, and
+        // makes nothing happen by being written twice.
+        let (left_empty, right_empty) = (is_empty_collection(left), is_empty_collection(right));
+        if left_empty && right_empty {
+            return None;
+        }
         let number = self.count;
         self.count += 1;
         let left_name = format!("expect#left#{number}");
@@ -151,11 +158,21 @@ impl Rewriter<'_> {
             kind: ExpressionKind::Name(name.to_string()),
             span: this.span(),
         };
+        let side = |empty: bool, value: &Expression, bound: &str, this: &mut Self| {
+            if empty {
+                Expression {
+                    kind: value.kind.clone(),
+                    span: this.span(),
+                }
+            } else {
+                name(bound, this)
+            }
+        };
         let compared = Expression {
             kind: ExpressionKind::Binary {
                 operator: *operator,
-                left: Box::new(name(&left_name, self)),
-                right: Box::new(name(&right_name, self)),
+                left: Box::new(side(left_empty, left, &left_name, self)),
+                right: Box::new(side(right_empty, right, &right_name, self)),
             },
             span: self.span(),
         };
@@ -163,8 +180,8 @@ impl Rewriter<'_> {
             kind: ExpressionKind::Name(COMPARED.to_string()),
             span: callee.span,
         };
-        let shown_left = name(&left_name, self);
-        let shown_right = name(&right_name, self);
+        let shown_left = side(left_empty, left, &left_name, self);
+        let shown_right = side(right_empty, right, &right_name, self);
         let plain = |value: Expression| Argument { name: None, value };
         // The call keeps the original's span: its message shows that text.
         let call = Expression {
@@ -174,11 +191,27 @@ impl Rewriter<'_> {
             },
             span: call.span,
         };
-        Some(vec![
-            binding(&left_name, left, left_span),
-            binding(&right_name, right, right_span),
-            Statement::Expression(call),
-        ])
+        let mut statements = Vec::new();
+        if !left_empty {
+            statements.push(binding(&left_name, left, left_span));
+        }
+        if !right_empty {
+            statements.push(binding(&right_name, right, right_span));
+        }
+        statements.push(Statement::Expression(call));
+        Some(statements)
+    }
+}
+
+/// `[]`, `Map()` or `Set()`.
+fn is_empty_collection(value: &Expression) -> bool {
+    match &value.kind {
+        ExpressionKind::List(items) => items.is_empty(),
+        ExpressionKind::Call { callee, arguments } => {
+            arguments.is_empty()
+                && matches!(&callee.kind, ExpressionKind::Name(name) if name == "Map" || name == "Set")
+        }
+        _ => false,
     }
 }
 

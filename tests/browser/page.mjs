@@ -179,6 +179,15 @@ class Element extends Node {
   // Only `.class > [name=value]`: the elements with that attribute whose
   // parent has that class; `[name]`; and `.class`.
   querySelectorAll(selector) {
+    // And a list of tags.
+    if (/^\w+(, \w+)*$/.test(selector)) {
+      const tags = selector.split(", ");
+      const within = (node) =>
+        node.childNodes.flatMap((child) =>
+          child instanceof Element ? [...(tags.includes(child.tagName) ? [child] : []), ...within(child)] : [],
+        );
+      return within(this);
+    }
     const plain = /^(?:\[([\w-]+)\]|\.([\w-]+))$/.exec(selector);
     if (plain) {
       const [, has, named] = plain;
@@ -214,6 +223,11 @@ class Element extends Node {
       const camera = this.getAttribute("capture") ?? "none";
       phoneAsked.push(`photo ${this.getAttribute("accept")} capture ${camera}`);
       this.files = [new File([new Uint8Array([0xff, 0xd8, 0xff, 0xe0])], "shot.jpg", { type: "image/jpeg" })];
+      this.dispatch("change");
+      return false;
+    }
+    if (this.tagName === "input" && this.getAttribute("type") === "checkbox") {
+      this.checked = !this.checked;
       this.dispatch("change");
       return false;
     }
@@ -254,6 +268,15 @@ class Element extends Node {
   }
   addEventListener(name, listener) {
     (this.listeners[name] ??= []).push(listener);
+  }
+  // The browser's events that destrier.js sends itself.
+  dispatchEvent(event) {
+    for (let node = this; node instanceof Element; node = node.parentNode) {
+      for (const listener of node.listeners[event.type] ?? []) listener({ type: event.type, target: this, preventDefault() {} });
+    }
+  }
+  requestSubmit() {
+    this.dispatch("submit");
   }
   dispatch(name) {
     let prevented = false;
@@ -365,6 +388,9 @@ globalThis.window = {
 const sounds = { pieces: 0, peak: 0 };
 const started = performance.now();
 globalThis.addEventListener = window.addEventListener;
+globalThis.removeEventListener = (name, listener) => {
+  windowListeners[name] = (windowListeners[name] ?? []).filter((each) => each !== listener);
+};
 globalThis.AudioContext = class {
   state = "running";
   sampleRate = 48000;
@@ -456,11 +482,59 @@ Object.defineProperty(globalThis, "navigator", {
   configurable: true,
 });
 
+// With PAGE_EARLY (steps in JSON), the page is then started again, from the
+// HTML of its first view, and the steps are done before its program is
+// there: `{"type": [index, text]}` in an input, `{"tick": index}`,
+// `{"click": label}` on a button (its text) and `{"submit": index}`.
+let arrived = Promise.resolve();
+async function startAgain(steps) {
+  const copy = (node) => {
+    if (!(node instanceof Element)) return new Text(node.nodeValue);
+    const made = new Element(node.tagName, node.namespaceURI);
+    made.attributes = new Map(node.attributes);
+    if (node.tagName !== "select") made.defaultValue = made.value = node.value;
+    made.defaultChecked = made.checked = node.checked;
+    made.defaultSelected = made.selected = node.selected;
+    for (const child of node.childNodes) made.appendChild(copy(child));
+    return made;
+  };
+  const ready = copy(root);
+  document.body.removeChild(root);
+  document.body.appendChild(ready);
+  root = ready;
+  await import("../../runtime/early.js");
+  let come;
+  arrived = new Promise((done) => (come = done));
+  const running = run(`${name}.wasm`, root);
+  const tell = (type, target) => {
+    for (const listener of windowListeners[type] ?? []) listener({ type, target, preventDefault() {} });
+  };
+  for (const step of steps) {
+    if (step.type) {
+      const field = root.querySelectorAll("input, textarea")[step.type[0]];
+      field.value = step.type[1];
+      field.focus();
+    } else if (step.tick !== undefined) {
+      const box = root.querySelectorAll("input")[step.tick];
+      box.checked = !box.checked;
+    } else if (step.click) {
+      tell("click", root.querySelectorAll("button").find((button) => button.textContent === step.click));
+    } else {
+      tell("submit", root.querySelectorAll("form")[step.submit]);
+    }
+  }
+  come();
+  await running;
+  await settle();
+  console.log(`early focus ${document.activeElement?.tagName} in the page ${document.activeElement?.isConnected}`);
+}
+
 const [folder, name, stepsText, replayText] = process.argv.slice(2);
 const notes = [];
 let network = 0;
 globalThis.fetch = async (url, options = {}) => {
   if (url.endsWith(".wasm")) {
+    await arrived;
     const bytes = await readFile(path.join(folder, url));
     return { arrayBuffer: async () => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.length) };
   }
@@ -492,7 +566,7 @@ globalThis.Response = undefined;
 
 const settle = (milliseconds = 20) => new Promise((done) => setTimeout(done, milliseconds));
 const { run } = await import(pathToFileURL(path.join(folder, "destrier.js")).href);
-const root = new Element("div");
+let root = new Element("div");
 root.setAttribute("id", "app");
 document.body.appendChild(root);
 if (replayText !== undefined) {
@@ -503,6 +577,7 @@ if (replayText !== undefined) {
 }
 await run(`${name}.wasm`, root);
 await settle();
+if (process.env.PAGE_EARLY) await startAgain(JSON.parse(process.env.PAGE_EARLY));
 
 const all = (node, tag) =>
   node.childNodes.flatMap((child) => (child instanceof Element ? [...(child.tagName === tag ? [child] : []), ...all(child, tag)] : []));

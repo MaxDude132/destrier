@@ -473,6 +473,106 @@ Page("Max", view, update, run = start, head = head, paths = ["/", "/about/", "/b
     );
 }
 
+/// What is typed and clicked in a page's ready-made HTML, before its program
+/// is there, reaches the program (issue #438).
+#[test]
+fn a_page_keeps_what_was_done_before_its_program_runs() {
+    if !tools() {
+        return;
+    }
+    let work = work("early");
+    std::fs::write(
+        work.join("join.dst"),
+        r#"from browser import Page, Html, Step, div, p, button, input, form, textarea
+
+enum Msg {
+    Named { name: String }
+    Noted { note: String }
+    Ticked { on: Bool }
+    Joined
+    Sent
+}
+
+class State {
+    name: String = "guest"
+    note: String = ""
+    ready: Bool = false
+    joined: Int = 0
+    sent: Int = 0
+}
+
+fun view(state: State) -> Html<Msg> {
+    div {
+        input(value = state.name, on_input = Msg.Named)
+        input(kind = "checkbox", checked = state.ready, on_check = Msg.Ticked)
+        textarea(value = state.note, on_input = Msg.Noted)
+        button(on_click = Msg.Joined) { "Join" }
+        button(on_click = Msg.Joined) { "Joined {state.joined}" }
+        form(on_submit = Msg.Sent) {
+            button(kind = "submit") { "Send" }
+        }
+        p { "{state.name} {state.note} {state.ready} {state.joined} {state.sent}" }
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Named { name } => Step(state.with(name = name))
+        Msg.Noted { note } => Step(state.with(note = note))
+        Msg.Ticked { on } => Step(state.with(ready = on))
+        Msg.Joined => Step(state.with(joined = state.joined + 1))
+        Msg.Sent => Step(state.with(sent = state.sent + 1))
+    }
+}
+
+Page(State(), view, update).start()
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "join.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let folder = work.join("join-web");
+    // The page keeps the clicks itself, before anything is loaded.
+    let index = std::fs::read_to_string(folder.join("index.html")).unwrap();
+    let (before, _) = index.split_once("<div id=\"app\">").unwrap();
+    assert!(before.contains("globalThis.destrierEarly"), "{index}");
+    let shown = |early: &str| {
+        let ran = Command::new("node")
+            .arg(root().join("tests/browser/page.mjs"))
+            .arg(&folder)
+            .arg("join")
+            .arg("[]")
+            .env("PAGE_EARLY", early)
+            .output()
+            .expect("node runs");
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        String::from_utf8_lossy(&ran.stdout).to_string()
+    };
+    let done = shown(
+        r#"[{"type": [2, "hello"]}, {"type": [0, "Ada"]}, {"tick": 1}, {"click": "Join"}, {"click": "Join"}, {"submit": 0}]"#,
+    );
+    assert!(done.contains("<p>Ada hello true 2 1</p>"), "{done}");
+    assert!(
+        done.contains("early focus input in the page true"),
+        "{done}"
+    );
+    // The first click changes what the second button says: the second click
+    // was not meant for what it says now.
+    let once = shown(r#"[{"click": "Joined 0"}, {"click": "Joined 0"}]"#);
+    assert!(once.contains("<p>guest  false 1 0</p>"), "{once}");
+    // Nothing done: the page as it starts.
+    let none = shown("[]");
+    assert!(none.contains("<p>guest  false 0 0</p>"), "{none}");
+}
+
 #[test]
 fn a_page_path_must_be_one_a_folder_can_hold() {
     if !tools() {
@@ -2915,6 +3015,91 @@ App(0, draw, update).start()
         "{webgpu}"
     );
     assert_eq!(webgpu, draws("webgl2"));
+}
+
+#[test]
+fn a_3d_scene_keeps_its_shapes_on_the_gpu() {
+    // Issue #435: from the second frame on, a shape is a draw of its copies.
+    if !tools() {
+        return;
+    }
+    let work = work("kept_shapes");
+    std::fs::write(
+        work.join("balls.dst"),
+        r##"from graphics import App, Camera, Color, Light, Scene, Solid, Step, Vector, label, mesh, plane, scene, scene3d, sphere
+
+enum Msg {
+    Frame { seconds: Float }
+    Hit
+}
+
+class State {
+    turn: Float = 0.0
+    hits: Int = 0
+}
+
+fun draw(state: State) -> Scene<Msg> {
+    fun ball(index: Int) -> Solid<Msg> {
+        at = Vector(index.to_float() - 5.0, 0.0, 0.0)
+        sphere(at = at, sides = 8, on_click = Msg.Hit)
+    }
+    // Other points in each frame: never kept.
+    high = state.turn.sine() + 1.0
+    flag: Solid<Msg> = mesh([Vector(0.0, 0.0, 0.0), Vector(1.0, 0.0, 0.0), Vector(0.0, high, 0.0)], [0, 1, 2])
+    floor: Solid<Msg> = plane(width = 20.0, depth = 20.0, at = Vector(0.0, -1.0, 0.0))
+    scene {
+        scene3d(Camera(eye = Vector(state.turn.sine(), 1.0, 9.0)), Light(shadows = true), [floor, flag] + (0..11).to_list().map(ball))
+        label("{state.hits} hits", 0.0, 0.0)
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Frame { seconds } => Step(state.with(turn = state.turn + 0.1))
+        Msg.Hit => {
+            print("hit")
+            Step(state.with(hits = state.hits + 1))
+        }
+    }
+}
+
+App(State(), draw, update, width = 800, height = 600, on_frame = Msg.Frame).start()
+"##,
+    )
+    .unwrap();
+    let steps = r#"[{"frames":2},{"frames":1},{"click":[400,320]}]"#;
+    let drawn = |drawer: &str| -> Vec<Vec<String>> {
+        app_drawn_with(&work, "balls.dst", steps, drawer)
+            .iter()
+            .map(|line| {
+                line.split(" | ")
+                    .filter(|part| !part.ends_with(" passes"))
+                    .map(str::to_string)
+                    .collect()
+            })
+            .collect()
+    };
+    let webgpu = drawn("webgpu");
+    // The balls are copies of one (48 triangles each), casting their shadows
+    // too; what has few corners stays with the vertices. (The app was asked
+    // for more than one frame before this first one shown.)
+    for line in &webgpu[..3] {
+        let draws = line.iter().find(|part| part.starts_with("draws "));
+        assert!(
+            draws.unwrap().starts_with(
+                "draws shadow 0+9 view 1, shadow 144 corners x11 view 1, 3d 0+9 view 1, 3d 144 corners x11 view 1, 2d "
+            ),
+            "{webgpu:?}"
+        );
+    }
+    // The camera moves.
+    assert_ne!(webgpu[1].last(), webgpu[2].last(), "{webgpu:?}");
+    // A click still finds a ball.
+    assert!(
+        webgpu.iter().flatten().any(|part| part == "hit"),
+        "{webgpu:?}"
+    );
+    assert_eq!(webgpu, drawn("webgl2"));
 }
 
 #[test]

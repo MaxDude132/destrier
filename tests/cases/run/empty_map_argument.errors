@@ -1,0 +1,3 @@
+expect failed: run/empty_map_argument.dst:40:1: expect(Map("a" -> 1) == Map())
+  left:  Map("a" -> 1)
+  right: Map()

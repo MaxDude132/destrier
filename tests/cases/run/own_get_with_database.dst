@@ -1,0 +1,62 @@
+// A class, a shape and an enum with a `get()` of their own, in a program with
+// a database: `found.get()` is also how a query gives its only row (#440).
+from sql import sqlite
+
+database Shop on sqlite(":memory:") {
+    table User {
+        name: String
+    }
+}
+
+class Box<T> {
+    value: T
+
+    fun get() -> T {
+        self.value
+    }
+}
+
+class Name {
+    fun get() -> String {
+        "a name"
+    }
+}
+
+type Readable = {
+    fun get() -> Int
+}
+
+enum Light {
+    Red
+    Green
+
+    fun get() -> Int {
+        match self {
+            Light.Red => 1
+            Light.Green => 2
+        }
+    }
+}
+
+fun read(from: Readable) -> Int {
+    from.get()
+}
+
+fun lit(light: Light) -> Int {
+    light.get()
+}
+
+fun late(box: Box<Int>) -> Int ! String {
+    if box.get() > 5 { fail "big" }
+    box.get()
+}
+
+b = Box(3)
+print(b.get())
+print(Box(4).get() + read(b) + lit(Light.Green))
+print(Name().get())
+n = Name()
+print(n.get())
+print(late(Box(7)) ! 0 : 1)
+User.create(name = "Ada")!
+print(User.filter(User.name == "Ada").get()!.name)

@@ -75,6 +75,13 @@ fun all() -> Scene<Msg> {
             )
             sprite3d("image".to_bytes(), width = 2.0)
             spot(angle = 30.0)
+            sphere(sides = 8)
+            cylinder(sides = 6)
+            cone(sides = 3)
+            torus(sides = 24)
+            capsule(sides = 96)
+            ring(sides = 5)
+            tube([Vector(0.0, 0.0, 0.0), Vector(1.0, 0.0, 0.0)], sides = 5)
         }
     }
 }

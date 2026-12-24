@@ -2416,17 +2416,20 @@ impl Drop for WorkDirectory {
 /// neither counts.)
 pub fn page_script() -> &'static str {
     static SCRIPT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SCRIPT.get_or_init(|| {
-        let mut script = String::new();
-        for line in include_str!("../runtime/destrier.js").lines() {
-            let line = line.trim();
-            if !line.is_empty() && !line.starts_with("//") {
-                script.push_str(line);
-                script.push('\n');
-            }
+    SCRIPT.get_or_init(|| without_comments(include_str!("../runtime/destrier.js")))
+}
+
+/// A script of runtime/ without its comments and indentation.
+fn without_comments(script: &str) -> String {
+    let mut bare = String::new();
+    for line in script.lines() {
+        let line = line.trim();
+        if !line.is_empty() && !line.starts_with("//") {
+            bare.push_str(line);
+            bare.push('\n');
         }
-        script
-    })
+    }
+    bare
 }
 
 /// The modules a page cannot use: they need files, a network server or the
@@ -2501,6 +2504,15 @@ pub fn page_html(
     };
     let tags = tags + &head.fonts_html(name, root, "    ");
     let view = ready.map_or("", |ready| ready.view);
+    // What is clicked in ready-made HTML is kept until the program runs.
+    let early = if view.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "    <script>\n{}    </script>\n",
+            without_comments(include_str!("../runtime/early.js"))
+        )
+    };
     // Kept for offline: installed like an app, and its worker started.
     let (mut links, mut start) = (String::new(), String::new());
     if let Some(offline) = &head.offline {
@@ -2527,7 +2539,7 @@ pub fn page_html(
     <meta name="viewport" content="width=device-width, initial-scale=1">
 {tags}{links}  </head>
   <body>
-    <div id="app">{view}</div>
+{early}    <div id="app">{view}</div>
     <script type="module">
       import {{ run }} from "{root}destrier.js";
       run("{root}{name}.wasm", document.getElementById("app"));{start}

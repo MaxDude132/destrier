@@ -137,11 +137,25 @@ enum Ui<M> {
     Picture { source: String, description: String, look: Look<M> }
     // A button: its content, the message a press sends (none when it is
     // turned off), and whether it is turned on.
-    // `item` is what makes it an item of a menu.
-    Press { items: List<Ui<M>>, enabled: Bool, look: Look<M>, item: MenuEntry? = none }
+    // `item` is what makes it an item of a menu. `expanded` says whether
+    // the part of the page it opens and closes is open (none when it opens
+    // nothing).
+    Press {
+        items: List<Ui<M>>
+        enabled: Bool
+        look: Look<M>
+        item: MenuEntry? = none
+        expanded: Bool? = none
+    }
     // A link to another page, of the app or elsewhere; it looks like a
     // button when `button` is true.
-    Link { to: String, items: List<Ui<M>>, look: Look<M>, button: Bool = false }
+    Link {
+        to: String
+        items: List<Ui<M>>
+        look: Look<M>
+        button: Bool = false
+        new_tab: Bool = false
+    }
     // A line between widgets.
     Rule { look: Look<M> }
     // Empty room taking a share of what is left.
@@ -1251,11 +1265,52 @@ fun image<M>(
     )
 }
 
+// A part of the page that opens and closes: a button showing `title`, which
+// sends `on_toggle` when pressed, and under it the block, shown while `open`.
+// Screen readers say whether it is open. `style` is that of the whole;
+// `title_style` that of the button.
+fun disclosure<M>(
+    title: String,
+    open: Bool,
+    on_toggle: M,
+    style: Style = Style(),
+    title_style: Style = Style(),
+    fill_width: Bool? = none,
+    id: String = "",
+    hidden: Bool = false,
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    plain = Style(
+        background = Color(0.0, 0.0, 0.0, 0.0),
+        color = theme().on_surface,
+        padding_x = 0,
+        padding_y = 4,
+        gap = 8,
+    )
+    sign: Ui<M> = Ui.Words(if open { "▾" } else { "▸" }, Role.Plain, Look())
+    words: Ui<M> = Ui.Words(title, Role.Plain, Look())
+    toggle: Ui<M> = Ui.Press(
+        [sign, words],
+        true,
+        Look(plain.merge(title_style), "", "", false, title, [Tap(on_toggle)]),
+        none,
+        open,
+    )
+    given = Style(gap = 8, fill_width = fill_width)
+    Ui.Layout(
+        Kind.Column,
+        Role.Plain,
+        Look(given.merge(style), id, "", hidden),
+        if open { [toggle] + items } else { [toggle] },
+    )
+}
+
 // A button showing `value`, sending `on_click` when pressed; turned off
 // (shown so, and pressing it does nothing) unless `enabled`. With a block,
 // the block is its content instead (an icon and a word). With `to`, it is a
 // link that looks like a button: it opens a page of the app or an address
-// elsewhere, as `link` does, and sends nothing. An email can show that one.
+// elsewhere, as `link` does (in a new tab with `new_tab`), and sends nothing.
+// An email can show that one.
 fun button<M>(
     value: String = "",
     on_click: M? = none,
@@ -1269,6 +1324,7 @@ fun button<M>(
     label: String = "",
     to: String? = none,
     items: List<Ui<M>> = [],
+    new_tab: Bool = false,
 ) -> Ui<M> {
     plain: Ui<M> = Ui.Words(value, Role.Plain, Look())
     content = if items.is_empty() { [plain] } else { items }
@@ -1283,7 +1339,7 @@ fun button<M>(
         none => pressed
         address => if enabled {
             look = Style(underline = false).merge(style).merge(given)
-            Ui.Link(address, content, Look(look, id, tooltip, hidden, label), true)
+            Ui.Link(address, content, Look(look, id, tooltip, hidden, label), true, new_tab)
         } else {
             pressed
         }
@@ -1292,7 +1348,9 @@ fun button<M>(
 
 // A link showing `value` (or its block) to `to`: a page of the app
 // (`url_for(post, slug = "x")`, `/about`), which opens without loading
-// again, or an address elsewhere.
+// again, or an address elsewhere. With `new_tab`, a browser opens it in
+// another tab and leaves the page as it is; a window already opens addresses
+// elsewhere in the browser.
 fun link<M>(
     value: String = "",
     to: String = "/",
@@ -1302,10 +1360,11 @@ fun link<M>(
     hidden: Bool = false,
     label: String = "",
     items: List<Ui<M>> = [],
+    new_tab: Bool = false,
 ) -> Ui<M> {
     plain: Ui<M> = Ui.Words(value, Role.Plain, Look())
     content = if items.is_empty() { [plain] } else { items }
-    Ui.Link(to, content, Look(style, id, tooltip, hidden, label))
+    Ui.Link(to, content, Look(style, id, tooltip, hidden, label), false, new_tab)
 }
 
 // ----- Inputs -------------------------------------------------------------------
@@ -2687,7 +2746,7 @@ class AppTest<S, M> {
     }
 
     // The app after a click on the first widget, depth first, that sends a
-    // message when clicked and whose `id` or text is `target`; unchanged
+    // message when clicked and whose `id`, text or `label` is `target`; unchanged
     // when there is none.
     fun click(target: String) -> AppTest<S, M> {
         found = clicked_by(self.view(), target)
@@ -3231,7 +3290,7 @@ private fun input_by<M>(ui: Ui<M>, target: String) -> Ui<M>? {
 private fun clicked_by<M>(ui: Ui<M>, target: String) -> M? {
     look = look_of(ui)
     own = look.clicked.first()
-    named = look.id == target || words_of(ui) == target
+    named = look.id == target || words_of(ui) == target || look.label == target && target != ""
     fun inner(found: M?, each: Ui<M>) -> M? {
         found ?? clicked_by(each, target)
     }
@@ -3343,11 +3402,19 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
             ["{indent}{name} \"{text}\"{look_text(look)}"]
         }
         Ui.Picture { source, description, look } => ["{indent}image {source}{look_text(look)}"]
-        Ui.Press { items, enabled, look, .. } => {
+        Ui.Press { items, enabled, look, expanded, .. } => {
             state = if enabled { "" } else { " (off)" }
-            items.fold(["{indent}button{state}{look_text(look)}"], inner)
+            part = expanded? {
+                if expanded { " expanded" } else { " collapsed" }
+            } else {
+                ""
+            }
+            items.fold(["{indent}button{state}{part}{look_text(look)}"], inner)
         }
-        Ui.Link { to, items, look, .. } => items.fold(["{indent}link {to}{look_text(look)}"], inner)
+        Ui.Link { to, items, look, new_tab, .. } => {
+            tab = if new_tab { " in a new tab" } else { "" }
+            items.fold(["{indent}link {to}{tab}{look_text(look)}"], inner)
+        }
         Ui.Rule { look } => ["{indent}divider"]
         Ui.Space { grow, look } => ["{indent}spacer"]
         Ui.Field { value, kind, lines, label, error, enabled, look, .. } => {
@@ -3661,19 +3728,29 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             [Attribute.Property("src", source), Attribute.Property("alt", description)],
             [],
         )
-        Ui.Press { items, enabled, look, item } => element(
+        Ui.Press { items, enabled, look, item, expanded } => element(
             "button",
             "button",
             look,
-            [Attribute.Property("type", "button"), Attribute.Flag("disabled", !enabled)] +
+            [
+                Attribute.Property("type", "button"),
+                Attribute.Flag("disabled", !enabled),
+                expanded? { Attribute.Property("aria-expanded", "{expanded}") },
+            ] +
                 shortcut_told(item),
             all(items),
         )
-        Ui.Link { to, items, look, button } => element(
+        Ui.Link { to, items, look, button, new_tab } => element(
             "a",
             if button { "button" } else { "link" },
             look,
-            [Attribute.Property("href", to)],
+            [Attribute.Property("href", to)] +
+                (if new_tab {
+                    // (The page opened is given no way back to this one.)
+                    [Attribute.Property("target", "_blank"), Attribute.Property("rel", "noopener")]
+                } else {
+                    []
+                }),
             all(items),
         )
         Ui.Rule { look } => element("hr", "divider", look, [], [])
@@ -4339,7 +4416,19 @@ private fun declarations(style: Style, held_width: Bool = false) -> String {
         pixels("max-width", style.max_width) +
         pixels("min-height", style.min_height) +
         pixels("max-height", style.max_height) +
-        flag(style.fill_width, "width:100%;align-self:stretch;", "") +
+        flag(
+            style.fill_width,
+            if is_none(
+                style.max_width,
+            ) { // (Stretched to a `max_width`, it would stay at the left whatever the
+                // column's `align`.)
+
+                "width:100%;align-self:stretch;"
+            } else {
+                "width:100%;"
+            },
+            "",
+        ) +
         flag(style.fill_height, "height:100%;", "") +
         (style.grow? {
             // Shrinking below its content's width, unless a `min_width`
@@ -6204,9 +6293,15 @@ private fun access_node<S, M>(hit: Hit<M>, desk: Desk<S>, title: String) -> List
         Ui.Words { text, role, .. } => access_words(role, named, look.tooltip)
         Ui.Rich { role, .. } => access_words(role, named, look.tooltip)
         Ui.Picture { description, .. } => node("image", 0, "", named, "")
-        Ui.Press { enabled, .. } => {
+        Ui.Press { enabled, expanded, .. } => {
             among = desk.opened != "" && hit.path.starts_with(desk.opened + "/")
-            node(if among { "menu_item" } else { "button" }, 0, on(enabled, "fc"), named, "")
+            open = expanded? {
+                if expanded { "e" } else { "x" }
+            } else {
+                ""
+            }
+            role = if among { "menu_item" } else { "button" }
+            node(role, 0, on(enabled, "fc{open}"), named, "")
         }
         Ui.Link => node("link", 0, "fc", named, "")
         Ui.Field { value, kind, placeholder, lines, label, error, enabled, .. } => {
@@ -9789,7 +9884,7 @@ private fun laid_items<M>(
                 child_style = room_style(child, pen, scope)
                 size = measure(child, pen, scope, entry.first, width)
                 w = if child_style.fill_width ?? false || align == Align.Stretch {
-                    width
+                    widest(child_style, width)
                 } else {
                     size.width.minimum(width)
                 }
@@ -9857,6 +9952,15 @@ private fun laid_items<M>(
 }
 
 // How far into `room` a widget goes for `align`.
+// How wide a widget taking all of `width` is, its margins with it: its
+// `max_width` at most.
+private fun widest(style: Style, width: Float) -> Float {
+    match style.max_width {
+        none => width
+        most => (most.to_float() + 2.0 * pixels(style.margin, 0.0)).minimum(width)
+    }
+}
+
 private fun offset_for(align: Align, room: Float) -> Float {
     match align {
         Align.Center => room / 2.0
@@ -9958,7 +10062,11 @@ private fun column_items<M>(
                         Ui.Rule => true
                         _ => false
                     })
-                w = if stretched { width } else { size.width.minimum(width) }
+                w = if stretched {
+                    widest(child_style, width)
+                } else {
+                    size.width.minimum(width)
+                }
                 h = if child_style.fill_height ?? false {
                     height
                 } else {
