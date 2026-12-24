@@ -237,6 +237,40 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 return result;
             }
 
+            // `items.reversed().take(3)` reads the last three: no list of all
+            // of them the other way round.
+            if field.name == "take"
+                && matches!(arguments, [Argument { name: None, .. }])
+                && let ExpressionKind::Call {
+                    callee: reversing,
+                    arguments: none,
+                } = &object.kind
+                && none.is_empty()
+                && let ExpressionKind::Field {
+                    object: items,
+                    field: reversed,
+                } = &reversing.kind
+                && reversed.name == "reversed"
+                && matches!(
+                    self.checked.expression_types.get(&items.span),
+                    Some(Type::List(_))
+                )
+            {
+                let (receiver, owned) = self.lower_operand(items)?;
+                if receiver.ty == CType::Never {
+                    return Ok(receiver);
+                }
+                let last = Identifier {
+                    name: "last#reversed".to_string(),
+                    span: field.span,
+                };
+                self.held_receiver = owned.then(|| receiver.clone());
+                let result =
+                    self.call_method_of(receiver, owned, items, &last, arguments, span, false);
+                self.held_receiver = None;
+                return result;
+            }
+
             // `text.words().length()` counts: no list of the words.
             if field.name == "length"
                 && arguments.is_empty()

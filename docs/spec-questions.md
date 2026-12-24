@@ -2708,3 +2708,10 @@ Build step 5 (the thread pool) needed these.
     - **Searching vectors without an index** on SQLite and Redis: the numbers of a vector's text are read without a branch on their sign or length.
     - **Statements on several threads:** a block of statements short enough to be checked is also timed from start to end, on the pool and in order, and runs in order while that is faster. Its work alone, which decided until now, does not show what threads cost each other: counting references with atomic operations, moving objects between caches. One run in 64 tries the pool again.
     - **Tests:** `counted_pieces.dst` in `tests/cases/run`; ids already taken in `redis` of `tests/sql.rs`.
+383. **Fourth round of five slow points (Dec 23).** The reference is the benchmark of the third round; what Destrier code means did not change.
+    - **Recursions written over several statements** (`left = tree(n - 1)`, `right = tree(n - 1)`, `left + right`) are compiled twice, as those in one statement are since item 117: a block for the pool, entered while a thread is idle, and the statements one after the other as plain code. Only blocks without effects or early exits, two of whose statements call their own function without waiting for each other.
+    - **The `ui` and `graphics` modules** run a block in order, compiled into its function, whenever its statements have nothing to wait for (files, the network, a pause), also where they call the functions an app gave them. Such a block ran statement by statement through the runtime: 120,000 of them for 300 frames.
+    - **The length of a short text** (up to 16 bytes) is one read and one comparison.
+    - **A loop over a map** asks the processor ahead for the node, and the key, it comes to next.
+    - **`items.reversed().take(n)`** copies the last `n` items alone.
+    - **Tests:** `recursive_statements.dst` in `tests/cases/run`.

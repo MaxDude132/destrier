@@ -973,8 +973,24 @@ static int64_t utf8_characters(const char *bytes, int64_t length) {
     return count;
 }
 
+// The bytes of a short text are read as the last ones of a block that starts
+// before them, in the object's own header: no text is shorter than a branch
+// foresees then, and lengths that vary (names, words) cost no wrong guesses.
+_Static_assert(offsetof(String, bytes) >= 16, "sixteen bytes of a String come before its text");
+
 int64_t destrier_string_length(String *string) {
-    return utf8_characters(string->bytes, string->length);
+    int64_t length = string->length;
+#if defined(__SSE2__)
+    if (length <= 16) {
+        __m128i last = _mm_loadu_si128((const __m128i *)(string->bytes + length - 16));
+        // The bytes that go on with a character are 0x80 to 0xBF, the lowest
+        // there are as signed ones.
+        unsigned going_on = (unsigned)_mm_movemask_epi8(_mm_cmplt_epi8(last, _mm_set1_epi8(-64)));
+        going_on >>= 16 - length;
+        return __builtin_expect(going_on == 0, 1) ? length : length - __builtin_popcount(going_on);
+    }
+#endif
+    return utf8_characters(string->bytes, length);
 }
 
 // The fewest decimal digits that read back as a double (runtime/ryu.c,
@@ -9456,6 +9472,21 @@ List *destrier_list_slice(List *list, int64_t start, int64_t end) {
     return copy_elements(list->element, element_at(list, start), end - start);
 }
 
+List *destrier_list_reversed(List *list);
+
+// The last `count` items, the last one first.
+List *destrier_list_last_reversed(List *list, int64_t count) {
+    int64_t length = list->length;
+    int64_t start = count <= 0 ? length : count >= length ? 0 : length - count;
+    if (start == 0) {
+        return destrier_list_reversed(list);
+    }
+    List *last = destrier_list_slice(list, start, length);
+    List *reversed = destrier_list_reversed(last);
+    destrier_release(last);
+    return reversed;
+}
+
 List *destrier_list_reversed(List *list) {
     int64_t size = list->element->size;
     List *reversed = destrier_list_new(list->element, list->length);
@@ -11484,6 +11515,12 @@ MapCursor *destrier_map_cursor(Map *map) {
     return cursor;
 }
 
+// Whether each key of a map is a pointer to an object, not a number in it.
+static inline bool map_holds_objects(const Map *map) {
+    return map->key_type->size == (int64_t)sizeof(void *) &&
+           map->key_type->retain == destrier_retain_slot;
+}
+
 // The next entry as a pair built into `out` (key and value retained for
 // it), or false after the last one.
 bool destrier_map_cursor_next(MapCursor *cursor, EntryBuilder build, void *out) {
@@ -11492,6 +11529,15 @@ bool destrier_map_cursor_next(MapCursor *cursor, EntryBuilder build, void *out) 
     }
     const MapNode *node = cursor->path[--cursor->depth];
     cursor_descend(cursor, node->right);
+    if (cursor->depth > 0) {
+        // What the next steps read first: the node after this one, the start
+        // of its right side, and its key, whose references are counted.
+        const MapNode *next = cursor->path[cursor->depth - 1];
+        __builtin_prefetch(next->right);
+        if (map_holds_objects(cursor->map)) {
+            __builtin_prefetch(*(void *const *)next->entry, 1);
+        }
+    }
     const Map *map = cursor->map;
     char key[map->key_type->size > 0 ? map->key_type->size : 1];
     char value[map->value_type->size > 0 ? map->value_type->size : 1];
