@@ -3,7 +3,7 @@
 #
 #     curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh
 #     curl -fsSL .../install.sh | sh -s -- --nightly
-#     sh install.sh --version 1.2.0 --dir /usr/local/bin
+#     sh install.sh --version 1.3.0 --dir /usr/local/bin
 #
 # It picks the archive for this system, checks it against the release's
 # SHA256SUMS, and puts `dst` in ~/.local/bin unless --dir says otherwise.
@@ -28,7 +28,7 @@ TEXT
 
 while [ $# -gt 0 ]; do
     case $1 in
-        --version) version=${2:?--version needs a version, like 1.2.0}; version=${version#v}; shift 2 ;;
+        --version) version=${2:?--version needs a version, like 1.3.0}; version=${version#v}; shift 2 ;;
         --nightly) version=nightly; shift ;;
         --dir) directory=${2:?--dir needs a folder}; shift 2 ;;
         -h | --help) usage; exit 0 ;;
