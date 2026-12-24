@@ -468,7 +468,7 @@ fun same_panel(one: Panel, other: Panel) -> Bool {
 // Whether the form was changed since it was opened or saved.
 fun unsaved(panel: Panel) -> Bool {
     fun changed(each: Pair<String, String>) -> Bool {
-        each.second != (panel.original.get(each.first) ?? "")
+        each.second != panel.original.get(each.first) ?? ""
     }
     panel.values.entries().any(changed)
 }
@@ -689,7 +689,14 @@ fun panel_of(state: State, token: String, below: List<Panel>) -> Panel? {
 // An empty form, for a new row: one opened from a row's panel refers to
 // that row by `field`, unless it is made to fill that field in.
 fun new_panel(table: Table, below: Panel?, field: String, fills: Bool) -> Panel {
-    blank = Panel(table.slug, 0, blank_values(table), blank_values(table), field = field, fills = fills)
+    blank = Panel(
+        table.slug,
+        0,
+        blank_values(table),
+        blank_values(table),
+        field = field,
+        fills = fills,
+    )
     if fills || field.is_empty() || below is none {
         return blank
     }
@@ -944,10 +951,7 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
             fun done(reply: Fetched) -> Message {
                 Message.JumpFound(reply, text)
             }
-            Step(
-                state.with(palette = typed),
-                [fetch("/admin/api/search?q={url_text(text)}", done)],
-            )
+            Step(state.with(palette = typed), [fetch("/admin/api/search?q={url_text(text)}", done)])
         }
         Message.JumpFound { reply, asked } => {
             palette = state.palette ?? return Step(state)
@@ -1012,9 +1016,7 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
             fun number(each: Json) -> Int {
                 each.as_int() ?? 0
             }
-            Step(
-                state.with(picked = (reply.json().get("ids").as_array() ?? []).map(number)),
-            )
+            Step(state.with(picked = (reply.json().get("ids").as_array() ?? []).map(number)))
         } else {
             noted(state, problem_of(reply).first, failed = true)
         }
@@ -1144,10 +1146,7 @@ fun kept_open(state: State, target: State) -> Step<State, Message> {
 }
 
 fun signed_out(state: State) -> Step<State, Message> {
-    Step(
-        at_rest(state),
-        [fetch("/admin/api/sign-out", Message.SignedOut, method = "POST")],
-    )
+    Step(at_rest(state), [fetch("/admin/api/sign-out", Message.SignedOut, method = "POST")])
 }
 
 fun picked_body(state: State) -> String {
@@ -1259,10 +1258,7 @@ fun panel_update(state: State, panel: Panel, message: Message) -> Step<State, Me
             fun done(reply: Fetched) -> Message {
                 Message.Deleted(panel.table, panel.id, reply)
             }
-            Step(
-                state,
-                [fetch("/admin/api/{panel.table}/{panel.id}", done, method = "DELETE")],
-            )
+            Step(state, [fetch("/admin/api/{panel.table}/{panel.id}", done, method = "DELETE")])
         }
         Message.Deleted { table, id, reply } => {
             if !reply.ok() {
@@ -1537,7 +1533,8 @@ fun offered(state: State, picker: Picker) -> List<Choice> {
         }
         !links.any(same)
     }
-    nothing: List<Choice> = if column.optional && column.kind == "reference" &&
+    nothing: List<Choice> = if column.optional &&
+        column.kind == "reference" &&
         picker.text.is_empty() {
         [Choice(-1, "None")]
     } else {
@@ -1563,7 +1560,8 @@ fun picker_update(state: State, message: Message) -> Step<State, Message> {
         } else {
             Step(state)
         }
-        Message.Choices { field, asked, reply } => if field == picker.field && asked == picker.text {
+        Message.Choices { field, asked, reply } => if field == picker.field &&
+            asked == picker.text {
             at = if asked.is_empty() { -1 } else { 0 }
             Step(state.with(picker = picker.with(choices = choices_of(reply), at = at)))
         } else {
@@ -1595,10 +1593,7 @@ fun chosen(state: State, picker: Picker, id: Int, label: String) -> Step<State, 
     row = Row(id, Json.Null, label, Map(), false, false)
     if column_of(table_of(state, panel.table), field).kind == "many" {
         // It stays open, to choose more.
-        changed = with_top(
-            state,
-            chosen_in(table_of(state, panel.table), panel, field, row),
-        )
+        changed = with_top(state, chosen_in(table_of(state, panel.table), panel, field, row))
         return choosing(changed, Picker("form", field, picker.table), focus("adm-find"))
     }
     changed = if id == -1 {
@@ -1657,7 +1652,13 @@ fun keyed(state: State, key: String) -> Step<State, Message> {
         return match key {
             "Escape" => Step(
                 state.with(picker = none),
-                [focus(if picker.place == "form" { field_id(picker.field) } else { "adm-filters" })],
+                [
+                    focus(if picker.place == "form" {
+                        field_id(picker.field)
+                    } else {
+                        "adm-filters"
+                    }),
+                ],
             )
             "ArrowDown" => at(stepped(picker.at, 1, choices.length()))
             "ArrowUp" => at(stepped(picker.at, -1, choices.length()))
@@ -1799,10 +1800,7 @@ fun home_of(json: Json) -> Home {
             each.get("can_add").as_bool() ?? false,
         )
     }
-    Home(
-        (json.get("tables").as_array() ?? []).map(count),
-        changes_of(json.get("changes")),
-    )
+    Home((json.get("tables").as_array() ?? []).map(count), changes_of(json.get("changes")))
 }
 
 fun changes_of(json: Json) -> List<Change> {
@@ -1992,7 +1990,7 @@ fun body_of(zone: Zone, table: Table, panel: Panel) -> String {
             "reference" => Json.Number((text.to_int() ?? 0).to_float())
             "float" => Json.Number(text.to_float() ?? 0.0)
             "bool" => Json.Boolean(text == "true")
-            "instant" => if text == (panel.original.get(column.field) ?? "") && !(panel.row is none) {
+            "instant" => if text == panel.original.get(column.field) ?? "" && !(panel.row is none) {
                 // Its seconds, which the form does not show, stay.
                 panel.row.values.get(column.field)
             } else {
@@ -2079,10 +2077,14 @@ fun admin_view(state: State) -> Html<Message> {
         // For the widgets of the `view_...` methods.
         unsafe_html(state.views.style, tag = "style")
         box("div", "adm-side", [menu_view(state)])
-        box("main", "adm-main", [
-            header_view(state),
-            if state.table.is_empty() { home_view(state) } else { table_view(state) },
-        ])
+        box(
+            "main",
+            "adm-main",
+            [
+                header_view(state),
+                if state.table.is_empty() { home_view(state) } else { table_view(state) },
+            ],
+        )
         panel_view(state)
         over_view(state)
         notice_view(state)
@@ -2205,7 +2207,14 @@ fun sign_in_view(state: State) -> Html<Message> {
                 box("h1", "", [text(state.schema.title)])
                 box("p", "adm-soft", [text("Sign in to go on")])
                 line("name", "Name", "text", state.name, Message.TypedName, true)
-                line("password", "Password", "password", state.password, Message.TypedPassword, false)
+                line(
+                    "password",
+                    "Password",
+                    "password",
+                    state.password,
+                    Message.TypedPassword,
+                    false,
+                )
                 element("p", attributes = [classes("adm-wrong"), role("alert")]) { state.problem }
                 element("button", attributes = [classes("adm-button main adm-wide")]) { "Sign in" }
             },
@@ -2238,18 +2247,11 @@ fun menu_view(state: State) -> Html<Message> {
             text("Jump to…")
             box("kbd", "", [text("Ctrl K")])
         }
-        box(
-            "div",
-            "adm-links",
-            [link("", "Home")] + state.schema.tables.map(table_link),
-        )
+        box("div", "adm-links", [link("", "Home")] + state.schema.tables.map(table_link))
         box(
             "div",
             "adm-account",
-            [
-                box("span", "adm-cut", [text(state.who)]),
-                push("quiet", "Sign out", Message.SignOut),
-            ],
+            [box("span", "adm-cut", [text(state.who)]), push("quiet", "Sign out", Message.SignOut)],
         )
     }
 }
@@ -2313,10 +2315,7 @@ fun home_view(state: State) -> Html<Message> {
         name = singular(table_of(state, count.table).label).lowercase()
         element(
             "a",
-            attributes = [
-                href("/admin?table={count.table}&id=new"),
-                classes("adm-button plain"),
-            ],
+            attributes = [href("/admin?table={count.table}&id=new"), classes("adm-button plain")],
         ) { "+ New {name}" }
     }
     fun line(change: Change) -> Html<Message> {
@@ -2365,12 +2364,16 @@ fun change_view(state: State, change: Change, named: Bool) -> Html<Message> {
         "li",
         "",
         [
-            box("span", "", [
-                box("strong", "", [text(change.who)]),
-                text(" {change.done.lowercase()}{detail}"),
-                what,
-                text(fields),
-            ]),
+            box(
+                "span",
+                "",
+                [
+                    box("strong", "", [text(change.who)]),
+                    text(" {change.done.lowercase()}{detail}"),
+                    what,
+                    text(fields),
+                ],
+            ),
             box("time", "adm-soft", [text(shown_time(state.zone, change.at))]),
         ],
     )
@@ -2463,7 +2466,11 @@ fun filters_view(state: State) -> Html<Message> {
                 "div",
                 "adm-row adm-between",
                 [
-                    box("h2", "", [text(if table.filters.is_empty() { "Sort" } else { "Filters" })]),
+                    box(
+                        "h2",
+                        "",
+                        [text(if table.filters.is_empty() { "Sort" } else { "Filters" })],
+                    ),
                     sign_button("quiet", "✕", "Close", Message.Filtering(false)),
                 ],
             ),
@@ -2514,7 +2521,11 @@ fun filter_choices(column: Column) -> List<Pair<String, String>> {
         "instant" => ["1" -> "Last 24 hours", "7" -> "Last 7 days", "30" -> "Last 30 days"]
         _ => []
     }
-    if column.optional && column.kind != "instant" { choices.append("none" -> "None") } else { choices }
+    if column.optional && column.kind != "instant" {
+        choices.append("none" -> "None")
+    } else {
+        choices
+    }
 }
 
 fun filter_view(state: State, column: Column, inside: Bool) -> Html<Message> {
@@ -2564,7 +2575,11 @@ fun filter_view(state: State, column: Column, inside: Bool) -> Html<Message> {
                     "div",
                     "adm-row adm-days",
                     [
-                        if inside { nothing() } else { box("span", "adm-soft", [text(column.label)]) },
+                        if inside {
+                            nothing()
+                        } else {
+                            box("span", "adm-soft", [text(column.label)])
+                        },
                         day("from", "from"),
                         text("–"),
                         day("to", "to"),
@@ -2579,8 +2594,11 @@ fun filter_view(state: State, column: Column, inside: Bool) -> Html<Message> {
                 filter_label(state, field, chosen)
             }
             // Its list opens where it was asked for: the bar, or the sheet.
-            open = state.picker ? state.picker.place == "filter" && state.picker.field == field &&
-                state.filtering == inside : false
+            open = state.picker ?
+                state.picker.place == "filter" &&
+                    state.picker.field == field &&
+                    state.filtering == inside
+                : false
             framed(choose_view(state, column, "filter", named, label, look, open, []))
         }
         _ => {
@@ -2690,14 +2708,15 @@ fun picked_bar(state: State) -> Html<Message> {
         box(
             "div",
             "adm-row adm-actions",
-            table.actions.map(action) + [
-                export_link(state, state.picked, "CSV"),
-                if some_kept {
-                    nothing()
-                } else {
-                    push("danger", "Delete", Message.DeletePicked(true))
-                },
-            ],
+            table.actions.map(action) +
+                [
+                    export_link(state, state.picked, "CSV"),
+                    if some_kept {
+                        nothing()
+                    } else {
+                        push("danger", "Delete", Message.DeletePicked(true))
+                    },
+                ],
         )
     }
 }
@@ -2779,11 +2798,7 @@ fun list_view(state: State) -> Html<Message> {
     }
     tick: List<Html<Message>> = [
         element("th", attributes = [classes("adm-tick")]) {
-            checkbox(
-                listing.rows.all(is_picked),
-                "Pick every row of the page",
-                Message.ToggleAll,
-            )
+            checkbox(listing.rows.all(is_picked), "Pick every row of the page", Message.ToggleAll)
         },
     ]
     fun line(row: Row) -> Html<Message> {
@@ -2866,11 +2881,12 @@ fun row_view(state: State, table: Table, columns: List<Column>, row: Row) -> Htm
         } else {
             nothing()
         }
-        opening: List<Attribute<Message>> = if editable { [] } else { [on_click(Message.Open(row.id))] }
-        element(
-            "td",
-            attributes = [classes(names), data("label", column.label)] + opening,
-        ) {
+        opening: List<Attribute<Message>> = if editable {
+            []
+        } else {
+            [on_click(Message.Open(row.id))]
+        }
+        element("td", attributes = [classes(names), data("label", column.label)] + opening) {
             opener
             content
         }
@@ -3074,7 +3090,11 @@ fun panel_view(state: State) -> Html<Message> {
     fun related(each: Related) -> Html<Message> {
         related_view(state, panel, each)
     }
-    custom = if table.panel && !(row is none) { state.views.panel(table.slug, row.values) } else { none }
+    custom = if table.panel && !(row is none) {
+        state.views.panel(table.slug, row.values)
+    } else {
+        none
+    }
     editable = row ? row.can_edit : true
     parts: List<Html<Message>> = if loaded {
         [
@@ -3152,11 +3172,7 @@ fun panel_buttons(panel: Panel, editable: Bool) -> List<Html<Message>> {
         } else {
             nothing()
         },
-        box(
-            "span",
-            "adm-soft adm-grow",
-            [text(if unsaved(panel) { "Not saved yet" } else { "" })],
-        ),
+        box("span", "adm-soft adm-grow", [text(if unsaved(panel) { "Not saved yet" } else { "" })]),
         push("plain", "Close", Message.Close),
         if editable {
             push(
@@ -3197,7 +3213,10 @@ fun form_view(state: State, table: Table, panel: Panel, editable: Bool) -> Html<
         box("div", "", table.groups.map(part))
         box("p", "adm-soft adm-hint", [text(zone)])
         // Enter in an input saves.
-        element("button", attributes = [classes("adm-enter"), tab_index(-1), aria("hidden", "true")])
+        element(
+            "button",
+            attributes = [classes("adm-enter"), tab_index(-1), aria("hidden", "true")],
+        )
     }
 }
 
@@ -3224,7 +3243,11 @@ fun languages_view(table: Table, panel: Panel) -> Html<Message> {
         }
         lacking = columns.count(lacks)
         on = code == language_of(panel, default)
-        told = if lacking == 0 { code.uppercase() } else { "{code.uppercase()}, {lacking} not translated" }
+        told = if lacking == 0 {
+            code.uppercase()
+        } else {
+            "{code.uppercase()}, {lacking} not translated"
+        }
         element(
             "button",
             attributes = [
@@ -3310,7 +3333,8 @@ fun field_view(
                 "markdown" => markdown_view(state, panel, key, written, typed, look)
                 "image" => file_view(panel, field, written, true)
                 "file" => file_view(panel, field, written, false)
-                _ => if written.length() > 80 && column.widget == "text" &&
+                _ => if written.length() > 80 &&
+                    column.widget == "text" &&
                     (column.kind == "string" || column.kind == "translated") {
                     long_input(written, typed, look)
                 } else {
@@ -3340,7 +3364,10 @@ fun field_view(
                 element("label", attributes = [label_for(field_id(field))]) {
                     text(column.label + suffix)
                     if needed {
-                        element("span", attributes = [classes("adm-needed"), aria("label", "required")]) {
+                        element(
+                            "span",
+                            attributes = [classes("adm-needed"), aria("label", "required")],
+                        ) {
                             " *"
                         }
                     } else {
@@ -3377,10 +3404,7 @@ fun locked_text(state: State, panel: Panel, column: Column, written: String) -> 
 }
 
 fun long_input(written: String, more: List<Attribute<Message>>, names: String) -> Html<Message> {
-    element(
-        "textarea",
-        attributes = [classes("adm-input adm-long {names}"), value(written)] + more,
-    )
+    element("textarea", attributes = [classes("adm-input adm-long {names}"), value(written)] + more)
 }
 
 // Markdown, and what it looks like: side by side where there is room, else
@@ -3448,7 +3472,8 @@ fun choose_view(
                     aria("haspopup", "listbox"),
                     aria("expanded", if open { "true" } else { "false" }),
                     on_click(Message.Choose(place, column.field)),
-                ] + more,
+                ] +
+                    more,
             ) { box("span", "adm-cut", [text(label)]) },
             if open { choices_view(state) } else { nothing() },
         ],
@@ -3624,7 +3649,9 @@ fun related_view(state: State, panel: Panel, related: Related) -> Html<Message> 
     columns = table.list.map(named).filter(other)
     fun line(row: Row) -> Html<Message> {
         fun more_of(column: Column) -> Html<Message>? {
-            if column.kind != "computed" && !column.custom && text_of(shown_json(column, row)) == row.label ||
+            if column.kind != "computed" &&
+                !column.custom &&
+                text_of(shown_json(column, row)) == row.label ||
                 is_blank(column, row) {
                 return none
             }
@@ -3660,7 +3687,10 @@ fun related_view(state: State, panel: Panel, related: Related) -> Html<Message> 
                     box(
                         "h3",
                         "",
-                        [text(table.label), box("span", "adm-soft", [text(found ? " {total}" : "")])],
+                        [
+                            text(table.label),
+                            box("span", "adm-soft", [text(found ? " {total}" : "")]),
+                        ],
                     ),
                     if found ? found.can_add : false {
                         push(
@@ -3736,7 +3766,13 @@ fun file_view(panel: Panel, field: String, path: String, picture: Bool) -> Html<
         box(
             "span",
             "adm-soft",
-            [text(if picture { "Drop a picture or choose one" } else { "Drop a file or choose one" })],
+            [
+                text(if picture {
+                    "Drop a picture or choose one"
+                } else {
+                    "Drop a file or choose one"
+                }),
+            ],
         )
     } else if picture {
         element("img", attributes = [attribute("src", "/media/{path}"), attribute("alt", path)])
@@ -3784,10 +3820,7 @@ fun file_view(panel: Panel, field: String, path: String, picture: Bool) -> Html<
                     [
                         element(
                             "label",
-                            attributes = [
-                                label_for(field_id(field)),
-                                classes("adm-button quiet"),
-                            ],
+                            attributes = [label_for(field_id(field)), classes("adm-button quiet")],
                         ) { "Replace" },
                         push("quiet", "Remove", Message.Edit(field, "")),
                         element(

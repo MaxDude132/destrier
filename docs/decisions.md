@@ -262,5 +262,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | `App(menus = ...)` is a function to `menu` widgets: the system's bar on a Mac, drawn elsewhere; items take a `shortcut` | 2026-12-23 | [item 374](spec-questions.md#item-374) |
 | `updates`: an app checks, installs and restarts its newer version, signed with ES256; `[update]` in destrier.toml, `pack` for the site | 2026-12-23 | [item 375](spec-questions.md#item-375) |
 | Emails are written with widgets (`html = column { ... }`), not HTML; a widget an email cannot show is a compile error | 2026-12-23 | [item 379](spec-questions.md#item-379) |
+| The admin on phones as on desktops: rows as cards, a menu, panels over panels, Back closes them; its styles built in instead of Tailwind's CDN; `history`, `groups`, `related`; bulk delete, CSV, home page | 2026-12-24 | [item 387](spec-questions.md#item-387) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

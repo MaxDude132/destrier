@@ -384,10 +384,11 @@ fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, St
             ""
         },
         // The widgets' stylesheet, when a view gives widgets.
-        style = if previews || spec
-            .tables
-            .iter()
-            .any(|table| !table.views.is_empty() || table.methods.contains_key("view_panel"))
+        style = if previews
+            || spec
+                .tables
+                .iter()
+                .any(|table| !table.views.is_empty() || table.methods.contains_key("view_panel"))
         {
             "web_base_css()"
         } else {

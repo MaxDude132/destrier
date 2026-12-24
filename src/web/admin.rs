@@ -441,16 +441,22 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
                     .with_label("this database already has one")
                     .with_help(format!(
                         "rename your table: the admin keeps its {} in `{short}`",
-                        if short == ACCOUNTS { "accounts" } else { "history" }
+                        if short == ACCOUNTS {
+                            "accounts"
+                        } else {
+                            "history"
+                        }
                     )),
                 );
                 return Err(problems);
             }
-            database.members.push(DatabaseMember::Table(if short == ACCOUNTS {
-                accounts_table(name, app.span)
-            } else {
-                changes_table(name, app.span)
-            }));
+            database
+                .members
+                .push(DatabaseMember::Table(if short == ACCOUNTS {
+                    accounts_table(name, app.span)
+                } else {
+                    changes_table(name, app.span)
+                }));
         }
     }
     program.admin_accounts.extend(own.iter().cloned());
@@ -605,7 +611,9 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
         .iter()
         .enumerate()
         .filter(|(_, table)| {
-            !own.contains(&table.class) && table.made_for.is_none() && table.translation_of.is_none()
+            !own.contains(&table.class)
+                && table.made_for.is_none()
+                && table.translation_of.is_none()
         })
         .map(|(index, _)| index)
         .collect();
@@ -797,10 +805,10 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
             })
             .map(|column| column.field.clone())
             .collect();
-        if let Some((class, span)) = annotated.remove(&table.class) {
-            if let Some(setting) = read_class(&mut spec, &class, span, &mut problems) {
-                related.insert(table.class.clone(), setting);
-            }
+        if let Some((class, span)) = annotated.remove(&table.class)
+            && let Some(setting) = read_class(&mut spec, &class, span, &mut problems)
+        {
+            related.insert(table.class.clone(), setting);
         }
         tables.push(spec);
     }
@@ -810,7 +818,10 @@ fn read(program: &mut Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
         .enumerate()
         .filter_map(|(index, table)| {
             let setting = related.get(&table.class)?;
-            Some((index, related_tables(&tables, index, setting, &mut problems)))
+            Some((
+                index,
+                related_tables(&tables, index, setting, &mut problems),
+            ))
         })
         .collect();
     for (index, related) in found {
@@ -941,12 +952,9 @@ fn related_tables(
                 );
             }
             None => problems.push(
-                Diagnostic::error(
-                    format!("`{name}` does not refer to `{short}`"),
-                    item.span,
-                )
-                .with_label(format!("no reference to `{short}`"))
-                .with_help("a related table has a column of this table's type"),
+                Diagnostic::error(format!("`{name}` does not refer to `{short}`"), item.span)
+                    .with_label(format!("no reference to `{short}`"))
+                    .with_help("a related table has a column of this table's type"),
             ),
         }
     }
@@ -1342,9 +1350,7 @@ fn map_entries<'a>(
 ) -> Vec<(&'a Expression, &'a Expression, Span)> {
     let mut found = Vec::new();
     let arguments = match &value.kind {
-        ExpressionKind::Call { callee, arguments }
-            if matches!(&callee.kind, ExpressionKind::Name(name) if name == "Map") =>
-        {
+        ExpressionKind::Call { callee, arguments } if matches!(&callee.kind, ExpressionKind::Name(name) if name == "Map") => {
             arguments
         }
         _ => {
@@ -1424,10 +1430,10 @@ pub fn admin_database(program: &Program) -> Option<String> {
 fn records_changes(program: &Program) -> bool {
     program.items.iter().any(|item| {
         matches!(item, Item::App(app) if app.kind == AppKind::Admin
-            && app.arguments.iter().any(|argument| {
-                argument.name.as_ref().is_some_and(|name| name.name == "history")
-                    && matches!(argument.value.kind, ExpressionKind::Bool(true))
-            }))
+        && app.arguments.iter().any(|argument| {
+            argument.name.as_ref().is_some_and(|name| name.name == "history")
+                && matches!(argument.value.kind, ExpressionKind::Bool(true))
+        }))
     })
 }
 
@@ -1450,11 +1456,13 @@ pub fn add_own_tables(database: &mut Database, names: &[&str]) {
         );
         if !taken {
             let span = database.name.span;
-            database.members.push(DatabaseMember::Table(if name == ACCOUNTS {
-                accounts_table(name, span)
-            } else {
-                changes_table(name, span)
-            }));
+            database
+                .members
+                .push(DatabaseMember::Table(if name == ACCOUNTS {
+                    accounts_table(name, span)
+                } else {
+                    changes_table(name, span)
+                }));
         }
     }
 }
@@ -2043,8 +2051,7 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         let mut filters = table.filters.clone();
         for other in &tables {
             for related in &other.related {
-                if tables[related.table].class == table.class && !filters.contains(&related.field)
-                {
+                if tables[related.table].class == table.class && !filters.contains(&related.field) {
                     filters.push(related.field.clone());
                 }
             }
