@@ -1,0 +1,42 @@
+a: one.
+between
+a: two?
+a: three.
+between
+C: one.
+(again) one.
+between
+C: two?
+(again) two?
+C: three.
+(again) three.
+D: own!!!
+(again) own!!!
+console hh, console h, console xx, console yyy
+quiet i 2, quiet i 1, quiet x 2, quiet y 3
+loud j 2, loud j 1, loud x 2, loud y 3
+loud loud 9
+quiet z 1
+quiet m 4
+loud n 4
+loud o 2
+loud loud 9
+p: listed.
+console pp
+quiet q 2
+R: listed.
+(again) listed.
+loud r 2
+note 1
+note 1, note 3
+t 1, t 3
+v: here.
+console vv
+booth w: here.
+booth w 2
+console xx, console x, console xx, console yyy
+box ll box l [1, 1] []
+intbox 2 i 4 intbox 1 i 9 [4] [7]
+["x", "x", "y"]
+[4, 5, 7]
+["p", "o", "q"]

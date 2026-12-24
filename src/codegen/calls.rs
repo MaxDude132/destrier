@@ -356,6 +356,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             CType::Class(instance) => {
                 let class = self.class_of(instance);
                 if let Some(callable) = self.method(class, &field.name) {
+                    self.helper_bindings = self.helper_bindings(callable, class, object);
                     return self.call_function_lending(
                         callable,
                         Some((receiver, owned)),
@@ -396,6 +397,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 Ok(result)
             }
             CType::Dynamic(shape) => {
+                if let Some(owner) = crate::defaults::method_helper_owner(&field.name)
+                    && let Some(class) = self.class_names.get(owner).copied()
+                    && let Some(callable) = self.method(class, &field.name)
+                {
+                    self.helper_bindings = self.helper_bindings(callable, usize::MAX, object);
+                    return self.call_function_lending(
+                        callable,
+                        Some((receiver, owned)),
+                        arguments,
+                        span,
+                        tail,
+                    );
+                }
                 if let Some(parameters) = self.dynamic_method(shape, &field.name) {
                     let signature = self.dynamics[shape]
                         .shape
@@ -445,6 +459,44 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 field.span,
             )),
         }
+    }
+
+    /// What the type parameters of a generic class stand for when its
+    /// helper for default values is called on a value of another class
+    /// (`class`): the type `object` is declared with says it, as the value
+    /// only knows its own class's.
+    fn helper_bindings(
+        &mut self,
+        callable: Callable,
+        class: usize,
+        object: &Expression,
+    ) -> Vec<(String, CType)> {
+        let Callable::Method { class: owner, .. } = callable else {
+            return Vec::new();
+        };
+        let types = &self.checked.types;
+        if owner == class || types.classes[owner].type_parameters.is_empty() {
+            return Vec::new();
+        }
+        let Some(Type::Class(declared)) = self.checked.expression_types.get(&object.span) else {
+            return Vec::new();
+        };
+        let Some((template, arguments)) = types.class_arguments(*declared) else {
+            return Vec::new();
+        };
+        if template != owner {
+            return Vec::new();
+        }
+        let names: Vec<String> = types.classes[owner]
+            .type_parameters
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .collect();
+        names
+            .into_iter()
+            .zip(&arguments)
+            .filter_map(|(name, argument)| Some((name, self.concretize(argument)?)))
+            .collect()
     }
 
     /// The function `Enum.method` that `.method` on a value of this type
@@ -646,10 +698,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // the call's type while the arguments' types are chosen. The
         // arguments themselves are evaluated in the caller's bindings.
         let hint = self.result_hint.take();
+        let of_helper = std::mem::take(&mut self.helper_bindings);
         let from_result = self.bindings_from_result(&signature, span, hint.as_ref());
         // A generic class's method, or one with type parameters of its own,
         // speaks of its own `T` and `R`, whatever the caller's stand for.
         let of_receiver = match (callable, &receiver) {
+            _ if !of_helper.is_empty() => of_helper.clone(),
             (Callable::Method { has_self: true, .. }, Some((receiver, _))) => match &receiver.ty {
                 CType::Class(instance) => self.instance_type_arguments(*instance),
                 CType::Dynamic(id) => self.dynamic_arguments.get(id).cloned().unwrap_or_default(),
@@ -663,7 +717,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .types
                 .parameters_in_signature(&signature, &mut own);
         }
-        let frame = (!from_result.is_empty() || !own.is_empty()).then(|| {
+        let framed = !from_result.is_empty() || !own.is_empty() || !of_helper.is_empty();
+        let frame = framed.then(|| {
             let mut frame = of_receiver;
             frame.extend(from_result);
             let around = self.type_arguments.last().cloned().unwrap_or_default();
@@ -705,6 +760,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .bindings_from_result(&signature, span, hint.as_ref())
             .into_iter()
             .filter(|(name, _)| !told.iter().any(|(other, _)| other == name))
+            .filter(|(name, _)| !of_helper.iter().any(|(other, _)| other == name))
+            .chain(of_helper.iter().cloned())
             .collect();
         self.type_arguments.push(frame);
         self.fixed_bindings = fixed;
@@ -1050,6 +1107,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 };
                 let parameters = self.declared_parameters(callable, span)?;
                 let receiver = self.own(value, owned)?;
+                self.fixed_bindings = self.helper_bindings(callable, class, object);
                 self.bound_method(receiver, callable, parameters, span)
             }
             CType::Function(_) if field.name == "call" => self.own(value, owned),
@@ -1146,6 +1204,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 && let Some(callable) = self.method(self.class_of(instance), &field.name)
             {
                 let receiver = self.own(value, owned)?;
+                self.fixed_bindings =
+                    self.helper_bindings(callable, self.class_of(instance), object);
                 return self.bound_method(receiver, callable, parameters.to_vec(), span);
             }
             self.done_with(&value, owned)?;

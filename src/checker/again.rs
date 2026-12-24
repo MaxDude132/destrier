@@ -311,7 +311,7 @@ impl Checker {
             let (signature, has_self) = self.signature(method, declarations, Some(id));
             let info = &mut self.types.classes[id];
             if !has_self {
-                info.static_methods.push(signature.clone());
+                info.static_methods.push(super::called_on_class(&signature));
             }
             info.methods.push(signature);
         }

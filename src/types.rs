@@ -101,8 +101,11 @@ pub struct Defaults {
 pub enum DefaultsOwner {
     /// A top-level function, by its full name.
     Function(String),
-    /// A function written in a class body.
+    /// A function written in a class body, called on a value.
     Method { class: String, method: String },
+    /// A function written in a class body, called on the class
+    /// (`Counter.zero()`).
+    ClassFunction { class: String, method: String },
     /// A function written in an enum body: the item `Enum.method`.
     EnumFunction { enumeration: String, method: String },
     /// A class's constructor, for its fields' default values.
@@ -1064,6 +1067,7 @@ impl Types {
                         self.signature_fits(offered_method, required_method)
                     })
                     && !self.keeps(actual, &required_method.name)
+                || crate::defaults::is_method_helper(&required_method.name)
         });
         if !fits && required.method("equals").is_some() {
             TOOK_SHAPE.set(true);
@@ -1121,6 +1125,7 @@ impl Types {
             }
             let name = &required_method.name;
             match offered.method(name) {
+                None if crate::defaults::is_method_helper(name) => {}
                 None => return Some(format!("`{actual_name}` has no method `{name}`")),
                 Some(offered_method)
                     if name == "call" && !self.signature_fits(offered_method, required_method) =>

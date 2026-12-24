@@ -96,6 +96,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
         }
         for signature in &shape.methods {
+            // Not every value has it: called on any (see `Self::method`).
+            if crate::defaults::is_method_helper(&signature.name) {
+                continue;
+            }
             let mut parameters = Vec::new();
             for (_, ty) in &signature.parameters {
                 match self.concretize(ty) {

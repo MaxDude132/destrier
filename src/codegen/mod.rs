@@ -435,6 +435,10 @@ pub struct Generator<'ctx, 'program> {
     /// The `fixed` bindings of the next function copy asked for (see
     /// `FunctionKey`), set by a call just before it asks.
     fixed_bindings: Vec<(String, CType)>,
+    /// What the type parameters of a helper's class stand for, for the
+    /// call about to be made on a value of another class (see
+    /// `helper_bindings`).
+    helper_bindings: Vec<(String, CType)>,
     /// The type expected of the call being lowered, from the place its
     /// value goes (see `lower_with_hint`); taken by the call.
     result_hint: Option<CType>,
@@ -662,6 +666,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             plain_statements: false,
             type_arguments: Vec::new(),
             fixed_bindings: Vec::new(),
+            helper_bindings: Vec::new(),
             result_hint: None,
             inferring: Vec::new(),
             type_infos: HashMap::default(),
@@ -3040,8 +3045,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .position(|(field, _)| field == name)
     }
 
-    /// The method of a class by name, as a callable.
+    /// The method of a class by name, as a callable. A helper for default
+    /// values is that of the class it was written for, whatever class the
+    /// value is of.
     fn method(&self, class: ClassId, name: &str) -> Option<Callable> {
+        let class = match crate::defaults::method_helper_owner(name) {
+            Some(owner) => *self.class_names.get(owner)?,
+            None => class,
+        };
         let item = self.class_items[class]?;
         item.methods
             .iter()
@@ -3189,9 +3200,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // A method of a generic class: the class's type parameters come
         // from `self`.
         let mut bindings = match (key.callable, key.parameters.first()) {
-            (Callable::Method { has_self: true, .. }, Some(CType::Class(instance))) => {
-                self.instance_type_arguments(*instance)
-            }
+            (
+                Callable::Method {
+                    has_self: true,
+                    class,
+                    ..
+                },
+                Some(CType::Class(instance)),
+            ) if self.class_of(*instance) == class => self.instance_type_arguments(*instance),
             _ => Vec::new(),
         };
         bindings.extend(key.fixed.iter().cloned());
@@ -3307,6 +3323,24 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .map(|(_, ty)| ty.clone())
     }
 
+    /// Whether a copy is of a helper for default values running on a value
+    /// of another class than the one it was written for.
+    fn helps_another(&self, key: &FunctionKey) -> bool {
+        let Callable::Method {
+            class,
+            has_self: true,
+            ..
+        } = key.callable
+        else {
+            return false;
+        };
+        crate::defaults::method_helper_owner(&self.callable_item(key.callable).name.name).is_some()
+            && !matches!(
+                key.parameters.first(),
+                Some(CType::Class(instance)) if self.class_of(*instance) == class
+            )
+    }
+
     fn instance_return_type(
         &mut self,
         key: &FunctionKey,
@@ -3317,7 +3351,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // A function declared to return a shape returns the class its body
         // gives when there is one; a shape value only when it gives several
         // classes, or when it is recursive.
-        Ok(if mentions_object_shape(&signature.return_type) {
+        // So does a helper for default values on a value of another class
+        // than its own: it returns what that value's method does.
+        let infers = mentions_object_shape(&signature.return_type) || self.helps_another(&key);
+        Ok(if infers {
             match self.infer_return_type(&key, signature, span) {
                 Ok(ty) => ty,
                 Err(error) => match self.concretize(&signature.return_type) {

@@ -154,6 +154,24 @@ pub struct ValueRequest {
     pub unbound: bool,
 }
 
+/// A function of a class as it is called on the class (`Counter.zero()`):
+/// its default values are given there, with no value to ask.
+fn called_on_class(signature: &Signature) -> Signature {
+    let mut signature = signature.clone();
+    if let Some(defaults) = &mut signature.defaults
+        && let DefaultsOwner::Method { class, method } = &defaults.owner
+    {
+        *defaults = Arc::new(Defaults {
+            owner: DefaultsOwner::ClassFunction {
+                class: class.clone(),
+                method: method.clone(),
+            },
+            required: defaults.required,
+        });
+    }
+    signature
+}
+
 /// The full name of the `sql` module's class of translated values.
 pub const TRANSLATED_CLASS: &str = "sql.Translated";
 
@@ -1515,7 +1533,7 @@ impl Checker {
             // (`Counter.zero()`), and on a value too, so that it still counts
             // as a method for shapes (`fun corners() -> Int { 4 }`).
             if !has_self {
-                static_methods.push(signature.clone());
+                static_methods.push(called_on_class(&signature));
             }
             methods.push(signature);
         }
