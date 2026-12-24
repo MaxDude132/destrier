@@ -3086,3 +3086,118 @@ App(none_yet, draw, update, width = 20, height = 20, on_gamepad = Msg.Pad).start
         "0 on Xbox Controller;0 down true;0 axis -0.5;0 up;0 off"
     );
 }
+
+/// An app that shows `items` (in a scene's block) and nothing else, given
+/// `options` too.
+fn still_app(items: &str, options: &str) -> String {
+    format!(
+        r##"from graphics import App, Camera, Color, Light, Scene, Step, Vector, asset, box, plane, rectangle, scene, scene3d, sprite
+
+enum Msg {{
+    Nothing
+}}
+
+fun draw(state: Int) -> Scene<Msg> {{
+    scene(background = Color(0.0, 0.0, 0.0)) {{
+{items}
+    }}
+}}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {{
+    Step(state)
+}}
+
+App(0, draw, update, width = 64, height = 64{options}).start()
+"##
+    )
+}
+
+#[test]
+fn more_images_than_one_atlas_holds_keep_their_own_pixels() {
+    // Four images of 1200 by 1200 pixels: one fits in each layer of the
+    // atlas. (Drawn from one layer alone, they took each other's place.)
+    let work = work("layers");
+    let colors: [[u8; 3]; 4] = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]];
+    let mut items = String::new();
+    for (index, [red, green, blue]) in colors.into_iter().enumerate() {
+        write_png(
+            &work.join(format!("{index}.png")),
+            1200,
+            1200,
+            &[red, green, blue, 255].repeat(1200 * 1200),
+        );
+        let (x, y) = (index % 2 * 32, index / 2 * 32);
+        items += &format!(
+            "        sprite(asset(\"{index}.png\"), {x}.0, {y}.0, width = 32.0, height = 32.0)\n"
+        );
+    }
+    std::fs::write(work.join("layers.dst"), still_app(&items, "")).unwrap();
+    for frames in [1, 3] {
+        let Some(shot) = capture(&work, "layers.dst", frames) else {
+            return;
+        };
+        for (index, color) in colors.into_iter().enumerate() {
+            let pixel = shot.at(index % 2 * 32 + 16, index / 2 * 32 + 16);
+            assert!(near(pixel, color, 2), "image {index}: {pixel:?}");
+        }
+    }
+}
+
+#[test]
+fn a_solid_out_of_view_still_casts_its_shadow() {
+    // The eye looks down at a floor; the box is above it on the left, out of
+    // the picture, and the light carries its shadow to the middle.
+    let work = work("unseen");
+    std::fs::write(
+        work.join("unseen.dst"),
+        still_app(
+            r##"        scene3d(Camera(eye = Vector(0.0, 6.0, 0.1)), Light(direction = Vector(1.0, -1.0, 0.0), shadows = true)) {
+            plane(width = 40.0, depth = 40.0)
+            box(at = Vector(-4.0, 4.0, 0.0))
+        }"##,
+            "",
+        ),
+    )
+    .unwrap();
+    // (Not kept on the GPU in the first frame, kept in the third.)
+    for frames in [0, 3] {
+        let Some(shot) = capture(&work, "unseen.dst", frames) else {
+            return;
+        };
+        let [middle, corner] = [shot.at(32, 32)[0], shot.at(4, 4)[0]];
+        assert!(
+            u32::from(middle) + 40 < u32::from(corner),
+            "{middle} in the shadow, {corner} out of it"
+        );
+    }
+}
+
+#[test]
+fn an_app_can_limit_its_resolution_and_show_its_frame_times() {
+    // A line one pixel wide on the right half, drawn at a quarter of the
+    // window's pixels: wider and fainter.
+    let work = work("limited");
+    let line = "        rectangle(41.0, 0.0, 1.0, 64.0, fill = Color(1.0, 1.0, 1.0))";
+    let brightest = |options: &str| {
+        std::fs::write(work.join("line.dst"), still_app(line, options)).unwrap();
+        let shot = capture(&work, "line.dst", 1)?;
+        assert_eq!((shot.width, shot.height), (64, 64));
+        (32..64).map(|x| shot.at(x, 50)[0]).max()
+    };
+    let Some(sharp) = brightest("") else {
+        return;
+    };
+    let limited = brightest(", max_pixel_ratio = 0.25").unwrap();
+    assert!(sharp > 250, "{sharp}");
+    assert!((20..150).contains(&limited), "{limited}");
+    // The times are in a dark box in the corner, over what is drawn.
+    let white = "        rectangle(0.0, 0.0, 64.0, 64.0, fill = Color(1.0, 1.0, 1.0))";
+    std::fs::write(
+        work.join("times.dst"),
+        still_app(white, ", frame_times = true"),
+    )
+    .unwrap();
+    let shot = capture(&work, "times.dst", 2).unwrap();
+    assert!(shot.at(12, 10)[0] < 120, "{:?}", shot.at(12, 10));
+    assert!(shot.at(60, 60)[0] > 250, "{:?}", shot.at(60, 60));
+}

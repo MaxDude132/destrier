@@ -44,6 +44,16 @@ SDL3 opens the window and gives keys, the pointer and resizes on Linux (X11 and 
 
 Every image a frame draws goes into one texture, so 2D sprites and textured solids are drawn with the same pipeline and the same bind group, in as few draws as a scene with no images. Light moved from the CPU (one color a side in stage 1) to the fragment shader (Blinn-Phong for each pixel): highlights and lamps need it, and the shader is the same WGSL text on both sides.
 
+One layer of 2048 by 2048 pixels was too small for an app with a few large pictures: those that did not fit took the place of the others, in each frame again. The atlas is now up to eight layers of a texture array, made one at a time as they are needed. A larger single texture was set aside: 2048 is the only size every phone with WebGL2 is sure to have.
+
+## Shapes sent as numbers
+
+The runtime first turned everything into triangles. A rounded rectangle was then some 1,600 vertices of 80 bytes, and a screen of cards cost more to send than to draw. Rectangles, circles, sprites, letters and the pieces of lines are now one row of 64 bytes each, which the GPU places as a quad; the fragment shader works out from the distance to the outline how much of a pixel the shape covers. The edges are as smooth as the 4 samples made them, or smoother, at every size. Polygons and paths are still cut into triangles.
+
+In 3D, a shape's corners are stored once with a list of which three make each triangle, and what moves is where its copies are. A model's joints follow the same way: the processor works out some matrices, the GPU moves the points.
+
+What is not seen is left out before the GPU hears of it: solids outside the view (unless their shadow may show), sides too small to tell apart, a shadow map in which nothing moved, a frame like the one before. None of it is an option, as it does not change the picture. The one option that does, `max_pixel_ratio`, is off unless the app asks.
+
 ## Clicks where the GPU draws
 
 A click on a 3D scene is tested against the triangles the runtime made to draw it, not against boxes or spheres worked out again in Destrier: what the player sees under the pointer is what is clicked, a model's own shape included, and the same C finds it in a window, in a page and in `app.test()`. The scene is encoded again for the click (images left out), which is cheap next to a frame; a solid without `on_click` still hides what is behind it.

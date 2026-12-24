@@ -2772,3 +2772,14 @@ Build step 5 (the thread pool) needed these.
     - **Tests' `click(target)`** finds a widget by its `label` too.
     - **Left for Maxime:** a theme color for cards, which the issue mentions in passing.
     - **Tests:** `ui_disclosure.dst` in `tests/cases/run`.
+397. **Less work for each frame of an app.** Built on 2026-12-24, nine changes Maxime picked from measured ones, and three options:
+    - **2D shapes** (rectangles, circles, the pieces of lines and curves, sprites, letters) go to the GPU as 64 bytes each instead of triangles, and the shader draws their round edges. Edges differ slightly from before, by less than a pixel.
+    - **The atlas has up to 8 layers.** Images that did not fit in one were unpacked again each frame, and could show another image's pixels.
+    - **Models that move** are moved by the GPU, from where their joints are. Those with morph targets are not.
+    - **Solids out of view are left out**, except from the shadow map when their shadow may show. Shapes are sent with indices.
+    - **What did not change is not done again:** a frame like the one before is not drawn, and a shadow map stays while nothing that casts moves.
+    - **`sides`** is now `Int?`: left out, it depends on how large the solid shows. Decided by Maxime; a number given is always kept, so an app that wants 48 says so.
+    - **`max_pixel_ratio`**, a `Float?`, limits the resolution, and is off by default (decided by Maxime). **`frame_times`** shows the frames a second and the program's time for one.
+    - **Not measured:** a phone, a real graphics card.
+    - **Not done:** a `mesh` is still read point by point each frame.
+    - **Tests:** `more_images_than_one_atlas_holds_keep_their_own_pixels`, `a_solid_out_of_view_still_casts_its_shadow` and `an_app_can_limit_its_resolution_and_show_its_frame_times` in `tests/graphics.rs`, `a_3d_scene_draws_only_what_shows_and_what_changed` in `tests/browser.rs`.
