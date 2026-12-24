@@ -27,6 +27,7 @@
   --shade: rgba(24, 24, 27, 0.45);
   --shadow: 0 12px 40px rgba(24, 24, 27, 0.18);
   --high: 36px;
+  --chip: 28px;
   --text: 14px;
   --field-text: 14px;
 }
@@ -57,6 +58,7 @@
 @media (pointer: coarse), (max-width: 719px) {
   :root {
     --high: 44px;
+    --chip: 44px;
     --field-text: 16px;
   }
 }
@@ -343,7 +345,7 @@ select.adm-input {
   margin-bottom: 4px;
 }
 
-.adm-check {
+.adm-field > .adm-check {
   display: flex;
   align-items: center;
   gap: 10px;
@@ -393,7 +395,7 @@ select.adm-input {
   align-items: center;
   gap: 4px;
   max-width: 100%;
-  min-height: calc(var(--high) - 8px);
+  min-height: var(--chip);
   padding: 0 12px;
   border: 0;
   border-radius: 999px;
@@ -559,6 +561,12 @@ select.adm-input {
   font-variant-numeric: tabular-nums;
 }
 
+.adm-changes a {
+  display: inline-block;
+  padding: 10px 2px;
+  margin: -10px 0;
+}
+
 .adm-changes li {
   display: flex;
   flex-wrap: wrap;
@@ -700,7 +708,9 @@ select.adm-input {
 }
 
 .adm-button.adm-heading {
-  min-height: 36px;
+  min-width: 44px;
+  min-height: var(--high);
+  justify-content: flex-start;
   margin: 0 -8px;
   padding: 0 8px;
   color: inherit;
@@ -814,6 +824,7 @@ select.adm-input {
 }
 
 .adm-footer .adm-row {
+  flex: none;
   margin-left: auto;
   font-variant-numeric: tabular-nums;
 }
@@ -907,6 +918,11 @@ select.adm-input {
   grid-column: auto;
 }
 
+/* A box to tick stands level with the input beside it. */
+.adm-fields > .adm-short:has(> .adm-check) {
+  align-self: end;
+}
+
 .adm-group {
   min-width: 0;
   margin: 22px 0 0;
@@ -961,7 +977,7 @@ select.adm-input {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: calc(var(--high) - 6px);
+  min-height: var(--high);
   min-width: 44px;
   justify-content: center;
   padding: 0 12px;
@@ -1164,6 +1180,11 @@ select.adm-input {
   position: relative;
   top: auto;
   margin-top: 4px;
+}
+
+/* Going into the search box brings the choices under it into sight. */
+:is(.adm-panel, .adm-over) .adm-choices-box .adm-input {
+  scroll-margin-bottom: 300px;
 }
 
 .adm-choices-box p:not(:empty) {
@@ -1499,7 +1520,7 @@ select.adm-input {
     display: block;
   }
 
-  .adm-table td .adm-box {
+  .adm-table td:not(.adm-tick) .adm-box {
     margin: -8px 0;
   }
 

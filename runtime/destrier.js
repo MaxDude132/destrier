@@ -843,7 +843,10 @@ function setAttributes(element, old, attributes, send) {
       }
       element.__destrier[event] = value;
     } else if (PROPERTIES.has(name)) {
-      if (element[name] !== value) element[name] = value;
+      // (An option without a value has its text for one, none yet: a value
+      // of "" would seem set already.)
+      const unset = name === "value" && element.localName === "option" && !(name in old);
+      if (unset || element[name] !== value) element[name] = value;
     } else if (typeof value === "boolean") {
       if (value) element.setAttribute(name, "");
       else element.removeAttribute(name);
