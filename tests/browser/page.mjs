@@ -614,6 +614,10 @@ for (const step of JSON.parse(stepsText)) {
     history.forward();
   }
   await settle(step.wait ?? 20);
+  // Until the page shows a text, however slow the machine is.
+  for (let tries = 0; step.until !== undefined && !shown().includes(step.until) && tries < 1500; tries += 1) {
+    await settle();
+  }
   if (step.link !== undefined || step.back !== undefined || step.forward !== undefined || loaded !== null) {
     const here = entries[entry];
     console.log(loaded !== null ? `load ${loaded}` : `at ${here.pathname}${here.search}${here.hash}`);

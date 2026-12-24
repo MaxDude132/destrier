@@ -3580,7 +3580,7 @@ App(State("new"), view, update).start()
 "#,
     )
     .unwrap();
-    let steps = r#"[{"click": "Count"}, {"click": "Work"}, {"click": "Count"}, {"wait": 1500}, {"click": "Handy"}, {"wait": 100}]"#;
+    let steps = r#"[{"click": "Count"}, {"click": "Work"}, {"click": "Count"}, {"until": ">done 41"}, {"click": "Handy"}, {"until": ">got "}]"#;
     let shown = page(&folder, "busy.dst", steps);
     let all = shown.join("\n");
     assert!(all.contains(">done 41 true 2<"), "{all}");
