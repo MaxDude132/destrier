@@ -262,14 +262,11 @@ print("jump {hits(headers, "/admin/api/search?q=DJ")!}")
 print("choices {hits(headers, "/admin/api/author/choices?search=aN")!}")
 "#;
 
-#[test]
-fn search_ignores_case() {
-    let expected =
-        "djan 1\nDjan 1\nDJANGO 1\néco 1\nÉCO 1\nélan 1\n0% 1\n5_ 0\nx 0\njump 1\nchoices 1\n";
-    let work = work("search-case");
-    // Each server's run starts from an empty database (Postgres: what the
-    // user owns dropped; Redis: emptied).
-    let mut runs = vec![("sqlite", blog(":memory:", SEARCH), None)];
+/// Runs a program (its database on `sqlite(":memory:")`) on each database
+/// server there is, starting from an empty database (Postgres: what the user
+/// owns dropped; Redis: emptied), and checks what it prints.
+fn on_each_server(work: &Path, source: &str, check: impl Fn(&str, &str)) {
+    let mut runs = vec![("sqlite", source.to_string(), None)];
     for (variable, kind) in [
         ("DESTRIER_POSTGRES_URL", "postgres"),
         ("DESTRIER_REDIS_URL", "redis"),
@@ -294,7 +291,7 @@ fn search_ignores_case() {
                  Reset.execute(\"DROP OWNED BY CURRENT_USER\", tables = [])!\n"
             )
         };
-        let source = blog(":memory:", SEARCH)
+        let source = source
             .replace("sqlite(\":memory:\")", &format!("{kind}({url:?})"))
             .replace("from sql import sqlite,", &import);
         runs.push((kind, source, Some(reset)));
@@ -302,19 +299,28 @@ fn search_ignores_case() {
     for (name, source, reset) in runs {
         if let Some(reset) = reset {
             std::fs::write(work.join("reset.dst"), reset).unwrap();
-            let reset = dst(&work, &["run", "reset.dst"]);
+            let reset = dst(work, &["run", "reset.dst"]);
             assert!(reset.status.success(), "{}", text(&reset));
         }
-        std::fs::write(work.join("blog.dst"), source).unwrap();
-        let ran = dst(&work, &["run", "blog.dst"]);
-        let output = text(&ran);
-        assert!(ran.status.success(), "{name}: {output}");
-        assert_eq!(
-            String::from_utf8_lossy(&ran.stdout),
-            expected,
-            "{name}: {output}"
-        );
+        std::fs::write(work.join("program.dst"), source).unwrap();
+        let ran = dst(work, &["run", "program.dst"]);
+        assert!(ran.status.success(), "{name}: {}", text(&ran));
+        check(name, &String::from_utf8_lossy(&ran.stdout));
     }
+}
+
+/// The database servers are emptied by the tests using them: one at a time.
+static SERVERS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn search_ignores_case() {
+    let _alone = SERVERS.lock().unwrap_or_else(|held| held.into_inner());
+    let expected =
+        "djan 1\nDjan 1\nDJANGO 1\néco 1\nÉCO 1\nélan 1\n0% 1\n5_ 0\nx 0\njump 1\nchoices 1\n";
+    let work = work("search-case");
+    on_each_server(&work, &blog(":memory:", SEARCH), |name, output| {
+        assert_eq!(output, expected, "{name}");
+    });
     let _ = std::fs::remove_dir_all(&work);
 }
 
@@ -424,6 +430,31 @@ fn mistakes_in_the_settings_are_reported() {
             blog(":memory:", "").replace("    table Author {", "    table AdminUser {\n        name: String\n    }\n    table Author {"),
             "the admin adds a table `AdminUser` itself",
         ),
+        (
+            blog(":memory:", "").replace(r#"title = "Blog admin""#, r#"history = "yes""#),
+            "`history` is `true` or `false`",
+        ),
+        (
+            blog(":memory:", "").replace(
+                r#"widgets: Map<String, String> = Map("photo" -> "image")"#,
+                r#"related: List<String> = ["Post"]"#,
+            ),
+            "`Post` refers to `Author` more than once",
+        ),
+        (
+            blog(":memory:", "").replace(
+                r#"search: List<String> = ["title", "body"]"#,
+                r#"related: List<String> = ["Author"]"#,
+            ),
+            "no reference to `Post`",
+        ),
+        (
+            blog(":memory:", "").replace(
+                r#"search: List<String> = ["title", "body"]"#,
+                r#"groups: Map<String, List<String>> = Map("A" -> ["day"], "B" -> ["day"])"#,
+            ),
+            "`day` is in two places of `groups`",
+        ),
     ];
     let work = work("mistakes");
     for (index, (program, message)) in cases.iter().enumerate() {
@@ -518,7 +549,7 @@ found? {
 #[test]
 fn the_page_signs_in_lists_and_edits() {
     let work = work("page");
-    let program = r#"from admin import Schema, Table, Column, Views, Message, State, admin_state, admin_view, admin_update
+    let program = r#"from admin import Schema, Table, Column, Views, Message, Panel, State, admin_state, admin_view, admin_update
 from browser import Html, Fetched, Command, Location, location_of, html_text
 from json import Json
 
@@ -535,12 +566,25 @@ fun commands(run: List<Command<Message>>) -> String {
         match command {
             Command.Fetch { method, url, body, headers, done } => "{method} {url} {body}"
             Command.Replace { url } => "replace {url}"
+            Command.Go { url } => "go {url}"
+            Command.Focus { element } => "focus {element}"
             Command.After { milliseconds, message } => "after {milliseconds}"
             Command.Title { text } => "title {text}"
             _ => "other"
         }
     }
     run.map(shown).join(" | ")
+}
+
+fun top(state: State) -> Panel {
+    state.panels.last() ?? Panel("none", -1)
+}
+
+fun shown_panels(state: State) -> String {
+    fun shown(panel: Panel) -> String {
+        "{panel.table} {panel.id}"
+    }
+    state.panels.map(shown).join(", ")
 }
 
 posts = Table("post", "Posts", [
@@ -555,7 +599,7 @@ authors = Table("author", "Authors", [
 ], ["name"], [], true, [])
 first = admin_state(Schema("Blog admin", [posts, authors]), Views(no_cell, no_panel))
 opened = admin_update(first, Message.Opened(location_of("/admin?table=post&search=hel&where_published=true&id=7")))
-print("opened {opened.state.table} {opened.state.search} {opened.state.filters.get("published") ?? ""} {opened.state.opening}")
+print("opened {opened.state.table} {opened.state.search} {opened.state.filters.get("published") ?? ""} {top(opened.state).id}")
 print(commands(opened.run))
 anonymous = admin_update(opened.state, Message.Me(Fetched(401, "")))
 print("signed in: {anonymous.state.who}")
@@ -584,14 +628,16 @@ sorted = admin_update(listed.state, Message.Sort("title"))
 print("sort {sorted.state.sort}")
 reversed = admin_update(sorted.state, Message.Sort("title"))
 print("sort {reversed.state.sort}")
-open = admin_update(listed.state, Message.Open(7))
+open = admin_update(listed.state.with(panels = []), Message.Open(7))
 print(commands(open.run))
-loaded = admin_update(open.state, Message.Loaded(Fetched(200, "\{\"row\": \{\"id\": 7, \"title\": \"Hello\", \"published\": true, \"author_id\": 1}, \"label\": \"Hello\", \"labels\": \{\"author_id\": \"Ann\"}, \"can_edit\": true, \"can_delete\": false}")))
+loaded = admin_update(open.state, Message.Loaded("post", 7, Fetched(200, "\{\"row\": \{\"id\": 7, \"title\": \"Hello\", \"published\": true, \"author_id\": 1}, \"label\": \"Hello\", \"labels\": \{\"author_id\": \"Ann\"}, \"can_edit\": true, \"can_delete\": false}")))
 edited = admin_update(loaded.state, Message.Edit("title", "Hello again"))
 saving = admin_update(edited.state, Message.Save)
 print(commands(saving.run))
-wrong = admin_update(saving.state, Message.Saved(Fetched(422, "[\{\"where\": \"body\", \"field\": \"title\", \"why\": \"is too long\"}]")))
-print("field {wrong.state.panel ? wrong.state.panel.field : ""}: {wrong.state.panel ? wrong.state.panel.problem : ""}")
+wrong = admin_update(saving.state, Message.Saved("post", 7, Fetched(422, "[\{\"where\": \"body\", \"field\": \"title\", \"why\": \"is too long\"}]")))
+print("field title: {top(wrong.state).problems.get("title") ?? ""}")
+blank = admin_update(admin_update(loaded.state, Message.Edit("title", " ")).state, Message.Save)
+print("blank: {top(blank.state).problems.get("title") ?? ""}, {commands(blank.run)}")
 new = admin_update(listed.state, Message.New)
 picked = admin_update(admin_update(new.state, Message.Edit("title", "Fresh")).state, Message.Edit("author_id", "1"))
 print(commands(admin_update(picked.state, Message.Save).run))
@@ -601,9 +647,33 @@ down = admin_update(jump.state, Message.Key("ArrowDown"))
 went = admin_update(down.state, Message.Key("Enter"))
 print("went to {went.state.table}")
 closed = admin_update(open.state, Message.Key("Escape"))
-print("panel closed {closed.state.panel is none}")
+print("panel closed {closed.state.panels.is_empty()} {commands(closed.run)}")
+held = admin_update(edited.state, Message.Key("Escape"))
+print("held: {shown_panels(held.state)}, asks {html_text(admin_view(held.state)).contains("Discard your changes?")}")
+stayed = admin_update(held.state, Message.Stay)
+print("stayed: {top(stayed.state).values.get("title") ?? ""}")
+left = admin_update(held.state, Message.Leave)
+print("left: {left.state.panels.is_empty()} {commands(left.run)}")
+back = admin_update(edited.state, Message.Opened(location_of("/admin?table=post")))
+print("back: {shown_panels(back.state)}, {commands(back.run)}")
+asked = admin_update(edited.state, Message.Delete)
+kept = admin_update(asked.state, Message.Keep)
+print("kept: {top(kept.state).confirming} {top(kept.state).values.get("title") ?? ""}")
+inside = admin_update(loaded.state, Message.OpenIn("author", 1))
+print("inside: {shown_panels(inside.state)}, {commands(inside.run)}")
+linked = admin_update(me.state, Message.Opened(location_of("/admin?table=post&id=7&then=author:1")))
+print("linked: {shown_panels(linked.state)}")
+choosing = admin_update(loaded.state, Message.Choose("form", "author_id"))
+offered = admin_update(choosing.state, Message.Choices("author_id", "", Fetched(200, "[\{\"id\": 1, \"label\": \"Ann\"}, \{\"id\": 2, \"label\": \"Bob\"}]")))
+chosen = admin_update(offered.state, Message.Chosen(2, "Bob"))
+print("chosen: {top(chosen.state).values.get("author_id") ?? ""} {top(chosen.state).labels.get("author_id") ?? ""}")
 ticked = admin_update(listed.state, Message.Toggle(7, true))
 print(commands(admin_update(ticked.state, Message.Act("publish")).run))
+all = admin_update(ticked.state, Message.PickAll)
+print(commands(all.run))
+sure = admin_update(ticked.state, Message.DeletePicked(true))
+print("sure: {html_text(admin_view(sure.state)).contains("Delete 1 row?")}")
+print(commands(admin_update(sure.state, Message.ConfirmDeletePicked).run))
 "#;
     std::fs::write(work.join("page.dst"), program).unwrap();
     let ran = dst_web_layer(&work, &["run", "page.dst"]);
@@ -617,22 +687,34 @@ true
 POST /admin/api/sign-in {\"name\":\"max\",\"password\":\"secret\"}
 problem: wrong name or password
 who: max
-GET /admin/api/post?search=hel&sort=&page=1&where_published=true  | replace /admin?table=post&search=hel&where_published=true | GET /admin/api/author/choices  | GET /admin/api/post/7  | replace /admin?table=post&search=hel&where_published=true&id=7 | GET /admin/api/author/choices
+GET /admin/api/post?search=hel&sort=&page=1&where_published=true  | title Posts · Blog admin | GET /admin/api/post/7  | focus adm-panel
 listed true true true
 stale ignored true
 after 200
 late search:
-GET /admin/api/post?search=wor&sort=&page=1&where_published=true  | replace /admin?table=post&search=wor&where_published=true
+GET /admin/api/post?search=wor&sort=&page=1&where_published=true  | replace /admin?table=post&search=wor&where_published=true&id=7
 sort title
 sort -title
-GET /admin/api/post/7  | replace /admin?table=post&search=hel&where_published=true&id=7 | GET /admin/api/author/choices
+GET /admin/api/post/7  | focus adm-panel | go /admin?table=post&search=hel&where_published=true&id=7
 PUT /admin/api/post/7 {\"title\":\"Hello again\",\"published\":true,\"author_id\":1}
 field title: title: is too long
+blank: Title is required, focus adm-f-title
 POST /admin/api/post {\"title\":\"Fresh\",\"published\":false,\"author_id\":1}
 jump open true
 went to author
-panel closed true
+panel closed true focus adm-row-7 | go /admin?table=post&search=hel&where_published=true
+held: post 7, asks true
+stayed: Hello again
+left: true focus adm-row-7 | go /admin?table=post&search=hel&where_published=true
+back: post 7, go /admin?table=post&search=hel&where_published=true&id=7
+kept: false Hello again
+inside: post 7, author 1, GET /admin/api/author/1  | focus adm-panel | go /admin?table=post&search=hel&where_published=true&id=7&then=author:1
+linked: post 7, author 1
+chosen: 2 Bob
 POST /admin/api/post/actions/publish {\"ids\":[7]}
+GET /admin/api/post/ids?search=hel&where_published=true
+sure: true
+POST /admin/api/post/delete {\"ids\":[7]}
 ";
     let output: String = output
         .lines()
@@ -693,11 +775,20 @@ fn the_page_is_served_at_admin() {
     let script = get("/admin/destrier.js");
     let program = get("/admin/admin.wasm");
     let api = get("/admin/api/post");
+    let styles = page
+        .split("href=\"")
+        .find(|part| part.starts_with("/admin/admin.css"))
+        .and_then(|part| part.split('"').next())
+        .map(get)
+        .unwrap_or_default();
     let _ = child.kill();
     let _ = child.wait();
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
     assert!(page.contains("<title>Blog admin</title>"), "{page}");
-    assert!(page.contains("@tailwindcss/browser"), "{page}");
+    // Nothing of the page comes from elsewhere: its styles are its own.
+    assert!(!page.contains("https://"), "{page}");
+    assert!(styles.starts_with("HTTP/1.1 200"), "{styles}");
+    assert!(styles.contains(".adm-"), "{styles}");
     assert!(page.contains("/admin/admin.wasm"), "{page}");
     assert!(script.starts_with("HTTP/1.1 200"), "{script}");
     assert!(
@@ -770,11 +861,11 @@ fn translated_columns_take_a_value_per_language() {
     let output = text(&ran);
     assert!(ran.status.success(), "{output}");
     let expected = [
-        r#"201 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Nouvelles"},"summary":{"en":null}},"label":"news","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}"#,
-        r#"200 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Infos"},"summary":{"en":"All of it"}},"label":"news","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}"#,
+        r#"201 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Nouvelles"},"summary":{"en":null}},"label":"News","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}"#,
+        r#"200 {"row":{"id":2,"slug":"news","title":{"en":"News","fr":"Infos"},"summary":{"en":"All of it"}},"label":"News","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}"#,
         r#"400 {"message":"a post needs its title in en","field":"","code":400}"#,
-        r#"{"rows":[{"row":{"id":1,"slug":"hello","title":{"en":"Hello","fr":"Bonjour"},"summary":{"en":null}},"label":"hello","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}],"total":1,"page":1,"pages":1,"can_add":true}"#,
-        r#"[{"id":2,"label":"news"}]"#,
+        r#"{"rows":[{"row":{"id":1,"slug":"hello","title":{"en":"Hello","fr":"Bonjour"},"summary":{"en":null}},"label":"Hello","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}],"total":1,"page":1,"pages":1,"can_add":true}"#,
+        r#"[{"id":2,"label":"News"}]"#,
     ];
     let lines: Vec<&str> = output.lines().collect();
     assert_eq!(lines, expected, "{output}");
@@ -813,6 +904,125 @@ missing = app.test(Request.post("/admin/api/post", "\{\"slug\": \"x\", \"title\"
 print("{missing.status} {missing.text()!}")
 print(app.test(Request.get("/admin/api/post?search=Hel&sort=-title").with(headers = headers)).text()!)
 print(app.test(Request.get("/admin/api/post/choices?search=New").with(headers = headers)).text()!)
+"#;
+
+/// `history`, `related` and `groups`, and what acts on many rows: the CSV,
+/// the ids, the bulk delete. Rows a `can_view` hides are left out of the
+/// totals, the pages, the CSV and the home page.
+#[test]
+fn many_rows_history_and_the_home_page() {
+    let _alone = SERVERS.lock().unwrap_or_else(|held| held.into_inner());
+    let work = work("many");
+    let expected = r#"GET /note 200 {"rows":[{"row":{"id":8,"slug":"sum","title":"=1+1, \"two\"","secret":false,"book_id":1},"label":"=1+1, \"two\"","labels":{"book_id":"Blue"},"can_edit":true,"can_delete":true,"many":{},"computed":{}},{"row":{"id":7,"slug":"keep","title":"Keep","secret":false,"book_id":1},"label":"Keep","labels":{"book_id":"Blue"},"can_edit":true,"can_delete":false,"many":{},"computed":{}}],"total":5,"page":1,"pages":3,"can_add":true}
+GET /note?page=3 200 {"rows":[{"row":{"id":1,"slug":"n1","title":"Note 1","secret":false,"book_id":1},"label":"Note 1","labels":{"book_id":"Blue"},"can_edit":true,"can_delete":true,"many":{},"computed":{}}],"total":5,"page":3,"pages":3,"can_add":true}
+GET /note/ids 200 {"ids":[8,7,5,3,1]}
+GET /note/ids?search=Note 200 {"ids":[5,3,1]}
+GET /note/export?sort=id 200 id,Slug,Title,Secret,Book id,Book
+1,n1,Note 1,false,1,Blue
+3,n3,Note 3,false,1,Blue
+5,n5,Note 5,false,1,Blue
+7,keep,Keep,false,1,Blue
+8,sum,"'=1+1, ""two""",false,1,Blue
+
+GET /note/export?ids=1,2,3 404 {"message":"no Note 2","field":"","code":404}
+GET /-/home 200 {"tables":[{"table":"book","total":1,"can_add":true},{"table":"note","total":5,"can_add":true}],"changes":[]}
+POST /note 422 {"message":"Title is required","field":"title","code":422}
+PUT /book/1 200 {"row":{"id":1,"name":"Red"},"label":"Red","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}
+PUT /book/1 200 {"row":{"id":1,"name":"Red"},"label":"Red","labels":{},"can_edit":true,"can_delete":true,"many":{},"computed":{}}
+DELETE /book/1 400 {"message":"other rows still refer to this one: change or delete them first","field":"","code":400}
+POST /note/delete 403 {"message":"you may not delete Keep","field":"","code":403}
+GET /note 200 {"rows":[{"row":{"id":8,"slug":"sum","title":"=1+1, \"two\"","secret":false,"book_id":1},"label":"=1+1, \"two\"","labels":{"book_id":"Red"},"can_edit":true,"can_delete":true,"many":{},"computed":{}},{"row":{"id":7,"slug":"keep","title":"Keep","secret":false,"book_id":1},"label":"Keep","labels":{"book_id":"Red"},"can_edit":true,"can_delete":false,"many":{},"computed":{}}],"total":5,"page":1,"pages":3,"can_add":true}
+POST /note/delete 200 {"deleted":2}
+GET /note 200 {"rows":[{"row":{"id":8,"slug":"sum","title":"=1+1, \"two\"","secret":false,"book_id":1},"label":"=1+1, \"two\"","labels":{"book_id":"Red"},"can_edit":true,"can_delete":true,"many":{},"computed":{}},{"row":{"id":7,"slug":"keep","title":"Keep","secret":false,"book_id":1},"label":"Keep","labels":{"book_id":"Red"},"can_edit":true,"can_delete":false,"many":{},"computed":{}}],"total":3,"page":1,"pages":2,"can_add":true}
+max changed book 1 Red Name
+max deleted note 1 Note 1 
+max deleted note 3 Note 3 
+"#;
+    on_each_server(&work, NOTES, |name, output| {
+        // The CSV says it is UTF-8, for spreadsheets.
+        assert_eq!(output.matches('\u{feff}').count(), 1, "{name}: {output}");
+        let output = output.replace(['\u{feff}', '\r'], "");
+        assert_eq!(output, expected, "{name}");
+    });
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+const NOTES: &str = r#"from sql import sqlite, SqlError
+from server import Server, sessions
+from http import Request
+from security import hash_password
+from time import now
+from admin import Admin, Administrator
+
+database Notes on sqlite(":memory:") {
+    table Book {
+        name: String
+    }
+    table Note {
+        slug: String
+        title: String
+        secret: Bool = false
+        book: Book
+    }
+}
+
+admin = Admin(Notes, per_page = 2, history = true)
+app = Server(admin = admin, middleware = [sessions("0123456789012345678901234567890123456789")])
+
+@admin.table(Book)
+class BookAdmin {
+    related: List<String> = ["Note.book"]
+}
+
+@admin.table(Note)
+class NoteAdmin {
+    groups: Map<String, List<String>> = Map("Address" -> ["slug"])
+
+    fun can_view(by: Administrator, note: Note) -> Bool {
+        !note.secret
+    }
+
+    fun can_delete(by: Administrator, note: Note) -> Bool {
+        note.title != "Keep"
+    }
+}
+
+atomic {
+    book = Book.create(name = "Blue")!
+    for i in 1..=6 {
+        Note.create(slug = "n{i}", title = "Note {i}", secret = i % 2 == 0, book_id = book.id)!
+    }
+    Note.create(slug = "keep", title = "Keep", book_id = book.id)!
+    Note.create(slug = "sum", title = "=1+1, \"two\"", book_id = book.id)!
+    AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())!
+}
+signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
+cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
+headers = Map("cookie" -> cookie, "content-type" -> "application/json")
+
+fun ask(method: String, url: String, headers: Map<String, String>, body: String = "") -> () ! TextError {
+    answer = app.test(Request(method, "/admin/api{url}", headers, body.to_bytes()))
+    print("{method} {url} {answer.status} {answer.text()!}")
+}
+
+ask("GET", "/note", headers)!
+ask("GET", "/note?page=3", headers)!
+ask("GET", "/note/ids", headers)!
+ask("GET", "/note/ids?search=Note", headers)!
+ask("GET", "/note/export?sort=id", headers)!
+ask("GET", "/note/export?ids=1,2,3", headers)!
+ask("GET", "/-/home", headers)!
+ask("POST", "/note", headers, "\{\"slug\": \"x\", \"title\": \"  \", \"book_id\": 1}")!
+ask("PUT", "/book/1", headers, "\{\"name\": \"Red\"}")!
+ask("PUT", "/book/1", headers, "\{\"name\": \"Red\"}")!
+ask("DELETE", "/book/1", headers)!
+ask("POST", "/note/delete", headers, "\{\"ids\": [1, 7]}")!
+ask("GET", "/note", headers)!
+ask("POST", "/note/delete", headers, "\{\"ids\": [1, 3]}")!
+ask("GET", "/note", headers)!
+for change in AdminChange.all()! {
+    print("{change.who} {change.done} {change.table_name} {change.row_id} {change.label} {change.fields}")
+}
 "#;
 
 /// A schema in its own file, an admin program and a seed script without
@@ -877,7 +1087,58 @@ fn migrations_make_the_admins_accounts_table() {
     assert_eq!(text(&seeded).trim(), "1", "{}", text(&seeded));
     let served = dst(&work, &["run", "app.dst"]);
     assert_eq!(text(&served).trim(), "1", "{}", text(&served));
+    // The history, turned on later, is a migration of its own.
+    turn_on_history(&work);
+    let made = dst(&work, &["migrations", "make", "app.dst"]);
+    assert!(made.status.success(), "{}", text(&made));
+    let second = std::fs::read_dir(work.join("migrations/Blog"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("0002")
+        })
+        .unwrap();
+    let second = std::fs::read_to_string(second).unwrap();
+    assert!(second.contains("AdminChange"), "{second}");
+    assert!(!second.contains("AdminUser"), "{second}");
+    add_max(&work);
+    let seeded = dst(&work, &["run", "seed.dst"]);
+    assert_eq!(text(&seeded).trim(), "2", "{}", text(&seeded));
+    let served = dst(&work, &["run", "app.dst"]);
+    assert_eq!(text(&served).trim(), HISTORY_ON, "{}", text(&served));
 }
+
+/// Makes the admin of `app.dst` keep its history, and add a row.
+fn turn_on_history(work: &Path) {
+    let app = std::fs::read_to_string(work.join("app.dst")).unwrap();
+    let app = app.replace("Admin(Blog)", "Admin(Blog, history = true)") + WITH_HISTORY;
+    std::fs::write(work.join("app.dst"), app).unwrap();
+}
+
+/// Adds the account `WITH_HISTORY` signs in with.
+fn add_max(work: &Path) {
+    let added = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["admin", "user", "add", "app.dst", "max"])
+        .env("DESTRIER_ADMIN_PASSWORD", "a long secret")
+        .current_dir(work)
+        .output()
+        .expect("dst runs");
+    assert!(added.status.success(), "{}", text(&added));
+}
+
+const WITH_HISTORY: &str = r#"signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
+cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
+headers = Map("cookie" -> cookie, "content-type" -> "application/json")
+made = app.test(Request.post("/admin/api/post", "\{\"title\": \"New\"}").with(headers = headers))
+print(made.status)
+home = app.test(Request.get("/admin/api/-/home").with(headers = headers)).text()!
+print(home.contains("\"done\":\"added\""))
+"#;
+
+const HISTORY_ON: &str = "2\n201\ntrue";
 
 #[test]
 fn a_database_made_without_the_admin_gets_its_accounts_table() {
@@ -890,6 +1151,11 @@ fn a_database_made_without_the_admin_gets_its_accounts_table() {
     // And the seed script still accepts the database, now with the table.
     let seeded = dst(&work, &["run", "seed.dst"]);
     assert_eq!(text(&seeded).trim(), "2", "{}", text(&seeded));
+    // The history, turned on later, gets its table too.
+    turn_on_history(&work);
+    add_max(&work);
+    let served = dst(&work, &["run", "app.dst"]);
+    assert_eq!(text(&served).trim(), HISTORY_ON, "{}", text(&served));
 }
 
 #[test]
@@ -999,7 +1265,7 @@ line("free", app.test(Request("PUT", "/admin/api/item/2", headers, "\{\"name\": 
 #[test]
 fn the_page_edits_in_the_list_and_fills_slugs() {
     let work = work("page-list");
-    let program = r#"from admin import Schema, Table, Column, Views, Message, admin_state, admin_view, admin_update
+    let program = r#"from admin import Schema, Table, Column, Views, Message, State, admin_state, admin_view, admin_update
 from browser import Html, Fetched, Command, location_of, html_text
 from json import Json
 
@@ -1021,6 +1287,11 @@ fun commands(run: List<Command<Message>>) -> String {
     run.map(shown).join(" | ")
 }
 
+fun slug(state: State) -> String {
+    panel = state.panels.last() ?? return "no panel"
+    panel.values.get("slug") ?? ""
+}
+
 items = Table("item", "Items", [
     Column("id", "Id", "int", false, true, "text", true, false),
     Column("name", "Name", "string", false, false, "text", false, false),
@@ -1039,10 +1310,10 @@ ticked = admin_update(listed.state, Message.ListEdit(3, "featured", "true"))
 print(commands(ticked.run))
 new = admin_update(listed.state, Message.New)
 named = admin_update(new.state, Message.Edit("name", "Thé Vert"))
-print("slug {named.state.panel ? named.state.panel.values.get("slug") ?? "" : ""}")
+print("slug {slug(named.state)}")
 own = admin_update(named.state, Message.Edit("slug", "mine"))
 renamed = admin_update(own.state, Message.Edit("name", "Thé noir"))
-print("kept {renamed.state.panel ? renamed.state.panel.values.get("slug") ?? "" : ""}")
+print("kept {slug(renamed.state)}")
 "#;
     std::fs::write(work.join("page.dst"), program).unwrap();
     let ran = dst_web_layer(&work, &["run", "page.dst"]);
@@ -1090,7 +1361,8 @@ opened = admin_update(first, Message.Opened(location_of("/admin?table=category")
 new = admin_update(opened.state, Message.New)
 
 fun shown(state: admin.State) -> String {
-    values = state.panel ? state.panel.values : Map()
+    panel = state.panels.last() ?? return "no panel"
+    values = panel.values
     fun value(key: String) -> String {
         "{key}={values.get(key) ?? ""}"
     }

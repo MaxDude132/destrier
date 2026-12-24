@@ -36,30 +36,29 @@ from browser import Html,
     Command,
     element,
     text,
+    unsafe_html,
+    attribute,
     classes,
-    attribute
-from browser import on_click,
-    on_input,
-    on_change,
-    on_check,
-    on_submit,
-    on_key,
-    prevent_keys,
-    autofocus
-from browser import value,
+    id,
+    role,
+    aria,
+    data,
+    tab_index,
+    label_for,
+    value,
     placeholder,
     kind,
     checked,
     disabled,
     href,
-    fetch,
-    upload,
-    after,
-    replace,
-    title
-from browser import unsafe_html
+    autofocus,
+    autocomplete
+from browser import on_click, on_input, on_change, on_check, on_submit, on_key, prevent_keys
+from browser import fetch, upload, focus, after, go, replace, title
 from json import Json, parse
 from i18n import slugify
+from csv import to_csv
+from time import Zone, Instant, DateTime
 
 // The settings of an admin: `Admin(Blog, title = "Blog admin")`, with the
 // database first. They are read when the program is built, so each is
@@ -69,6 +68,8 @@ class Admin {
     title: String = "Admin"
     // Rows on one page of a list.
     per_page: Int = 50
+    // Records who changed what, in an `AdminChange` table.
+    history: Bool = false
 }
 
 // Who is signed in to the admin, as the `can_...` methods of a table's
@@ -76,6 +77,32 @@ class Admin {
 class Administrator {
     id: Int
     name: String
+}
+
+// Rows of cells as a CSV file, marked as UTF-8 for spreadsheets that would
+// guess wrong and spoil its accents.
+fun spreadsheet(lines: List<List<String>>) -> String {
+    "﻿" + to_csv(lines)
+}
+
+// A text as a cell of a spreadsheet: one a spreadsheet would run as a
+// formula (`=...`, `@...`, `+...`) is given a quote in front, unless it is
+// a number or a phone number.
+fun spreadsheet_cell(text: String) -> String {
+    first = text.characters().first() ?? return text
+    fun plain(character: String) -> Bool {
+        "0123456789 ().,-/".contains(character)
+    }
+    rest = text.slice(1, text.length())
+    match first {
+        "=" => "'" + text
+        "@" => "'" + text
+        "\t" => "'" + text
+        "\r" => "'" + text
+        "+" => if rest.characters().all(plain) { text } else { "'" + text }
+        "-" => if rest.characters().all(plain) { text } else { "'" + text }
+        _ => text
+    }
 }
 
 // ----- The page ----------------------------------------------------------------
@@ -88,8 +115,8 @@ class Administrator {
 class Column {
     field: String
     label: String
-    // `int`, `float`, `string`, `bool`, `date`, `instant`, `enum` or
-    // `reference`.
+    // `int`, `float`, `string`, `bool`, `date`, `instant`, `enum`,
+    // `reference`, `many`, `translated`, `computed` or `vector`.
     kind: String
     optional: Bool
     // The server fills it in when the form leaves it empty.
@@ -109,6 +136,19 @@ class Column {
     slug_from: String = ""
 }
 
+// A part of a table's form, under a title (`groups`).
+class Group {
+    title: String
+    fields: List<String>
+}
+
+// Rows of another table shown in a row's panel (`related`): the table's
+// slug, and its reference to this one.
+class Related {
+    table: String
+    field: String
+}
+
 // A table as the page shows it.
 class Table {
     slug: String
@@ -123,11 +163,15 @@ class Table {
     panel: Bool = false
     // The fields changed from the list itself (`editable`).
     editable: List<String> = []
+    groups: List<Group> = []
+    related: List<Related> = []
 }
 
 class Schema {
     title: String
     tables: List<Table>
+    // The admin records its changes (`history = true`).
+    history: Bool = false
 }
 
 // The table's own views, written by the compiler from the `view_...`
@@ -137,6 +181,8 @@ class Views {
     panel: (String, Json) -> Html<Message>?
     // The stylesheet of the widgets they give (`ui`'s `web_base_css()`).
     style: String = ""
+    // What a Markdown text looks like, when a column is edited as Markdown.
+    preview: ((String) -> Html<Message>)? = none
 }
 
 // A row as the API gives it.
@@ -173,21 +219,73 @@ class Hit {
     label: String
 }
 
+// How many rows a table has, on the home page.
+class Count {
+    table: String
+    total: Int
+    can_add: Bool
+}
+
+// A change made through the admin (`history = true`).
+class Change {
+    at: String
+    who: String
+    table: String
+    row: Int
+    label: String
+    // `added`, `changed`, `deleted`, or an action's name.
+    done: String
+    fields: String
+}
+
+class Home {
+    tables: List<Count>
+    changes: List<Change>
+}
+
 // The side panel: a row being looked at or changed (`id` 0: a new one).
 class Panel {
+    table: String
     id: Int
-    // The form's texts, by field.
-    values: Map<String, String>
+    // The form's texts, by field, and what they were before any change.
+    values: Map<String, String> = Map()
+    original: Map<String, String> = Map()
     row: Row? = none
+    // What is wrong with the row, and with each field.
     problem: String = ""
-    // The field the problem is about.
-    field: String = ""
+    problems: Map<String, String> = Map()
     saving: Bool = false
-    // A reference field's choices, and the text searching them.
-    choices: Map<String, List<Choice>> = Map()
-    searching: Map<String, String> = Map()
     // Asked before a delete.
     confirming: Bool = false
+    // The names of the rows its references hold, by field.
+    labels: Map<String, String> = Map()
+    // The language shown of its translated columns; empty for the default.
+    language: String = ""
+    // The Markdown fields shown as they will look.
+    previews: List<String> = []
+    // The files on their way, by field: how much has gone, in percent.
+    uploads: Map<String, Int> = Map()
+    // The rows of other tables referring to it, by `table:field`.
+    related: Map<String, Listing> = Map()
+    // Its history, once asked for.
+    changes: List<Change>? = none
+    // For a new row opened from the panel below: the reference to that
+    // panel's row (`fills` false), or that panel's field this row is for.
+    field: String = ""
+    fills: Bool = false
+}
+
+// The open list of rows to choose from, for a reference: of the form
+// (`place` is "form") or of a filter ("filter").
+class Picker {
+    place: String
+    field: String
+    // The table chosen from.
+    table: String
+    text: String = ""
+    choices: List<Choice>? = none
+    // The one the arrows are on; -1 for none.
+    at: Int = -1
 }
 
 // The jump box (Ctrl+K): any table, or a row of any table.
@@ -200,6 +298,8 @@ class Palette {
 class State {
     schema: Schema
     views: Views
+    // The zone times are shown and written in: the browser's.
+    zone: Zone = Zone.utc()
     // Who is signed in; empty until the server says.
     who: String = ""
     // Whether the server said who is signed in, or that nobody is.
@@ -207,27 +307,43 @@ class State {
     name: String = ""
     password: String = ""
     problem: String = ""
-    // The table shown, by slug.
+    // The table shown, by slug; empty for the home page.
     table: String = ""
+    // The search box's text, and the text searched.
+    typed: String = ""
     search: String = ""
     sort: String = ""
     page: Int = 1
     filters: Map<String, String> = Map()
-    // Choices for the reference filters, by field.
-    filter_choices: Map<String, List<Choice>> = Map()
+    // The names of the rows the filters hold, by `field:id`.
+    filter_names: Map<String, String> = Map()
     listing: Listing? = none
+    home: Home? = none
     loading: Bool = false
     picked: List<Int> = []
-    panel: Panel? = none
+    // The rows open beside the list: the first from the list, each other
+    // from the one before it. The last one is shown.
+    panels: List<Panel> = []
+    picker: Picker? = none
     palette: Palette? = none
+    // The tables' menu, and the filters, where they do not fit beside the
+    // list.
+    menu: Bool = false
+    filtering: Bool = false
+    // Asked before the picked rows are deleted.
+    deleting: Bool = false
+    // Where the page was going when unsaved changes held it back (at most
+    // one), or that it was signing out.
+    leaving: List<State> = []
+    signing_out: Bool = false
     notice: String = ""
-    // The row to open once signed in, from the URL.
-    opening: Int = 0
+    // The notice says that something went wrong.
+    failed: Bool = false
 }
 
 // What the admin page does in answer to a click, a key or an answer from
-// the server. A table's `view_...` methods give `Html<Message>`, so their
-// HTML may send these too (`on_click(Message.Open(id))`).
+// the server. A table's `view_...` methods give `Ui<Message>`, so their
+// widgets may send these too (`on_click = Message.Open(id)`).
 enum Message {
     Nothing
     Opened { at: Location }
@@ -238,93 +354,503 @@ enum Message {
     SignedIn { reply: Fetched }
     SignOut
     SignedOut { reply: Fetched }
+    Homed { reply: Fetched }
+    // The list: a table, its search, order, filters and pages.
     Pick { table: String }
     Search { text: String }
     SearchNow { text: String }
     Sort { field: String }
+    SortBy { text: String }
     Filter { field: String, text: String }
-    FilterChoices { field: String, reply: Fetched }
+    FilterNamed { field: String, id: String, reply: Fetched }
+    ClearFilters
     Page { number: Int }
     Listed { reply: Fetched, asked: String }
+    // A row's panel.
     Open { id: Int }
+    OpenIn { table: String, id: Int }
     New
+    NewIn { table: String, field: String }
     Close
-    Loaded { reply: Fetched }
+    Loaded { table: String, id: Int, reply: Fetched }
     Edit { field: String, text: String }
     Tick { field: String, on: Bool }
+    Language { code: String }
+    Preview { field: String, on: Bool }
     Upload { field: String }
-    Uploaded { field: String, reply: Fetched }
-    FindChoice { field: String, text: String }
-    Choices { field: String, reply: Fetched }
+    Uploading { table: String, id: Int, field: String, percent: Int }
+    Uploaded { table: String, id: Int, field: String, reply: Fetched }
     Save
-    Saved { reply: Fetched }
+    Saved { table: String, id: Int, reply: Fetched }
+    Delete
+    Keep
+    ConfirmDelete
+    Deleted { table: String, id: Int, reply: Fetched }
+    RelatedFound { table: String, id: Int, key: String, reply: Fetched }
+    ShowRelated { table: String, field: String, id: Int }
+    ShowChanges
+    ChangesFound { table: String, id: Int, reply: Fetched }
+    // Choosing a row, for a reference.
+    Choose { place: String, field: String }
+    ChooseType { text: String }
+    ChooseNow { text: String }
+    Choices { field: String, asked: String, reply: Fetched }
+    Chosen { id: Int, label: String }
+    ChooseClose
+    // Changes made from the list, and to the rows picked in it.
     ListEdit { id: Int, field: String, text: String }
     ListSaved { reply: Fetched }
-    Delete
-    ConfirmDelete
-    Deleted { reply: Fetched }
     Toggle { id: Int, on: Bool }
     ToggleAll { on: Bool }
+    ClearPicked
+    PickAll
+    AllPicked { asked: String, reply: Fetched }
     Act { action: String }
     Acted { reply: Fetched }
+    DeletePicked { on: Bool }
+    ConfirmDeletePicked
+    PickedDeleted { reply: Fetched }
+    // Unsaved changes: dropped, or kept.
+    Leave
+    Stay
     Key { key: String }
+    Menu { on: Bool }
+    Filtering { on: Bool }
     Jump
+    JumpClose
     JumpType { text: String }
     JumpFound { reply: Fetched, asked: String }
     JumpTo { table: String, id: Int }
-    Dismiss
+    Dismiss { text: String }
 }
 
 // Starts the admin's page: called by the code the compiler writes.
-fun admin_state(schema: Schema, views: Views) -> State {
-    State(schema, views)
+fun admin_state(schema: Schema, views: Views, zone: Zone = Zone.utc()) -> State {
+    State(schema, views, zone)
+}
+
+// ----- Moving around ---------------------------------------------------------------
+//
+// The page's address says what is shown: the table, its search, filters,
+// order and page, and the rows open beside it. Opening a table or a row
+// adds to the browser's history, so that Back closes it; searching,
+// sorting and filtering do not.
+
+// Goes where `target` says, unless changes would be lost: it asks first.
+fun travel(state: State, target: State, adding: Bool) -> Step<State, Message> {
+    url = page_url(target)
+    if url == page_url(state) {
+        return Step(at_rest(state))
+    }
+    if loses(state, target) {
+        return Step(at_rest(state).with(leaving = [target]))
+    }
+    more(arrive(state, target), [if adding { go(url) } else { replace(url) }])
+}
+
+// The state with what lies over the page closed.
+fun at_rest(state: State) -> State {
+    state.with(
+        menu = false,
+        filtering = false,
+        palette = none,
+        picker = none,
+        leaving = [],
+        signing_out = false,
+        deleting = false,
+    )
+}
+
+fun same_panel(one: Panel, other: Panel) -> Bool {
+    one.table == other.table && one.id == other.id && one.field == other.field
+}
+
+// Whether the form was changed since it was opened or saved.
+fun unsaved(panel: Panel) -> Bool {
+    fun changed(each: Pair<String, String>) -> Bool {
+        each.second != panel.original.get(each.first) ?? ""
+    }
+    panel.values.entries().any(changed)
+}
+
+// Whether going to `target` closes a form with unsaved changes.
+fun loses(state: State, target: State) -> Bool {
+    fun lost(panel: Panel) -> Bool {
+        fun same(other: Panel) -> Bool {
+            same_panel(panel, other)
+        }
+        unsaved(panel) && !target.panels.any(same)
+    }
+    state.panels.any(lost)
+}
+
+// `target` shown after `before`: with the commands reading what it shows
+// and `before` did not.
+fun arrive(before: State, target: State) -> Step<State, Message> {
+    rested = at_rest(target)
+    same_table = before.table == target.table
+    same_rows = same_table && before.search == target.search && before.filters == target.filters
+    shown = rested.with(
+        listing = if same_table { target.listing } else { none },
+        picked = if same_rows { target.picked } else { [] },
+    )
+    first = if target.table.is_empty() {
+        Step(shown, [fetch("/admin/api/-/home", Message.Homed)])
+    } else if same_table && list_url(before) == list_url(target) && !(shown.listing is none) {
+        Step(shown)
+    } else {
+        listed(shown)
+    }
+    fun is_new(panel: Panel) -> Bool {
+        fun same(other: Panel) -> Bool {
+            same_panel(panel, other)
+        }
+        panel.id != 0 && panel.row is none && !before.panels.any(same)
+    }
+    fun loads(panel: Panel) -> List<Command<Message>> {
+        panel_fetches(target, panel)
+    }
+    opened = target.panels.filter(is_new).flat_map(loads)
+    named: List<Command<Message>> = if same_table {
+        []
+    } else {
+        [title(page_title(target))]
+    }
+    more(first, named + opened + name_fetches(target) + focus_move(before, target))
+}
+
+fun page_title(state: State) -> String {
+    table = state.schema.tables.find(slug_is(state.table))
+    table ? "{table.label} · {state.schema.title}" : state.schema.title
+}
+
+// A row opened: the row itself, and the rows referring to it.
+fun panel_fetches(state: State, panel: Panel) -> List<Command<Message>> {
+    fun done(reply: Fetched) -> Message {
+        Message.Loaded(panel.table, panel.id, reply)
+    }
+    row: List<Command<Message>> = [fetch("/admin/api/{panel.table}/{panel.id}", done)]
+    row + related_fetches(state, panel.table, panel.id)
+}
+
+fun related_fetches(state: State, table: String, id: Int) -> List<Command<Message>> {
+    fun rows(each: Related) -> Command<Message> {
+        fun done(reply: Fetched) -> Message {
+            Message.RelatedFound(table, id, related_key(each), reply)
+        }
+        fetch("/admin/api/{each.table}?where_{each.field}={id}", done)
+    }
+    table_of(state, table).related.map(rows)
+}
+
+fun related_key(related: Related) -> String {
+    "{related.table}:{related.field}"
+}
+
+// The names of the rows the filters hold, when only the address told their
+// ids.
+fun name_fetches(state: State) -> List<Command<Message>> {
+    table = current(state)
+    fun named(each: Pair<String, String>) -> Command<Message>? {
+        column = table.columns.find(field_is(each.first)) ?? return none
+        if column.kind != "reference" ||
+            each.second.to_int() is none ||
+            state.filter_names.contains_key("{each.first}:{each.second}") {
+            return none
+        }
+        fun done(reply: Fetched) -> Message {
+            Message.FilterNamed(each.first, each.second, reply)
+        }
+        fetch("/admin/api/{column.reference}/{each.second}", done)
+    }
+    state.filters.entries().map(named).present()
+}
+
+// The keyboard goes into a panel that opens, and back to its row in the
+// list when it closes.
+fun focus_move(before: State, target: State) -> List<Command<Message>> {
+    old = before.panels.last()
+    new = target.panels.last()
+    match new {
+        none => match before.panels.first() {
+            none => []
+            closed => [focus("adm-row-{closed.id}")]
+        }
+        opened => {
+            if old ? same_panel(old, opened) : false {
+                []
+            } else if opened.id == 0 {
+                [focus(first_field(table_of(target, opened.table), opened))]
+            } else {
+                [focus("adm-panel")]
+            }
+        }
+    }
+}
+
+// The id of the first input of a form.
+fun first_field(table: Table, panel: Panel) -> String {
+    fun typed(column: Column) -> Bool {
+        shown_in_form(column) && !column.read_only && column.field != panel.field
+    }
+    fields = ordered(table).filter(typed)
+    match fields.first() {
+        none => "adm-panel"
+        column => field_id(column.field)
+    }
+}
+
+fun field_id(field: String) -> String {
+    "adm-f-{field.replace(":", "-")}"
+}
+
+// The state the page's address asks for: the panels it names that are open
+// already stay as they are.
+fun placed(state: State, at: Location) -> State {
+    fun query(name: String) -> String {
+        at.query.get(name) ?? ""
+    }
+    wanted = query("table")
+    if !state.schema.tables.any(slug_is(wanted)) {
+        return elsewhere(state, "")
+    }
+    fun filter_of(found: Map<String, String>, each: Pair<String, String>) -> Map<String, String> {
+        if each.first.starts_with("where_") && !each.second.is_empty() {
+            found.with(each.first.slice(6, each.first.length()), each.second)
+        } else {
+            found
+        }
+    }
+    empty: Map<String, String> = Map()
+    first = query("id")
+    tokens: List<String> = if first.is_empty() {
+        []
+    } else {
+        ["{wanted}:{first}"] + query("then").split(",")
+    }
+    fun opened(below: List<Panel>, token: String) -> List<Panel> {
+        panel = panel_of(state, token, below)
+        panel ? below.append(panel) : below
+    }
+    none_open: List<Panel> = []
+    number = query("page").to_int() ?? 1
+    state.with(
+        table = wanted,
+        search = query("search"),
+        typed = query("search"),
+        sort = query("sort"),
+        page = if number < 1 { 1 } else { number },
+        filters = at.query.entries().fold(empty, filter_of),
+        panels = tokens.fold(none_open, opened),
+    )
+}
+
+// Another table (or the home page, for ""), with nothing searched or open.
+fun elsewhere(state: State, table: String) -> State {
+    state.with(
+        table = table,
+        search = "",
+        typed = "",
+        sort = "",
+        page = 1,
+        filters = Map(),
+        panels = [],
+    )
+}
+
+// A panel in the page's address: `post:7`, `post:new`, `comment:new:post_id`
+// (a new comment of the row below) or `author:new:author_id:for` (a new
+// author for the row below).
+fun panel_token(panel: Panel) -> String {
+    if panel.id != 0 {
+        return "{panel.table}:{panel.id}"
+    }
+    field = if panel.field.is_empty() { "" } else { ":{panel.field}" }
+    "{panel.table}:new{field}{if panel.fills { ":for" } else { "" }}"
+}
+
+fun panel_of(state: State, token: String, below: List<Panel>) -> Panel? {
+    parts = token.split(":")
+    table = state.schema.tables.find(slug_is(parts.get(0) ?? "")) ?? return none
+    id = if parts.get(1) ?? "" == "new" { 0 } else { (parts.get(1) ?? "").to_int() ?? return none }
+    field = if id == 0 { parts.get(2) ?? "" } else { "" }
+    wanted = Panel(table.slug, id, field = field)
+    open = state.panels.get(below.length())
+    if open ? same_panel(open, wanted) : false {
+        return open
+    }
+    if id == 0 {
+        new_panel(table, below.last(), field, parts.get(3) ?? "" == "for")
+    } else {
+        wanted
+    }
+}
+
+// An empty form, for a new row: one opened from a row's panel refers to
+// that row by `field`, unless it is made to fill that field in.
+fun new_panel(table: Table, below: Panel?, field: String, fills: Bool) -> Panel {
+    blank = Panel(
+        table.slug,
+        0,
+        blank_values(table),
+        blank_values(table),
+        field = field,
+        fills = fills,
+    )
+    if fills || field.is_empty() || below is none {
+        return blank
+    }
+    values = blank.values.with(field, "{below.id}")
+    row = below.row
+    blank.with(
+        values = values,
+        original = values,
+        labels = Map(field -> (row ? row.label : "#{below.id}")),
+    )
+}
+
+// The page's own URL: what is shown, so that a reload or a shared link
+// opens the same.
+fun page_url(state: State) -> String {
+    if state.table.is_empty() {
+        return "/admin"
+    }
+    first = state.panels.first()
+    others = state.panels.skip(1).map(panel_token)
+    id = first ? (if first.id == 0 { "&id=new" } else { "&id={first.id}" }) : ""
+    parts = [
+        "table={state.table}",
+        if state.search.is_empty() { "" } else { "&search={url_text(state.search)}" },
+        if state.sort.is_empty() { "" } else { "&sort={state.sort}" },
+        if state.page == 1 { "" } else { "&page={state.page}" },
+        filters_text(state),
+        id,
+        if others.is_empty() { "" } else { "&then={others.join(",")}" },
+    ]
+    "/admin?" + parts.join("")
+}
+
+fun filters_text(state: State) -> String {
+    fun filter_part(each: Pair<String, String>) -> String {
+        "&where_{each.first}={url_text(each.second)}"
+    }
+    state.filters.entries().map(filter_part).join("")
+}
+
+fun list_url(state: State) -> String {
+    "/admin/api/{state.table}?search={url_text(state.search)}&sort={state.sort}&page={state.page}{filters_text(state)}"
+}
+
+// The rows found as a CSV file, or those of `ids`.
+fun export_url(state: State, ids: List<Int>) -> String {
+    fun number(id: Int) -> String {
+        "{id}"
+    }
+    if ids.is_empty() {
+        "/admin/api/{state.table}/export?search={url_text(state.search)}&sort={state.sort}{filters_text(state)}"
+    } else {
+        "/admin/api/{state.table}/export?ids={ids.map(number).join(",")}"
+    }
+}
+
+// Asks for the list as the state says.
+fun listed(state: State) -> Step<State, Message> {
+    if state.table.is_empty() {
+        return Step(state)
+    }
+    asked = list_url(state)
+    fun done(reply: Fetched) -> Message {
+        Message.Listed(reply, asked)
+    }
+    Step(state.with(loading = true), [fetch(asked, done)])
+}
+
+fun more(step: Step<State, Message>, commands: List<Command<Message>>) -> Step<State, Message> {
+    Step(step.state, step.run.append_all(commands))
+}
+
+// Tells how something went, for a while.
+fun noted(state: State, text: String, failed: Bool = false) -> Step<State, Message> {
+    Step(
+        state.with(notice = text, failed = failed),
+        [after(if failed { 7000 } else { 3500 }, Message.Dismiss(text))],
+    )
+}
+
+// The two steps as one: `then` works on what `first` gave.
+fun both(
+    first: Step<State, Message>,
+    then: (State) -> Step<State, Message>,
+) -> Step<State, Message> {
+    next = then(first.state)
+    Step(next.state, first.run.append_all(next.run))
+}
+
+fun current(state: State) -> Table {
+    table_of(state, state.table)
+}
+
+fun table_of(state: State, slug: String) -> Table {
+    state.schema.tables.find(slug_is(slug)) ?? Table("", "", [], [], [], false, [])
+}
+
+fun slug_is(slug: String) -> (Table) -> Bool {
+    fun test(table: Table) -> Bool {
+        table.slug == slug
+    }
+    test
+}
+
+fun field_is(field: String) -> (Column) -> Bool {
+    fun test(column: Column) -> Bool {
+        column.field == field
+    }
+    test
+}
+
+fun column_of(table: Table, field: String) -> Column {
+    table.columns.find(field_is(field)) ??
+        Column(field, field, "string", false, false, "text", false, false)
 }
 
 // ----- Update --------------------------------------------------------------------
+
+fun with_top(state: State, panel: Panel) -> State {
+    state.with(panels = state.panels.take(state.panels.length() - 1).append(panel))
+}
+
+// The state after `change` to the panel of a row, if it is still open.
+fun with_panel(state: State, table: String, id: Int, change: (Panel) -> Panel) -> State {
+    fun one(panel: Panel) -> Panel {
+        if panel.table == table && panel.id == id { change(panel) } else { panel }
+    }
+    state.with(panels = state.panels.map(one))
+}
 
 fun admin_update(state: State, message: Message) -> Step<State, Message> {
     match message {
         Message.Nothing => Step(state)
         Message.Opened { at } => {
-            fun query(name: String) -> String {
-                at.query.get(name) ?? ""
+            target = placed(state, at)
+            if !state.known {
+                return Step(target, [fetch("/admin/api/me", Message.Me), title(state.schema.title)])
             }
-            first = state.schema.tables.first()
-            wanted = query("table")
-            table = if state.schema.tables.any(slug_is(wanted)) {
-                wanted
-            } else {
-                first ? first.slug : ""
+            if state.who.is_empty() {
+                return Step(target)
             }
-            fun filter_of(
-                found: Map<String, String>,
-                each: Pair<String, String>,
-            ) -> Map<String, String> {
-                if each.first.starts_with("where_") {
-                    found.with(each.first.slice(6, each.first.length()), each.second)
-                } else {
-                    found
-                }
+            if page_url(target) == page_url(state) {
+                // The browser says where a move of the page's own led.
+                return Step(state.with(menu = false))
             }
-            empty: Map<String, String> = Map()
-            filters = at.query.entries().fold(empty, filter_of)
-            opened = state.with(
-                table = table,
-                search = query("search"),
-                sort = query("sort"),
-                page = query("page").to_int() ?? 1,
-                filters = filters,
-                opening = query("id").to_int() ?? 0,
-            )
-            if state.known {
-                Step(opened)
-            } else {
-                Step(opened, [fetch("/admin/api/me", Message.Me), title(state.schema.title)])
+            if loses(state, target) {
+                // Back to the address of the form that is still open.
+                return Step(at_rest(state).with(leaving = [target]), [go(page_url(state))])
             }
+            arrive(state, target)
         }
         Message.Me { reply } => if reply.ok() {
             signed = state.with(who = reply.json().get("name").as_text() ?? "", known = true)
-            shown(signed, opening(signed))
+            arrive(signed.with(table = "", listing = none, panels = []), signed)
         } else {
             Step(state.with(known = true, who = ""))
         }
@@ -344,298 +870,117 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
         } else {
             Step(state.with(problem = problem_of(reply).first))
         }
-        Message.SignOut => Step(
-            state,
-            [fetch("/admin/api/sign-out", Message.SignedOut, method = "POST")],
-        )
-        Message.SignedOut { reply } => Step(
-            state.with(who = "", listing = none, panel = none, palette = none),
-        )
-        Message.Pick { table } => {
-            picked = state.with(
-                table = table,
-                search = "",
-                sort = "",
-                page = 1,
-                filters = Map(),
-                picked = [],
-                panel = none,
-                listing = none,
-                palette = none,
-            )
-            shown(picked, [])
+        Message.SignOut => if state.panels.any(unsaved) {
+            Step(at_rest(state).with(signing_out = true))
+        } else {
+            signed_out(state)
         }
+        Message.SignedOut { reply } => Step(
+            at_rest(state).with(who = "", listing = none, home = none, panels = [], picked = []),
+        )
+        Message.Homed { reply } => if reply.status == 401 {
+            Step(state.with(who = ""))
+        } else if reply.ok() {
+            Step(state.with(home = home_of(reply.json())))
+        } else {
+            noted(state, problem_of(reply).first, failed = true)
+        }
+        Message.Leave => {
+            if state.signing_out {
+                return signed_out(state)
+            }
+            target = state.leaving.first() ?? return Step(state)
+            more(arrive(state, target), [go(page_url(target))])
+        }
+        Message.Stay => Step(state.with(leaving = [], signing_out = false))
+        Message.Pick { table } => travel(state, elsewhere(state, table), true)
         Message.Search { text } => Step(
-            state.with(search = text),
+            state.with(typed = text),
             [after(200, Message.SearchNow(text))],
         )
-        Message.SearchNow { text } => if text == state.search {
-            listed(state.with(page = 1))
+        Message.SearchNow { text } => if text == state.typed && text != state.search {
+            travel(state, state.with(search = text, page = 1), false)
         } else {
             Step(state)
         }
         Message.Sort { field } => {
             sort = if state.sort == field {
                 "-{field}"
+            } else if state.sort == "-{field}" {
+                ""
             } else {
-                if state.sort == "-{field}" { "" } else { field }
+                field
             }
-            listed(state.with(sort = sort, page = 1))
+            travel(state, state.with(sort = sort, page = 1), false)
         }
+        Message.SortBy { text } => kept_open(state, state.with(sort = text, page = 1))
         Message.Filter { field, text } => {
             filters = if text.is_empty() {
                 state.filters.without(field)
             } else {
                 state.filters.with(field, text)
             }
-            listed(state.with(filters = filters, page = 1))
+            kept_open(state, state.with(filters = filters, page = 1))
         }
-        Message.FilterChoices { field, reply } => {
-            Step(state.with(filter_choices = state.filter_choices.with(field, choices_of(reply))))
+        Message.FilterNamed { field, id, reply } => {
+            label = reply.json().get("label").as_text() ?? "#{id}"
+            Step(state.with(filter_names = state.filter_names.with("{field}:{id}", label)))
         }
-        Message.Page { number } => listed(state.with(page = number))
+        Message.ClearFilters => kept_open(state, state.with(filters = Map(), page = 1))
+        Message.Page { number } => travel(state, state.with(page = number), true)
         Message.Listed { reply, asked } => if asked != list_url(state) {
             Step(state)
+        } else if reply.status == 401 {
+            Step(state.with(who = "", loading = false))
+        } else if reply.ok() {
+            Step(state.with(listing = listing_of(reply.json()), loading = false))
         } else {
-            if reply.status == 401 {
-                Step(state.with(who = "", loading = false))
+            noted(state.with(loading = false), problem_of(reply).first, failed = true)
+        }
+        Message.Filtering { on } => Step(state.with(filtering = on, picker = none))
+        Message.Menu { on } => Step(state.with(menu = on))
+        Message.Key { key } => keyed(state, key)
+        Message.Jump => Step(at_rest(state).with(palette = Palette()))
+        Message.JumpClose => Step(state.with(palette = none))
+        Message.JumpType { text } => {
+            palette = state.palette ?? return Step(state)
+            typed = palette.with(text = text, at = 0)
+            if text.trim().is_empty() {
+                return Step(state.with(palette = typed.with(hits = [])))
+            }
+            fun done(reply: Fetched) -> Message {
+                Message.JumpFound(reply, text)
+            }
+            Step(state.with(palette = typed), [fetch("/admin/api/search?q={url_text(text)}", done)])
+        }
+        Message.JumpFound { reply, asked } => {
+            palette = state.palette ?? return Step(state)
+            if asked == palette.text && reply.ok() {
+                Step(state.with(palette = palette.with(hits = hits_of(reply.json()))))
             } else {
+                Step(state)
+            }
+        }
+        Message.JumpTo { table, id } => {
+            list = if table == state.table { state } else { elsewhere(state, table) }
+            panels = if id == 0 { [] } else { [Panel(table, id)] }
+            travel(state, list.with(panels = panels), true)
+        }
+        Message.Dismiss { text } => if text == state.notice || text.is_empty() {
+            Step(state.with(notice = "", failed = false))
+        } else {
+            Step(state)
+        }
+        Message.ListEdit { id, field, text } => list_edited(state, id, field, text)
+        Message.ListSaved { reply } => {
+            fun told(after: State) -> Step<State, Message> {
                 if reply.ok() {
-                    Step(state.with(listing = listing_of(reply.json()), loading = false))
+                    noted(after, "Saved {row_of(reply.json()).label}")
                 } else {
-                    Step(state.with(loading = false, notice = problem_of(reply).first))
+                    noted(after, problem_of(reply).first, failed = true)
                 }
             }
-        }
-        Message.Open { id } => {
-            table = current(state)
-            panel = Panel(id, Map())
-            opened = state.with(panel = panel, palette = none)
-            Step(
-                opened,
-                [
-                    fetch("/admin/api/{table.slug}/{id}", Message.Loaded),
-                    replace(page_url(opened)),
-                ].append_all(choice_fetches(table, panel)),
-            )
-        }
-        Message.New => {
-            table = current(state)
-            panel = Panel(0, blank_values(table))
-            opened = state.with(panel = panel)
-            moved: List<Command<Message>> = [replace(page_url(opened))]
-            Step(opened, moved.append_all(choice_fetches(table, panel)))
-        }
-        Message.Close => {
-            closed = state.with(panel = none)
-            Step(closed, [replace(page_url(closed))])
-        }
-        Message.Loaded { reply } => state.panel? {
-            if reply.ok() {
-                row = row_of(reply.json())
-                Step(
-                    state.with(
-                        panel = state.panel.with(
-                            row = row,
-                            values = values_of(current(state), row),
-                        ),
-                    ),
-                )
-            } else {
-                Step(state.with(panel = state.panel.with(problem = problem_of(reply).first)))
-            }
-        } else {
-            Step(state)
-        }
-        Message.Edit { field, text } => state.panel? {
-            values = slugs_filled(current(state), state.panel.values, field, text)
-            Step(state.with(panel = state.panel.with(values = values)))
-        } else {
-            Step(state)
-        }
-        Message.Upload { field } => state.panel? {
-            table = current(state)
-            fun done(reply: Fetched) -> Message {
-                Message.Uploaded(field, reply)
-            }
-            Step(
-                state.with(panel = state.panel.with(problem = "", field = "")),
-                [upload("/admin/api/{table.slug}/files/{field}", "admin-file-{field}", done)],
-            )
-        } else {
-            Step(state)
-        }
-        Message.Uploaded { field, reply } => state.panel? {
-            if reply.ok() {
-                stored = reply.json().get("path").as_text() ?? ""
-                Step(
-                    state.with(
-                        panel = state.panel.with(values = state.panel.values.with(field, stored)),
-                    ),
-                )
-            } else {
-                found = problem_of(reply)
-                Step(state.with(panel = state.panel.with(problem = found.first, field = field)))
-            }
-        } else {
-            Step(state)
-        }
-        Message.Tick { field, on } => state.panel? {
-            Step(
-                state.with(
-                    panel = state.panel.with(
-                        values = state.panel.values.with(field, if on { "true" } else { "false" }),
-                    ),
-                ),
-            )
-        } else {
-            Step(state)
-        }
-        Message.FindChoice { field, text } => state.panel? {
-            table = current(state)
-            column = table.columns.find(field_is(field))
-            target = column ? column.reference : ""
-            fun done(reply: Fetched) -> Message {
-                Message.Choices(field, reply)
-            }
-            panel = state.panel.with(searching = state.panel.searching.with(field, text))
-            Step(
-                state.with(panel = panel),
-                [fetch("/admin/api/{target}/choices?search={url_text(text)}", done)],
-            )
-        } else {
-            Step(state)
-        }
-        Message.Choices { field, reply } => state.panel? {
-            Step(
-                state.with(
-                    panel = state.panel.with(
-                        choices = state.panel.choices.with(field, choices_of(reply)),
-                    ),
-                ),
-            )
-        } else {
-            Step(state)
-        }
-        Message.Save => state.panel? {
-            table = current(state)
-            panel = state.panel
-            body = body_of(table, panel)
-            command = if panel.id == 0 {
-                fetch("/admin/api/{table.slug}", Message.Saved, method = "POST", body = body)
-            } else {
-                fetch(
-                    "/admin/api/{table.slug}/{panel.id}",
-                    Message.Saved,
-                    method = "PUT",
-                    body = body,
-                )
-            }
-            Step(state.with(panel = panel.with(saving = true, problem = "", field = "")), [command])
-        } else {
-            Step(state)
-        }
-        Message.Saved { reply } => state.panel? {
-            if reply.ok() {
-                row = row_of(reply.json())
-                panel = state.panel.with(
-                    id = row.id,
-                    row = row,
-                    values = values_of(current(state), row),
-                    saving = false,
-                )
-                saved = state.with(panel = panel, notice = "Saved {row.label}")
-                more(listed(saved), [after(3000, Message.Dismiss)])
-            } else {
-                found = problem_of(reply)
-                Step(
-                    state.with(
-                        panel = state.panel.with(
-                            saving = false,
-                            problem = found.first,
-                            field = found.second,
-                        ),
-                    ),
-                )
-            }
-        } else {
-            Step(state)
-        }
-        Message.ListEdit { id, field, text } => {
-            table = current(state)
-            listing = state.listing
-            fun this_row(each: Row) -> Bool {
-                each.id == id
-            }
-            found = listing ? listing.rows.find(this_row) : none
-            found? {
-                // Its many-to-many relations are left as they are.
-                fun kept(column: Column) -> Bool {
-                    column.kind != "many"
-                }
-                fields = table.with(columns = table.columns.filter(kept))
-                values = values_of(fields, found).with(field, text)
-                body = body_of(fields, Panel(id, values))
-                Step(
-                    state,
-                    [
-                        fetch(
-                            "/admin/api/{table.slug}/{id}",
-                            Message.ListSaved,
-                            method = "PUT",
-                            body = body,
-                        ),
-                    ],
-                )
-            } else {
-                Step(state)
-            }
-        }
-        Message.ListSaved { reply } => if reply.ok() {
-            row = row_of(reply.json())
-            more(listed(state.with(notice = "Saved {row.label}")), [after(3000, Message.Dismiss)])
-        } else {
-            more(
-                listed(state.with(notice = problem_of(reply).first)),
-                [after(6000, Message.Dismiss)],
-            )
-        }
-        Message.Delete => state.panel? {
-            Step(state.with(panel = state.panel.with(confirming = true)))
-        } else {
-            Step(state)
-        }
-        Message.ConfirmDelete => state.panel? {
-            table = current(state)
-            Step(
-                state,
-                [
-                    fetch(
-                        "/admin/api/{table.slug}/{state.panel.id}",
-                        Message.Deleted,
-                        method = "DELETE",
-                    ),
-                ],
-            )
-        } else {
-            Step(state)
-        }
-        Message.Deleted { reply } => if reply.ok() {
-            gone = state.with(panel = none, notice = "Deleted")
-            more(listed(gone), [after(3000, Message.Dismiss)])
-        } else {
-            state.panel? {
-                Step(
-                    state.with(
-                        panel = state.panel.with(
-                            confirming = false,
-                            problem = problem_of(reply).first,
-                        ),
-                    ),
-                )
-            } else {
-                Step(state)
-            }
+            both(listed(state), told)
         }
         Message.Toggle { id, on } => {
             fun other(each: Int) -> Bool {
@@ -644,140 +989,703 @@ fun admin_update(state: State, message: Message) -> Step<State, Message> {
             kept = state.picked.filter(other)
             Step(state.with(picked = if on { kept.append(id) } else { kept }))
         }
+        // The rows of the page; those picked on other pages stay picked.
         Message.ToggleAll { on } => {
             fun id_of(row: Row) -> Int {
                 row.id
             }
-            all = state.listing ? state.listing.rows.map(id_of) : []
-            Step(state.with(picked = if on { all } else { [] }))
+            shown = state.listing ? state.listing.rows.map(id_of) : []
+            fun elsewhere_picked(id: Int) -> Bool {
+                !shown.contains(id)
+            }
+            others = state.picked.filter(elsewhere_picked)
+            Step(state.with(picked = if on { others + shown } else { others }))
         }
-        Message.Act { action } => {
-            table = current(state)
-            ids = Json.Array(state.picked.map(int_json))
-            body = Json.Object(["ids" -> ids]).to_string()
+        Message.ClearPicked => Step(state.with(picked = [], deleting = false))
+        Message.PickAll => {
+            asked = list_url(state)
+            fun done(reply: Fetched) -> Message {
+                Message.AllPicked(asked, reply)
+            }
+            url = "/admin/api/{state.table}/ids?search={url_text(state.search)}{filters_text(state)}"
+            Step(state, [fetch(url, done)])
+        }
+        Message.AllPicked { asked, reply } => if asked != list_url(state) {
+            Step(state)
+        } else if reply.ok() {
+            fun number(each: Json) -> Int {
+                each.as_int() ?? 0
+            }
+            Step(state.with(picked = (reply.json().get("ids").as_array() ?? []).map(number)))
+        } else {
+            noted(state, problem_of(reply).first, failed = true)
+        }
+        Message.Act { action } => Step(
+            state,
+            [
+                fetch(
+                    "/admin/api/{state.table}/actions/{action}",
+                    Message.Acted,
+                    method = "POST",
+                    body = picked_body(state),
+                ),
+            ],
+        )
+        Message.Acted { reply } => if reply.ok() {
+            said = reply.json().get("message").as_text() ?? "Done"
+            fun told(after: State) -> Step<State, Message> {
+                noted(after, said)
+            }
+            both(listed(state.with(picked = [])), told)
+        } else {
+            noted(state, problem_of(reply).first, failed = true)
+        }
+        Message.DeletePicked { on } => Step(state.with(deleting = on))
+        Message.ConfirmDeletePicked => Step(
+            state.with(deleting = false),
+            [
+                fetch(
+                    "/admin/api/{state.table}/delete",
+                    Message.PickedDeleted,
+                    method = "POST",
+                    body = picked_body(state),
+                ),
+            ],
+        )
+        Message.PickedDeleted { reply } => if reply.ok() {
+            count = reply.json().get("deleted").as_int() ?? 0
+            // A form open on one of them has nothing left to change.
+            fun there(panel: Panel) -> Bool {
+                !state.picked.contains(panel.id)
+            }
+            kept = if state.panels.take(1).all(there) {
+                state.panels
+            } else {
+                []
+            }
+            left = state.with(picked = [], panels = kept)
+            fun told(after: State) -> Step<State, Message> {
+                noted(after, "Deleted {count} {if count == 1 { "row" } else { "rows" }}")
+            }
+            more(both(listed(left), told), [replace(page_url(left))])
+        } else {
+            noted(state, problem_of(reply).first, failed = true)
+        }
+        Message.Open { id } => travel(state, state.with(panels = [Panel(state.table, id)]), true)
+        Message.OpenIn { table, id } => {
+            // One already open is gone back to.
+            fun other(panel: Panel) -> Bool {
+                !(panel.table == table && panel.id == id)
+            }
+            at = state.panels.count(other)
+            panels = if at < state.panels.length() {
+                state.panels.take(at + 1)
+            } else {
+                state.panels.append(Panel(table, id))
+            }
+            travel(state, state.with(panels = panels), true)
+        }
+        Message.New => travel(
+            state,
+            state.with(panels = [new_panel(current(state), none, "", false)]),
+            true,
+        )
+        Message.NewIn { table, field } => {
+            panel = new_panel(table_of(state, table), state.panels.last(), field, false)
+            travel(state, state.with(panels = state.panels.append(panel)), true)
+        }
+        Message.ShowRelated { table, field, id } => {
+            travel(state, elsewhere(state, table).with(filters = Map(field -> "{id}")), true)
+        }
+        Message.RelatedFound { table, id, key, reply } => {
+            fun found(panel: Panel) -> Panel {
+                panel.with(related = panel.related.with(key, listing_of(reply.json())))
+            }
+            Step(if reply.ok() { with_panel(state, table, id, found) } else { state })
+        }
+        Message.Loaded { table, id, reply } => {
+            fun read(panel: Panel) -> Panel {
+                if reply.ok() {
+                    row_shown(state, panel, row_of(reply.json()))
+                } else {
+                    panel.with(problem = problem_of(reply).first)
+                }
+            }
+            if reply.status == 401 {
+                Step(state.with(who = ""))
+            } else {
+                Step(with_panel(state, table, id, read))
+            }
+        }
+        Message.Close => travel(
+            state,
+            state.with(panels = state.panels.take(state.panels.length() - 1)),
+            true,
+        )
+        Message.Choose { place, field } => {
+            panel = state.panels.last()
+            slug = if place == "form" && !(panel is none) { panel.table } else { state.table }
+            open = state.picker
+            if open ? open.field == field && open.place == place : false {
+                return Step(state.with(picker = none))
+            }
+            column = column_of(table_of(state, slug), field)
+            choosing(state, Picker(place, field, column.reference), focus("adm-find"))
+        }
+        _ => match state.panels.last() {
+            none => picker_update(state, message)
+            panel => panel_update(state, panel, message)
+        }
+    }
+}
+
+// As `travel`, for what is changed among the filters: their sheet stays.
+fun kept_open(state: State, target: State) -> Step<State, Message> {
+    step = travel(state, target, false)
+    Step(step.state.with(filtering = state.filtering), step.run)
+}
+
+fun signed_out(state: State) -> Step<State, Message> {
+    Step(at_rest(state), [fetch("/admin/api/sign-out", Message.SignedOut, method = "POST")])
+}
+
+fun picked_body(state: State) -> String {
+    Json.Object(["ids" -> Json.Array(state.picked.map(int_json))]).to_string()
+}
+
+// The panel once its row is read, or saved.
+fun row_shown(state: State, panel: Panel, row: Row) -> Panel {
+    values = values_of(state.zone, table_of(state, panel.table), row)
+    panel.with(
+        id = row.id,
+        row = row,
+        values = values,
+        original = values,
+        labels = row.labels,
+        problem = "",
+        problems = Map(),
+        saving = false,
+        field = "",
+        fills = false,
+    )
+}
+
+// What happens in the form shown.
+fun panel_update(state: State, panel: Panel, message: Message) -> Step<State, Message> {
+    shape = table_of(state, panel.table)
+    match message {
+        Message.Edit { field, text } => {
+            base = field.split(":").first() ?? field
             Step(
+                with_top(
+                    state,
+                    panel.with(
+                        values = slugs_filled(shape, panel.values, field, text),
+                        problems = panel.problems.without(base),
+                    ),
+                ),
+            )
+        }
+        Message.Tick { field, on } => Step(
+            with_top(
                 state,
+                panel.with(values = panel.values.with(field, if on { "true" } else { "false" })),
+            ),
+        )
+        Message.Language { code } => Step(with_top(state, panel.with(language = code)))
+        Message.Preview { field, on } => {
+            fun other(each: String) -> Bool {
+                each != field
+            }
+            others = panel.previews.filter(other)
+            Step(
+                with_top(
+                    state,
+                    panel.with(previews = if on { others.append(field) } else { others }),
+                ),
+            )
+        }
+        Message.Upload { field } => {
+            fun done(reply: Fetched) -> Message {
+                Message.Uploaded(panel.table, panel.id, field, reply)
+            }
+            fun moving(percent: Int) -> Message {
+                Message.Uploading(panel.table, panel.id, field, percent)
+            }
+            sending = panel.with(
+                problems = panel.problems.without(field),
+                uploads = panel.uploads.with(field, 0),
+            )
+            Step(
+                with_top(state, sending),
                 [
-                    fetch(
-                        "/admin/api/{table.slug}/actions/{action}",
-                        Message.Acted,
-                        method = "POST",
-                        body = body,
+                    upload(
+                        "/admin/api/{shape.slug}/files/{field}",
+                        field_id(field),
+                        done,
+                        progress = moving,
                     ),
                 ],
             )
         }
-        Message.Acted { reply } => if reply.ok() {
-            done = state.with(picked = [], notice = reply.json().get("message").as_text() ?? "Done")
-            more(listed(done), [after(4000, Message.Dismiss)])
-        } else {
-            Step(state.with(notice = problem_of(reply).first), [after(6000, Message.Dismiss)])
-        }
-        Message.Key { key } => keyed(state, key)
-        Message.Jump => Step(state.with(palette = Palette()))
-        Message.JumpType { text } => state.palette? {
-            typed = state.with(palette = state.palette.with(text = text, at = 0))
-            if text.trim().is_empty() {
-                Step(
-                    typed.with(
-                        palette = typed.palette? { typed.palette.with(hits = []) } else { none },
-                    ),
-                )
-            } else {
-                fun done(reply: Fetched) -> Message {
-                    Message.JumpFound(reply, text)
+        Message.Uploading { table, id, field, percent } => {
+            fun moved(each: Panel) -> Panel {
+                if each.uploads.contains_key(field) {
+                    each.with(uploads = each.uploads.with(field, percent))
+                } else {
+                    each
                 }
-                Step(typed, [fetch("/admin/api/search?q={url_text(text)}", done)])
             }
-        } else {
-            Step(state)
+            Step(with_panel(state, table, id, moved))
         }
-        Message.JumpFound { reply, asked } => state.palette? {
-            if asked == state.palette.text && reply.ok() {
-                Step(state.with(palette = state.palette.with(hits = hits_of(reply.json()))))
-            } else {
-                Step(state)
+        Message.Uploaded { table, id, field, reply } => {
+            fun stored(each: Panel) -> Panel {
+                arrived = each.with(uploads = each.uploads.without(field))
+                if reply.ok() {
+                    path = reply.json().get("path").as_text() ?? ""
+                    arrived.with(values = each.values.with(field, path))
+                } else {
+                    arrived.with(problems = each.problems.with(field, problem_of(reply).first))
+                }
             }
-        } else {
-            Step(state)
+            Step(with_panel(state, table, id, stored))
         }
-        Message.JumpTo { table, id } => {
-            moved = if table == state.table {
-                state
-            } else {
-                state.with(
-                    table = table,
-                    search = "",
-                    sort = "",
-                    page = 1,
-                    filters = Map(),
-                    picked = [],
-                    listing = none,
-                )
+        Message.Save => saving(state, shape, panel)
+        Message.Saved { table, id, reply } => saved(state, table, id, reply)
+        Message.Delete => Step(with_top(state, panel.with(confirming = true)))
+        Message.Keep => Step(with_top(state, panel.with(confirming = false)))
+        Message.ConfirmDelete => {
+            fun done(reply: Fetched) -> Message {
+                Message.Deleted(panel.table, panel.id, reply)
             }
-            closed = moved.with(palette = none)
-            if id == 0 {
-                shown(closed.with(panel = none), [])
+            Step(state, [fetch("/admin/api/{panel.table}/{panel.id}", done, method = "DELETE")])
+        }
+        Message.Deleted { table, id, reply } => {
+            if !reply.ok() {
+                fun refused(each: Panel) -> Panel {
+                    each.with(confirming = false, problem = problem_of(reply).first)
+                }
+                return Step(with_panel(state, table, id, refused))
+            }
+            row = panel.row
+            left = state.with(panels = state.panels.take(state.panels.length() - 1))
+            fun told(after: State) -> Step<State, Message> {
+                noted(after, row ? "Deleted {row.label}" : "Deleted")
+            }
+            more(both(back_below(left), told), [replace(page_url(left))])
+        }
+        Message.ShowChanges => {
+            fun done(reply: Fetched) -> Message {
+                Message.ChangesFound(panel.table, panel.id, reply)
+            }
+            if panel.changes is none {
+                Step(state, [fetch("/admin/api/{panel.table}/{panel.id}/changes", done)])
             } else {
-                first = shown(closed, [])
-                then = admin_update(first.state, Message.Open(id))
-                Step(then.state, first.run.append_all(then.run))
+                Step(with_top(state, panel.with(changes = none)))
             }
         }
-        Message.Dismiss => Step(state.with(notice = ""))
+        Message.ChangesFound { table, id, reply } => {
+            fun found(each: Panel) -> Panel {
+                each.with(changes = changes_of(reply.json()))
+            }
+            if reply.ok() {
+                Step(with_panel(state, table, id, found))
+            } else {
+                noted(state, problem_of(reply).first, failed = true)
+            }
+        }
+        _ => picker_update(state, message)
     }
 }
 
-fun more(step: Step<State, Message>, commands: List<Command<Message>>) -> Step<State, Message> {
-    Step(step.state, step.run.append_all(commands))
+// After a row opened from another's panel was saved or deleted: the rows
+// below are read again.
+fun back_below(state: State) -> Step<State, Message> {
+    below = state.panels.last()
+    again = listed(state)
+    if below is none || below.id == 0 {
+        return again
+    }
+    more(again, related_fetches(state, below.table, below.id) + [focus("adm-panel")])
 }
 
-// Keyboard shortcuts: Ctrl+K (⌘K) opens the jump box, Escape closes what
-// is open, the arrows and Enter pick in the jump box, `/` searches.
+fun saving(state: State, table: Table, panel: Panel) -> Step<State, Message> {
+    if panel.saving || !panel.uploads.is_empty() {
+        return Step(state)
+    }
+    problems = missing(table, panel)
+    if !problems.is_empty() {
+        return refused(state, table, panel.with(problems = problems, problem = ""))
+    }
+    fun done(reply: Fetched) -> Message {
+        Message.Saved(panel.table, panel.id, reply)
+    }
+    body = body_of(state.zone, table, panel)
+    command = if panel.id == 0 {
+        fetch("/admin/api/{table.slug}", done, method = "POST", body = body)
+    } else {
+        fetch("/admin/api/{table.slug}/{panel.id}", done, method = "PUT", body = body)
+    }
+    Step(with_top(state, panel.with(saving = true, problem = "", problems = Map())), [command])
+}
+
+// The form with its mistakes shown, the first one ready to be typed in.
+fun refused(state: State, table: Table, panel: Panel) -> Step<State, Message> {
+    fun wrong(column: Column) -> Bool {
+        panel.problems.contains_key(column.field)
+    }
+    column = ordered(table).find(wrong) ?? return Step(with_top(state, panel))
+    // A text is needed in the default language.
+    shown = if column.kind == "translated" { panel.with(language = "") } else { panel }
+    Step(with_top(state, shown), [focus(field_id(column.field))])
+}
+
+fun saved(state: State, slug: String, id: Int, reply: Fetched) -> Step<State, Message> {
+    panel = state.panels.last() ?? return Step(state)
+    if panel.table != slug || panel.id != id {
+        // Closed since: only the list has something to show.
+        return listed(state)
+    }
+    table = table_of(state, slug)
+    if reply.status == 401 {
+        return Step(with_top(state, panel.with(saving = false)).with(who = ""))
+    }
+    if !reply.ok() {
+        found = problem_of(reply)
+        fun about(column: Column) -> Bool {
+            shown_in_form(column) &&
+                (column.field == found.second || column.field == "{found.second}_id")
+        }
+        column = table.columns.find(about)
+        stopped = panel.with(saving = false)
+        return column? {
+            refused(state, table, stopped.with(problems = Map(column.field -> found.first)))
+        } else {
+            Step(with_top(state, stopped.with(problem = found.first)))
+        }
+    }
+    row = row_of(reply.json())
+    fun told(after: State) -> Step<State, Message> {
+        noted(after, "Saved {row.label}")
+    }
+    below = state.panels.get(state.panels.length() - 2)
+    below? {
+        left = state.with(panels = state.panels.take(state.panels.length() - 1))
+        filled = if panel.fills {
+            with_top(left, chosen_in(table_of(state, below.table), below, panel.field, row))
+        } else {
+            left
+        }
+        return more(both(back_below(filled), told), [replace(page_url(filled))])
+    }
+    shown = with_top(state, row_shown(state, panel, row).with(changes = none))
+    step = both(listed(shown), told)
+    if id == 0 {
+        more(step, [replace(page_url(shown))] + related_fetches(state, slug, row.id))
+    } else {
+        step
+    }
+}
+
+// A panel's reference (or relation) given `row`, just made for it.
+fun chosen_in(table: Table, panel: Panel, field: String, row: Row) -> Panel {
+    column = column_of(table, field)
+    if column.kind == "many" {
+        links = links_of(panel.values.get(field) ?? "").append(Choice(row.id, row.label))
+        return panel.with(values = panel.values.with(field, links_text(links)))
+    }
+    panel.with(
+        values = panel.values.with(field, "{row.id}"),
+        labels = panel.labels.with(field, row.label),
+        problems = panel.problems.without(field),
+    )
+}
+
+// What the form lacks, by field.
+fun missing(table: Table, panel: Panel) -> Map<String, String> {
+    fun check(found: Map<String, String>, column: Column) -> Map<String, String> {
+        if !shown_in_form(column) || column.read_only {
+            return found
+        }
+        key = if column.kind == "translated" {
+            "{column.field}:{column.variants.first() ?? ""}"
+        } else {
+            column.field
+        }
+        text = (panel.values.get(key) ?? "").trim()
+        if text.is_empty() {
+            // A row already saved without it can still be changed.
+            was_empty = panel.id != 0 && (panel.original.get(key) ?? "").trim().is_empty()
+            return if is_required(column) && !was_empty {
+                found.with(column.field, "{column.label} is required")
+            } else {
+                found
+            }
+        }
+        readable = match column.kind {
+            "int" => !(text.to_int() is none)
+            "float" => !(text.to_float() is none)
+            _ => true
+        }
+        if readable { found } else { found.with(column.field, "{column.label} is a number") }
+    }
+    empty: Map<String, String> = Map()
+    table.columns.fold(empty, check)
+}
+
+fun is_required(column: Column) -> Bool {
+    !column.optional && !column.has_default && column.kind != "bool" && column.kind != "many"
+}
+
+fun shown_in_form(column: Column) -> Bool {
+    !column.hidden && column.field != "id" && column.kind != "computed"
+}
+
+// The form's columns, in the order it shows them: those of no group, then
+// each group's.
+fun ordered(table: Table) -> List<Column> {
+    ungrouped(table) + table.groups.flat_map(group_columns(table))
+}
+
+fun ungrouped(table: Table) -> List<Column> {
+    fun alone(column: Column) -> Bool {
+        fun holds(group: Group) -> Bool {
+            group.fields.contains(column.field)
+        }
+        shown_in_form(column) && !table.groups.any(holds)
+    }
+    table.columns.filter(alone)
+}
+
+fun group_columns(table: Table) -> (Group) -> List<Column> {
+    fun columns(group: Group) -> List<Column> {
+        fun named(field: String) -> Column? {
+            table.columns.find(field_is(field))
+        }
+        group.fields.map(named).present().filter(shown_in_form)
+    }
+    columns
+}
+
+// A column changed from the list itself.
+fun list_edited(state: State, id: Int, field: String, text: String) -> Step<State, Message> {
+    table = current(state)
+    listing = state.listing ?? return Step(state)
+    fun this_row(each: Row) -> Bool {
+        each.id == id
+    }
+    row = listing.rows.find(this_row) ?? return Step(state)
+    // Its many-to-many relations are left as they are.
+    fun kept(column: Column) -> Bool {
+        column.kind != "many"
+    }
+    fields = table.with(columns = table.columns.filter(kept))
+    before = values_of(state.zone, fields, row)
+    changed = Panel(table.slug, id, before.with(field, text), before, row = row)
+    problems = missing(fields, changed)
+    problem = problems.get(field)
+    problem? {
+        return noted(state, problem, failed = true)
+    }
+    Step(
+        state,
+        [
+            fetch(
+                "/admin/api/{table.slug}/{id}",
+                Message.ListSaved,
+                method = "PUT",
+                body = body_of(state.zone, fields, changed),
+            ),
+        ],
+    )
+}
+
+// ----- Choosing a row ----------------------------------------------------------------
+
+// Asks for the rows `picker` offers for its text.
+fun choosing(state: State, picker: Picker, first: Command<Message>?) -> Step<State, Message> {
+    asked = picker.text
+    fun done(reply: Fetched) -> Message {
+        Message.Choices(picker.field, asked, reply)
+    }
+    found: List<Command<Message>> = [
+        fetch("/admin/api/{picker.table}/choices?search={url_text(asked)}", done),
+    ]
+    before = first ? [first] : []
+    Step(state.with(picker = picker), found + before)
+}
+
+// The choices under the box: nothing (for an optional column), the rows
+// found, and making a new one. Ids under 0 are not rows.
+fun offered(state: State, picker: Picker) -> List<Choice> {
+    filters = picker.place == "filter"
+    panel = state.panels.last()
+    slug = if filters { state.table } else { panel ? panel.table : "" }
+    column = column_of(table_of(state, slug), picker.field)
+    links = if column.kind == "many" && !(panel is none) {
+        links_of(panel.values.get(picker.field) ?? "")
+    } else {
+        []
+    }
+    fun not_linked(each: Choice) -> Bool {
+        fun same(link: Choice) -> Bool {
+            link.id == each.id
+        }
+        !links.any(same)
+    }
+    nothing: List<Choice> = if column.optional &&
+        column.kind == "reference" &&
+        picker.text.is_empty() {
+        [Choice(-1, "None")]
+    } else {
+        []
+    }
+    new: List<Choice> = if filters {
+        []
+    } else {
+        [Choice(-2, "+ New {singular(table_of(state, picker.table).label).lowercase()}")]
+    }
+    nothing + (picker.choices ?? []).filter(not_linked) + new
+}
+
+fun picker_update(state: State, message: Message) -> Step<State, Message> {
+    picker = state.picker ?? return Step(state)
+    match message {
+        Message.ChooseType { text } => Step(
+            state.with(picker = picker.with(text = text)),
+            [after(150, Message.ChooseNow(text))],
+        )
+        Message.ChooseNow { text } => if text == picker.text {
+            choosing(state, picker, none)
+        } else {
+            Step(state)
+        }
+        Message.Choices { field, asked, reply } => if field == picker.field &&
+            asked == picker.text {
+            at = if asked.is_empty() { -1 } else { 0 }
+            Step(state.with(picker = picker.with(choices = choices_of(reply), at = at)))
+        } else {
+            Step(state)
+        }
+        Message.ChooseClose => Step(state.with(picker = none))
+        Message.Chosen { id, label } => chosen(state, picker, id, label)
+        _ => Step(state)
+    }
+}
+
+fun chosen(state: State, picker: Picker, id: Int, label: String) -> Step<State, Message> {
+    if picker.place == "filter" {
+        named = state.with(
+            filter_names = state.filter_names.with("{picker.field}:{id}", label),
+            picker = none,
+        )
+        return admin_update(
+            named,
+            Message.Filter(picker.field, if id == -1 { "none" } else { "{id}" }),
+        )
+    }
+    panel = state.panels.last() ?? return Step(state)
+    field = picker.field
+    if id == -2 {
+        new = new_panel(table_of(state, picker.table), panel, field, true)
+        return travel(state, state.with(panels = state.panels.append(new)), true)
+    }
+    row = Row(id, Json.Null, label, Map(), false, false)
+    if column_of(table_of(state, panel.table), field).kind == "many" {
+        // It stays open, to choose more.
+        changed = with_top(state, chosen_in(table_of(state, panel.table), panel, field, row))
+        return choosing(changed, Picker("form", field, picker.table), focus("adm-find"))
+    }
+    changed = if id == -1 {
+        panel.with(
+            values = panel.values.with(field, ""),
+            labels = panel.labels.without(field),
+            problems = panel.problems.without(field),
+        )
+    } else {
+        chosen_in(table_of(state, panel.table), panel, field, row)
+    }
+    Step(with_top(state, changed).with(picker = none), [focus(field_id(field))])
+}
+
+// Keyboard shortcuts: Ctrl+K (⌘K) opens the jump box, Ctrl+S saves, Escape
+// closes what is on top, the arrows and Enter pick in a list of choices.
 fun keyed(state: State, key: String) -> Step<State, Message> {
     if state.who.is_empty() {
         return Step(state)
     }
-    state.palette? {
+    if !state.leaving.is_empty() || state.signing_out {
+        return if key == "Escape" { admin_update(state, Message.Stay) } else { Step(state) }
+    }
+    if state.deleting {
+        return if key == "Escape" { Step(state.with(deleting = false)) } else { Step(state) }
+    }
+    if key == "Mod+k" {
+        return admin_update(
+            state,
+            if state.palette is none { Message.Jump } else { Message.JumpClose },
+        )
+    }
+    palette = state.palette
+    palette? {
         targets = jump_targets(state)
-        last = targets.length() - 1
+        fun at(number: Int) -> Step<State, Message> {
+            Step(state.with(palette = palette.with(at = number)))
+        }
         return match key {
             "Escape" => Step(state.with(palette = none))
-            "Mod+k" => Step(state.with(palette = none))
-            "ArrowDown" => Step(
-                state.with(
-                    palette = state.palette.with(
-                        at = if state.palette.at < last { state.palette.at + 1 } else { last },
-                    ),
-                ),
-            )
-            "ArrowUp" => Step(
-                state.with(
-                    palette = state.palette.with(
-                        at = if state.palette.at > 0 { state.palette.at - 1 } else { 0 },
-                    ),
-                ),
-            )
+            "ArrowDown" => at(stepped(palette.at, 1, targets.length()))
+            "ArrowUp" => at(stepped(palette.at, -1, targets.length()))
             "Enter" => {
-                target = targets.get(state.palette.at)
-                target? {
-                    admin_update(state, Message.JumpTo(target.table, target.id))
-                } else {
-                    Step(state)
-                }
+                target = targets.get(palette.at) ?? return Step(state)
+                admin_update(state, Message.JumpTo(target.table, target.id))
+            }
+            _ => Step(state)
+        }
+    }
+    picker = state.picker
+    picker? {
+        choices = offered(state, picker)
+        fun at(number: Int) -> Step<State, Message> {
+            Step(state.with(picker = picker.with(at = number)))
+        }
+        return match key {
+            "Escape" => Step(
+                state.with(picker = none),
+                [
+                    focus(if picker.place == "form" {
+                        field_id(picker.field)
+                    } else {
+                        "adm-filters"
+                    }),
+                ],
+            )
+            "ArrowDown" => at(stepped(picker.at, 1, choices.length()))
+            "ArrowUp" => at(stepped(picker.at, -1, choices.length()))
+            "Enter" => {
+                choice = choices.get(picker.at) ?? return Step(state)
+                chosen(state, picker, choice.id, choice.label)
             }
             _ => Step(state)
         }
     }
     match key {
-        "Mod+k" => Step(state.with(palette = Palette()))
-        "Escape" => if state.panel is none {
-            Step(state)
-        } else {
-            admin_update(state, Message.Close)
+        "Escape" => {
+            if state.menu || state.filtering {
+                return Step(at_rest(state))
+            }
+            panel = state.panels.last() ?? return Step(state)
+            admin_update(state, if panel.confirming { Message.Keep } else { Message.Close })
         }
+        "Mod+s" => admin_update(state, Message.Save)
         _ => Step(state)
     }
+}
+
+// The place after `at` in a list of `count`, or the same at its ends.
+fun stepped(at: Int, by: Int, count: Int) -> Int {
+    next = at + by
+    if next < 0 || next >= count { at } else { next }
 }
 
 // The jump box's choices: matching tables, then the rows found.
@@ -791,108 +1699,6 @@ fun jump_targets(state: State) -> List<Hit> {
         Hit(table.slug, 0, table.label)
     }
     state.schema.tables.filter(matches).map(as_hit).append_all(palette.hits)
-}
-
-// After signing in, or picking a table: the list, the filters' choices,
-// and the URL.
-fun shown(state: State, more: List<Command<Message>>) -> Step<State, Message> {
-    if state.table.is_empty() {
-        return Step(state, more)
-    }
-    table = current(state)
-    fun filter_choice(field: String) -> Command<Message>? {
-        column = table.columns.find(field_is(field))
-        column? {
-            if column.kind == "reference" {
-                fun done(reply: Fetched) -> Message {
-                    Message.FilterChoices(field, reply)
-                }
-                return fetch("/admin/api/{column.reference}/choices", done)
-            }
-        }
-        none
-    }
-    loading = listed(state)
-    Step(
-        loading.state,
-        loading.run.append_all(table.filters.map(filter_choice).present()).append_all(more),
-    )
-}
-
-// The commands opening the row named in the URL, once signed in.
-fun opening(state: State) -> List<Command<Message>> {
-    if state.opening == 0 || state.table.is_empty() {
-        return []
-    }
-    admin_update(state, Message.Open(state.opening)).run
-}
-
-// Asks for the list as the state says, and records it in the URL.
-fun listed(state: State) -> Step<State, Message> {
-    asked = list_url(state)
-    fun done(reply: Fetched) -> Message {
-        Message.Listed(reply, asked)
-    }
-    Step(state.with(loading = true), [fetch(asked, done), replace(page_url(state))])
-}
-
-fun list_url(state: State) -> String {
-    fun filter_part(each: Pair<String, String>) -> String {
-        "&where_{each.first}={url_text(each.second)}"
-    }
-    filters = state.filters.entries().map(filter_part).join("")
-    "/admin/api/{state.table}?search={url_text(state.search)}&sort={state.sort}&page={state.page}{filters}"
-}
-
-// The page's own URL: what is shown, so that a reload or a shared link
-// opens the same.
-fun page_url(state: State) -> String {
-    fun filter_part(each: Pair<String, String>) -> String {
-        "&where_{each.first}={url_text(each.second)}"
-    }
-    parts = [
-        "table={state.table}",
-        if state.search.is_empty() { "" } else { "&search={url_text(state.search)}" },
-        if state.sort.is_empty() { "" } else { "&sort={state.sort}" },
-        if state.page == 1 { "" } else { "&page={state.page}" },
-        state.filters.entries().map(filter_part).join(""),
-        state.panel ? (if state.panel.id == 0 { "" } else { "&id={state.panel.id}" }) : "",
-    ]
-    "/admin?" + parts.join("")
-}
-
-fun current(state: State) -> Table {
-    state.schema.tables.find(slug_is(state.table)) ??
-        state.schema.tables.first() ?? Table("", "", [], [], [], false, [])
-}
-
-fun slug_is(slug: String) -> (Table) -> Bool {
-    fun test(table: Table) -> Bool {
-        table.slug == slug
-    }
-    test
-}
-
-fun field_is(field: String) -> (Column) -> Bool {
-    fun test(column: Column) -> Bool {
-        column.field == field
-    }
-    test
-}
-
-// The fetches of the choices a new or opened row's references need.
-fun choice_fetches(table: Table, panel: Panel) -> List<Command<Message>> {
-    fun fetch_of(column: Column) -> Command<Message>? {
-        if column.kind != "reference" && column.kind != "many" || column.reference.is_empty() {
-            return none
-        }
-        field = column.field
-        fun done(reply: Fetched) -> Message {
-            Message.Choices(field, reply)
-        }
-        fetch("/admin/api/{column.reference}/choices", done)
-    }
-    table.columns.map(fetch_of).present()
 }
 
 // The form's texts after `field` became `text`: a slug column filled from
@@ -986,6 +1792,35 @@ fun row_of(json: Json) -> Row {
     )
 }
 
+fun home_of(json: Json) -> Home {
+    fun count(each: Json) -> Count {
+        Count(
+            each.get("table").as_text() ?? "",
+            each.get("total").as_int() ?? 0,
+            each.get("can_add").as_bool() ?? false,
+        )
+    }
+    Home((json.get("tables").as_array() ?? []).map(count), changes_of(json.get("changes")))
+}
+
+fun changes_of(json: Json) -> List<Change> {
+    fun change(each: Json) -> Change {
+        fun written(name: String) -> String {
+            each.get(name).as_text() ?? ""
+        }
+        Change(
+            written("at"),
+            written("who"),
+            written("table"),
+            each.get("row").as_int() ?? 0,
+            written("label"),
+            written("done"),
+            written("fields"),
+        )
+    }
+    (json.as_array() ?? []).map(change)
+}
+
 fun choices_of(reply: Fetched) -> List<Choice> {
     (reply.json().as_array() ?? []).map(choice_json)
 }
@@ -1059,7 +1894,7 @@ fun text_of(json: Json) -> String {
     }
 }
 
-fun values_of(table: Table, row: Row) -> Map<String, String> {
+fun values_of(zone: Zone, table: Table, row: Row) -> Map<String, String> {
     fun add(found: Map<String, String>, column: Column) -> Map<String, String> {
         if column.kind == "many" {
             return found.with(column.field, links_text(row.many.get(column.field) ?? []))
@@ -1071,19 +1906,31 @@ fun values_of(table: Table, row: Row) -> Map<String, String> {
             }
             return column.variants.fold(found, language)
         }
-        found.with(column.field, form_text(column, text_of(row.values.get(column.field))))
+        found.with(column.field, form_text(zone, column, text_of(row.values.get(column.field))))
     }
     empty: Map<String, String> = Map()
     table.columns.fold(empty, add)
 }
 
 // An instant's form text: `2026-12-15T09:30`, as a `datetime-local` input
-// holds it (in UTC).
-fun form_text(column: Column, text: String) -> String {
-    if column.kind == "instant" && text.length() >= 16 {
-        text.slice(0, 10) + "T" + text.slice(11, 16)
-    } else {
-        text
+// holds it, in the page's zone.
+fun form_text(zone: Zone, column: Column, text: String) -> String {
+    if column.kind == "instant" { local_text(zone, text) } else { text }
+}
+
+// `2026-12-15T14:30:12.5Z` as the zone's clocks show it: `2026-12-15T09:30`.
+fun local_text(zone: Zone, text: String) -> String {
+    match Instant.parse(text) {
+        Failure(_) => text
+        instant => instant.in_zone(zone).date_time.to_string().slice(0, 16)
+    }
+}
+
+// The moment a `datetime-local` input's text is in the zone.
+fun instant_text(zone: Zone, text: String) -> String {
+    match DateTime.parse(text) {
+        Failure(_) => text
+        local => local.in_zone(zone).to_string()
     }
 }
 
@@ -1098,7 +1945,7 @@ fun blank_values(table: Table) -> Map<String, String> {
 // The form as the JSON the API takes. An empty field is left out when the
 // server has a default for it, and sent as `null` when the column is
 // optional.
-fun body_of(table: Table, panel: Panel) -> String {
+fun body_of(zone: Zone, table: Table, panel: Panel) -> String {
     fun field(column: Column) -> Pair<String, Json>? {
         if column.field == "id" || column.kind == "computed" {
             return none
@@ -1143,7 +1990,12 @@ fun body_of(table: Table, panel: Panel) -> String {
             "reference" => Json.Number((text.to_int() ?? 0).to_float())
             "float" => Json.Number(text.to_float() ?? 0.0)
             "bool" => Json.Boolean(text == "true")
-            "instant" => Json.Text(if text.length() == 16 { text + ":00Z" } else { text })
+            "instant" => if text == panel.original.get(column.field) ?? "" && !(panel.row is none) {
+                // Its seconds, which the form does not show, stay.
+                panel.row.values.get(column.field)
+            } else {
+                Json.Text(instant_text(zone, text))
+            }
             "vector" => match parse(text) {
                 Failure(_) => Json.Array([])
                 json => json
@@ -1178,342 +2030,599 @@ fun url_text(text: String) -> String {
 }
 
 // ----- View --------------------------------------------------------------------
+//
+// The classes are those of `admin.css`, served beside the page.
 
 fun box(tag: String, names: String, children: List<Html<Message>>) -> Html<Message> {
     element(tag, attributes = [classes(names)], children = children)
 }
 
+fun nothing() -> Html<Message> {
+    text("")
+}
+
+// A button: `names` says how it looks (`main`, `plain`, `quiet`, `danger`).
+fun push(
+    names: String,
+    label: String,
+    message: Message,
+    more: List<Attribute<Message>> = [],
+) -> Html<Message> {
+    element(
+        "button",
+        attributes = [kind("button"), classes("adm-button {names}"), on_click(message)] + more,
+    ) { label }
+}
+
+// A button showing a sign, with its name for screen readers.
+fun sign_button(
+    names: String,
+    sign: String,
+    label: String,
+    message: Message,
+    more: List<Attribute<Message>> = [],
+) -> Html<Message> {
+    push("adm-sign {names}", sign, message, [aria("label", label)] + more)
+}
+
 fun admin_view(state: State) -> Html<Message> {
     if !state.known {
-        return box("div", "min-h-screen bg-zinc-50 dark:bg-zinc-950", [])
+        return box("div", "adm-page", [])
     }
     if state.who.is_empty() {
         return sign_in_view(state)
     }
-    element(
-        "div",
-        attributes = [
-            classes(
-                "flex h-screen overflow-hidden bg-zinc-50 text-zinc-900 dark:bg-zinc-950 dark:text-zinc-100 antialiased",
-            ),
-            on_key(Message.Key),
-            prevent_keys(["Mod+k"]),
-        ],
-    ) {
+    keys = if state.panels.is_empty() { ["Mod+k"] } else { ["Mod+k", "Mod+s"] }
+    element("div", attributes = [classes("adm-page"), on_key(Message.Key), prevent_keys(keys)]) {
         // For the widgets of the `view_...` methods.
         unsafe_html(state.views.style, tag = "style")
-        sidebar(state)
+        box("div", "adm-side", [menu_view(state)])
         box(
             "main",
-            "flex min-w-0 flex-1 flex-col",
-            [header(state), filters_bar(state), list_view(state), footer(state)],
+            "adm-main",
+            [
+                header_view(state),
+                if state.table.is_empty() { home_view(state) } else { table_view(state) },
+            ],
         )
         panel_view(state)
-        palette_view(state)
+        over_view(state)
         notice_view(state)
     }
 }
 
-fun sign_in_view(state: State) -> Html<Message> {
-    box(
-        "div",
-        "flex min-h-screen items-center justify-center bg-zinc-50 dark:bg-zinc-950 px-4",
+// What lies over the page, one at a time.
+fun over_view(state: State) -> Html<Message> {
+    if !state.leaving.is_empty() || state.signing_out {
+        return asking(
+            "Discard your changes?",
+            "What you changed in this form is not saved.",
+            push("plain", "Keep editing", Message.Stay),
+            push("danger", "Discard", Message.Leave),
+            Message.Stay,
+        )
+    }
+    if state.deleting {
+        count = state.picked.length()
+        return asking(
+            "Delete {count} {if count == 1 { "row" } else { "rows" }}?",
+            "They are deleted for good.",
+            push("plain", "Keep", Message.DeletePicked(false)),
+            push("danger", "Delete", Message.ConfirmDeletePicked),
+            Message.DeletePicked(false),
+        )
+    }
+    if !(state.palette is none) {
+        return palette_view(state)
+    }
+    if state.menu {
+        return over(
+            "adm-from-left",
+            "Menu",
+            Message.Menu(false),
+            [sign_button("adm-shut quiet", "✕", "Close", Message.Menu(false)), menu_view(state)],
+        )
+    }
+    if state.filtering {
+        return filters_view(state)
+    }
+    nothing()
+}
+
+// A dialog over the page: a click beside it closes it, and so does Escape.
+fun over(
+    names: String,
+    label: String,
+    closing: Message,
+    children: List<Html<Message>>,
+) -> Html<Message> {
+    element("div", attributes = [classes("ui-backdrop adm-over {names}"), on_click(closing)]) {
+        element(
+            "div",
+            attributes = [
+                classes("adm-dialog"),
+                role("dialog"),
+                aria("modal", "true"),
+                aria("label", label),
+                tab_index(-1),
+            ],
+            children = children,
+        )
+    }
+}
+
+fun asking(
+    question: String,
+    detail: String,
+    keep: Html<Message>,
+    go_on: Html<Message>,
+    closing: Message,
+) -> Html<Message> {
+    over(
+        "adm-asking",
+        question,
+        closing,
         [
-            element(
-                "form",
-                attributes = [
-                    classes(
-                        "w-full max-w-sm rounded-2xl border border-zinc-200 bg-white p-8 shadow-sm dark:border-zinc-800 dark:bg-zinc-900",
-                    ),
-                    on_submit(Message.SignIn),
-                ],
-            ) {
-                box(
-                    "h1",
-                    "mb-1 text-xl font-semibold text-zinc-900 dark:text-zinc-50",
-                    [text(state.schema.title)],
-                )
-                box("p", "mb-6 text-sm text-zinc-500", [text("Sign in to continue")])
-                box(
-                    "label",
-                    "mb-1 block text-sm font-medium text-zinc-700 dark:text-zinc-300",
-                    [text("Name")],
-                )
-                element(
-                    "input",
-                    attributes = [
-                        classes(input_classes(false)),
-                        value(state.name),
-                        on_input(Message.TypedName),
-                        autofocus(true),
-                        attribute("autocomplete", "username"),
-                    ],
-                )
-                box(
-                    "label",
-                    "mb-1 mt-4 block text-sm font-medium text-zinc-700 dark:text-zinc-300",
-                    [text("Password")],
-                )
-                element(
-                    "input",
-                    attributes = [
-                        classes(input_classes(false)),
-                        kind("password"),
-                        value(state.password),
-                        on_input(Message.TypedPassword),
-                        attribute("autocomplete", "current-password"),
-                    ],
-                )
-                box("p", "mt-3 min-h-5 text-sm text-red-600", [text(state.problem)])
-                element(
-                    "button",
-                    attributes = [
-                        classes(
-                            "mt-2 w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-medium text-white hover:bg-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 dark:focus:ring-offset-zinc-900",
-                        ),
-                    ],
-                ) { "Sign in" }
-            },
+            box("h2", "", [text(question)]),
+            box("p", "", [text(detail)]),
+            box("div", "adm-row adm-end", [keep, go_on]),
         ],
     )
 }
 
-fun input_classes(wrong: Bool) -> String {
-    base = "block w-full rounded-lg border bg-white px-3 py-2 text-sm shadow-sm placeholder:text-zinc-400 focus:outline-none focus:ring-2 dark:bg-zinc-900 "
-    base +
-        (if wrong {
-            "border-red-500 focus:ring-red-500"
-        } else {
-            "border-zinc-300 focus:border-indigo-500 focus:ring-indigo-500/30 dark:border-zinc-700"
-        })
-}
-
-fun sidebar(state: State) -> Html<Message> {
-    fun item(table: Table) -> Html<Message> {
-        chosen = table.slug == state.table
-        names = if chosen {
-            "flex w-full items-center rounded-lg px-3 py-2 text-left text-sm font-medium bg-indigo-50 text-indigo-700 dark:bg-indigo-500/10 dark:text-indigo-300"
-        } else {
-            "flex w-full items-center rounded-lg px-3 py-2 text-left text-sm text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-        }
-        element("button", attributes = [classes(names), on_click(Message.Pick(table.slug))]) {
-            table.label
-        }
+fun sign_in_view(state: State) -> Html<Message> {
+    fun line(
+        field: String,
+        label: String,
+        type_name: String,
+        written: String,
+        typed: (String) -> Message,
+        first: Bool,
+    ) -> Html<Message> {
+        box(
+            "div",
+            "adm-field",
+            [
+                element("label", attributes = [label_for("adm-{field}")]) { label },
+                element(
+                    "input",
+                    attributes = [
+                        id("adm-{field}"),
+                        classes("adm-input"),
+                        kind(type_name),
+                        value(written),
+                        on_input(typed),
+                        autocomplete(if first { "username" } else { "current-password" }),
+                        autofocus(first),
+                    ],
+                ),
+            ],
+        )
     }
     box(
-        "aside",
-        "hidden w-60 shrink-0 flex-col border-r border-zinc-200 bg-white md:flex dark:border-zinc-800 dark:bg-zinc-900",
+        "div",
+        "adm-page adm-sign-in",
         [
-            box(
-                "div",
-                "flex h-14 items-center gap-2 border-b border-zinc-200 px-4 dark:border-zinc-800",
-                [
-                    box(
-                        "div",
-                        "flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-600 text-xs font-bold text-white",
-                        [text(state.schema.title.slice(0, 1).uppercase())],
-                    ),
-                    box("span", "truncate text-sm font-semibold", [text(state.schema.title)]),
-                ],
-            ),
-            element(
-                "button",
-                attributes = [
-                    classes(
-                        "mx-3 mt-3 flex items-center justify-between rounded-lg border border-zinc-200 px-3 py-1.5 text-sm text-zinc-500 hover:border-zinc-300 dark:border-zinc-800 dark:hover:border-zinc-700",
-                    ),
-                    on_click(Message.Jump),
-                ],
-            ) {
-                "Jump to…"
-                box(
-                    "kbd",
-                    "rounded border border-zinc-200 px-1.5 text-xs dark:border-zinc-700",
-                    [text("Ctrl K")],
+            element("form", attributes = [classes("adm-card"), on_submit(Message.SignIn)]) {
+                box("h1", "", [text(state.schema.title)])
+                box("p", "adm-soft", [text("Sign in to go on")])
+                line("name", "Name", "text", state.name, Message.TypedName, true)
+                line(
+                    "password",
+                    "Password",
+                    "password",
+                    state.password,
+                    Message.TypedPassword,
+                    false,
                 )
+                element("p", attributes = [classes("adm-wrong"), role("alert")]) { state.problem }
+                element("button", attributes = [classes("adm-button main adm-wide")]) { "Sign in" }
             },
-            box("nav", "flex-1 space-y-0.5 overflow-y-auto p-3", state.schema.tables.map(item)),
-            box(
-                "div",
-                "flex items-center justify-between border-t border-zinc-200 px-4 py-3 text-sm dark:border-zinc-800",
-                [
-                    box("span", "truncate text-zinc-500", [text(state.who)]),
-                    element(
-                        "button",
-                        attributes = [
-                            classes("text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"),
-                            on_click(Message.SignOut),
-                        ],
-                    ) { "Sign out" },
-                ],
-            ),
         ],
     )
 }
 
-fun header(state: State) -> Html<Message> {
+// The tables, the jump box and the account: beside the page, or over it on
+// a phone.
+fun menu_view(state: State) -> Html<Message> {
+    fun link(slug: String, label: String) -> Html<Message> {
+        element(
+            "a",
+            attributes = [
+                href(if slug.is_empty() { "/admin" } else { "/admin?table={slug}" }),
+                classes(if slug == state.table { "adm-link on" } else { "adm-link" }),
+                aria("current", if slug == state.table { "page" } else { "false" }),
+            ],
+        ) { label }
+    }
+    fun table_link(table: Table) -> Html<Message> {
+        link(table.slug, table.label)
+    }
+    element("nav", attributes = [classes("adm-menu"), aria("label", "Tables")]) {
+        box("p", "adm-title", [text(state.schema.title)])
+        element(
+            "button",
+            attributes = [kind("button"), classes("adm-jump"), on_click(Message.Jump)],
+        ) {
+            text("Jump to…")
+            box("kbd", "", [text("Ctrl K")])
+        }
+        box("div", "adm-links", [link("", "Home")] + state.schema.tables.map(table_link))
+        box(
+            "div",
+            "adm-account",
+            [box("span", "adm-cut", [text(state.who)]), push("quiet", "Sign out", Message.SignOut)],
+        )
+    }
+}
+
+fun header_view(state: State) -> Html<Message> {
     table = current(state)
-    total = state.listing ? " · {state.listing.total}" : ""
+    home = state.table.is_empty()
+    listing = state.listing
     box(
         "header",
-        "flex h-14 shrink-0 items-center gap-3 border-b border-zinc-200 bg-white px-4 dark:border-zinc-800 dark:bg-zinc-900",
+        "adm-header",
         [
+            sign_button("adm-open-menu quiet", "☰", "Menu", Message.Menu(true)),
             box(
                 "h1",
-                "shrink-0 text-base font-semibold",
-                [text(table.label), box("span", "font-normal text-zinc-400", [text(total)])],
-            ),
-            box(
-                "div",
-                "flex-1",
+                "adm-cut",
                 [
-                    if table.searchable {
-                        element(
-                            "input",
-                            attributes = [
-                                classes(
-                                    "w-full max-w-md rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-sm placeholder:text-zinc-400 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:border-zinc-800 dark:bg-zinc-950",
-                                ),
-                                kind("search"),
-                                placeholder("Search {table.label.lowercase()}…"),
-                                value(state.search),
-                                on_input(Message.Search),
-                            ],
-                        )
-                    } else {
-                        text("")
-                    },
+                    text(if home { "Home" } else { table.label }),
+                    box("span", "adm-soft", [text(listing ? " {listing.total}" : "")]),
                 ],
             ),
-            box(
-                "span",
-                "text-xs text-zinc-400",
-                [text(if state.loading { "Loading…" } else { "" })],
-            ),
-            if state.listing ? state.listing.can_add : true {
+            if table.searchable {
                 element(
-                    "button",
+                    "input",
                     attributes = [
-                        classes(
-                            "rounded-lg bg-indigo-600 px-3 py-1.5 text-sm font-medium text-white shadow-sm hover:bg-indigo-500",
-                        ),
-                        on_click(Message.New),
+                        classes("adm-input adm-search"),
+                        kind("search"),
+                        aria("label", "Search {table.label.lowercase()}"),
+                        placeholder("Search {table.label.lowercase()}…"),
+                        value(state.typed),
+                        on_input(Message.Search),
                     ],
-                ) { "New" }
+                )
             } else {
-                text("")
+                nothing()
+            },
+            if !home && (listing ? listing.can_add : false) {
+                push("main adm-new", "New", Message.New)
+            } else {
+                nothing()
             },
         ],
     )
+}
+
+// ----- The home page ---------------------------------------------------------------
+
+fun home_view(state: State) -> Html<Message> {
+    home = state.home ?? return box("div", "adm-body", [loading_rows()])
+    fun card(count: Count) -> Html<Message> {
+        table = table_of(state, count.table)
+        element("a", attributes = [href("/admin?table={count.table}"), classes("adm-count")]) {
+            box("span", "adm-number", [text("{count.total}")])
+            box("span", "", [text(table.label)])
+        }
+    }
+    fun adding(count: Count) -> Html<Message>? {
+        if !count.can_add {
+            return none
+        }
+        name = singular(table_of(state, count.table).label).lowercase()
+        element(
+            "a",
+            attributes = [href("/admin?table={count.table}&id=new"), classes("adm-button plain")],
+        ) { "+ New {name}" }
+    }
+    fun line(change: Change) -> Html<Message> {
+        change_view(state, change, true)
+    }
+    recent = if !state.schema.history {
+        nothing()
+    } else if home.changes.is_empty() {
+        box("p", "adm-soft", [text("Nothing was changed yet.")])
+    } else {
+        box("ul", "adm-changes", home.changes.map(line))
+    }
+    box(
+        "div",
+        "adm-body adm-home",
+        [
+            box("div", "adm-counts", home.tables.map(card)),
+            box("div", "adm-row adm-wrap", home.tables.map(adding).present()),
+            if state.schema.history {
+                box("h2", "", [text("Recent changes")])
+            } else {
+                nothing()
+            },
+            recent,
+        ],
+    )
+}
+
+// A change, with the row it was made to when `named`.
+fun change_view(state: State, change: Change, named: Bool) -> Html<Message> {
+    table = state.schema.tables.find(slug_is(change.table))
+    kind_of_row = table ? singular(table.label).lowercase() : change.table
+    there = change.done != "deleted" && !(table is none)
+    what = if !named {
+        nothing()
+    } else if there {
+        element("a", attributes = [href("/admin?table={change.table}&id={change.row}")]) {
+            change.label
+        }
+    } else {
+        box("strong", "", [text(change.label)])
+    }
+    detail = if named { " {kind_of_row} " } else { "" }
+    fields = if change.fields.is_empty() { "" } else { ": {change.fields}" }
+    box(
+        "li",
+        "",
+        [
+            box(
+                "span",
+                "",
+                [
+                    box("strong", "", [text(change.who)]),
+                    text(" {change.done.lowercase()}{detail}"),
+                    what,
+                    text(fields),
+                ],
+            ),
+            box("time", "adm-soft", [text(shown_time(state.zone, change.at))]),
+        ],
+    )
+}
+
+fun shown_time(zone: Zone, at: String) -> String {
+    local_text(zone, at).replace("T", " ")
+}
+
+// ----- The list --------------------------------------------------------------------
+
+fun table_view(state: State) -> Html<Message> {
+    box(
+        "div",
+        if state.picked.is_empty() { "adm-body" } else { "adm-body adm-picking" },
+        [
+            if state.picked.is_empty() { filters_bar(state) } else { picked_bar(state) },
+            chips_view(state),
+            list_view(state),
+            footer_view(state),
+        ],
+    )
+}
+
+// Filters that stay in sight where there is room.
+fun shown_filters() -> Int {
+    3
 }
 
 fun filters_bar(state: State) -> Html<Message> {
     table = current(state)
-    if table.filters.is_empty() && state.picked.is_empty() {
-        return text("")
+    count = state.filters.length()
+    few = table.filters.length() <= shown_filters()
+    if table.filters.is_empty() && table.list.is_empty() {
+        return nothing()
     }
-    fun filter(field: String) -> Html<Message> {
-        column = table.columns.find(field_is(field)) ??
-            Column(field, field, "string", false, false, "text", false, false)
-        chosen = state.filters.get(field) ?? ""
-        fun changed(text: String) -> Message {
-            Message.Filter(field, text)
-        }
-        fun option(pair: Pair<String, String>) -> Html<Message> {
-            option_of(pair.first, pair.second, chosen)
-        }
-        choices = match column.kind {
-            "bool" => ["true" -> "Yes", "false" -> "No"]
-            "enum" => {
-                fun variant(name: String) -> Pair<String, String> {
-                    name -> name
-                }
-                column.variants.map(variant)
-            }
-            "reference" => {
-                fun choice(each: Choice) -> Pair<String, String> {
-                    "{each.id}" -> each.label
-                }
-                (state.filter_choices.get(field) ?? []).map(choice)
-            }
-            "instant" => ["1" -> "Last 24 hours", "7" -> "Last 7 days", "30" -> "Last 30 days"]
-            _ => []
-        }
-        with_none = if column.optional && column.kind != "instant" {
-            choices.append("none" -> "None")
-        } else {
-            choices
-        }
-        if column.kind == "date" {
-            from = state.filters.get("{field}_from") ?? ""
-            to = state.filters.get("{field}_to") ?? ""
-            fun from_changed(text: String) -> Message {
-                Message.Filter("{field}_from", text)
-            }
-            fun to_changed(text: String) -> Message {
-                Message.Filter("{field}_to", text)
-            }
-            return box(
-                "label",
-                "flex items-center gap-1.5 text-xs text-zinc-500",
-                [
-                    text(column.label),
-                    element(
-                        "input",
-                        attributes = [
-                            classes(filter_classes(!from.is_empty())),
-                            kind("date"),
-                            value(from),
-                            on_change(from_changed),
-                        ],
-                    ),
-                    text("–"),
-                    element(
-                        "input",
-                        attributes = [
-                            classes(filter_classes(!to.is_empty())),
-                            kind("date"),
-                            value(to),
-                            on_change(to_changed),
-                        ],
-                    ),
-                ],
-            )
-        }
-        everything: List<Html<Message>> = [option_of("", "{column.label}: all", chosen)]
-        element(
-            "select",
-            attributes = [
-                classes(filter_classes(!chosen.is_empty())),
-                value(chosen),
-                on_change(changed),
-            ],
-            children = everything.append_all(with_none.map(option)),
-        )
-    }
-    fun action(name: String) -> Html<Message> {
-        element(
-            "button",
-            attributes = [
-                classes(
-                    "rounded-lg border border-indigo-200 bg-white px-3 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50 dark:border-indigo-500/30 dark:bg-transparent dark:text-indigo-300",
-                ),
-                on_click(Message.Act(name)),
-            ],
-        ) { words(name) }
-    }
-    actions = if state.picked.is_empty() {
-        []
-    } else {
-        [
-            box("span", "ml-auto text-xs text-zinc-500", [text("{state.picked.length()} picked")]),
-        ].append_all(table.actions.map(action))
+    fun one(field: String) -> Html<Message> {
+        filter_view(state, column_of(table, field), false)
     }
     box(
         "div",
-        "flex shrink-0 flex-wrap items-center gap-2 border-b border-zinc-200 bg-white px-4 py-2 dark:border-zinc-800 dark:bg-zinc-900",
-        table.filters.map(filter).append_all(actions),
+        "adm-filters",
+        [
+            box("div", "adm-inline", table.filters.take(shown_filters()).map(one)),
+            element(
+                "button",
+                attributes = [
+                    id("adm-filters"),
+                    kind("button"),
+                    classes(if few { "adm-button plain adm-few" } else { "adm-button plain" }),
+                    aria("haspopup", "dialog"),
+                    on_click(Message.Filtering(true)),
+                ],
+            ) {
+                text(if table.filters.is_empty() { "Sort" } else { "Filters" })
+                if count == 0 { nothing() } else { box("span", "adm-badge", [text("{count}")]) }
+            },
+            box(
+                "span",
+                "adm-soft adm-loading",
+                [text(if state.loading && !(state.listing is none) { "Loading…" } else { "" })],
+            ),
+        ],
     )
+}
+
+// Every filter, and the order: over the page.
+fun filters_view(state: State) -> Html<Message> {
+    table = current(state)
+    fun one(field: String) -> Html<Message> {
+        filter_view(state, column_of(table, field), true)
+    }
+    fun sortable(field: String) -> Bool {
+        column_of(table, field).kind != "computed"
+    }
+    fun orders(field: String) -> List<Html<Message>> {
+        label = column_of(table, field).label
+        [
+            option_of(field, "{label}, smallest first", state.sort),
+            option_of("-{field}", "{label}, largest first", state.sort),
+        ]
+    }
+    usual: List<Html<Message>> = [option_of("", "As usual", state.sort)]
+    over(
+        "adm-from-below",
+        "Filters",
+        Message.Filtering(false),
+        [
+            box(
+                "div",
+                "adm-row adm-between",
+                [
+                    box(
+                        "h2",
+                        "",
+                        [text(if table.filters.is_empty() { "Sort" } else { "Filters" })],
+                    ),
+                    sign_button("quiet", "✕", "Close", Message.Filtering(false)),
+                ],
+            ),
+            box("div", "adm-fields", table.filters.map(one)),
+            box(
+                "div",
+                "adm-field",
+                [
+                    element("label", attributes = [label_for("adm-sort")]) { "Order" },
+                    element(
+                        "select",
+                        attributes = [
+                            id("adm-sort"),
+                            classes("adm-input"),
+                            value(state.sort),
+                            on_change(Message.SortBy),
+                        ],
+                        children = usual + table.list.filter(sortable).flat_map(orders),
+                    ),
+                ],
+            ),
+            box(
+                "div",
+                "adm-row adm-end",
+                [
+                    if state.filters.is_empty() {
+                        nothing()
+                    } else {
+                        push("quiet", "Clear all", Message.ClearFilters)
+                    },
+                    push("main", "Done", Message.Filtering(false)),
+                ],
+            ),
+        ],
+    )
+}
+
+// What a filter offers: its values, and what each is called.
+fun filter_choices(column: Column) -> List<Pair<String, String>> {
+    choices = match column.kind {
+        "bool" => ["true" -> "Yes", "false" -> "No"]
+        "enum" => {
+            fun variant(name: String) -> Pair<String, String> {
+                name -> name
+            }
+            column.variants.map(variant)
+        }
+        "instant" => ["1" -> "Last 24 hours", "7" -> "Last 7 days", "30" -> "Last 30 days"]
+        _ => []
+    }
+    if column.optional && column.kind != "instant" {
+        choices.append("none" -> "None")
+    } else {
+        choices
+    }
+}
+
+fun filter_view(state: State, column: Column, inside: Bool) -> Html<Message> {
+    field = column.field
+    // The same filter may be in the bar and over the page.
+    named = if inside { "adm-in-{field}" } else { "adm-by-{field}" }
+    chosen = state.filters.get(field) ?? ""
+    fun changed(written: String) -> Message {
+        Message.Filter(field, written)
+    }
+    fun framed(control: Html<Message>) -> Html<Message> {
+        box(
+            "div",
+            if inside { "adm-field" } else { "adm-filter" },
+            [
+                if inside {
+                    element("label", attributes = [label_for(named)]) { column.label }
+                } else {
+                    nothing()
+                },
+                control,
+            ],
+        )
+    }
+    look = if chosen.is_empty() { "adm-input" } else { "adm-input on" }
+    match column.kind {
+        "date" => {
+            fun day(end: String, label: String) -> Html<Message> {
+                fun moved(written: String) -> Message {
+                    Message.Filter("{field}_{end}", written)
+                }
+                given = state.filters.get("{field}_{end}") ?? ""
+                element(
+                    "input",
+                    attributes = [
+                        id(if end == "from" { named } else { "{named}-to" }),
+                        classes(if given.is_empty() { "adm-input" } else { "adm-input on" }),
+                        kind("date"),
+                        aria("label", "{column.label} {label}"),
+                        value(given),
+                        on_change(moved),
+                    ],
+                )
+            }
+            framed(
+                box(
+                    "div",
+                    "adm-row adm-days",
+                    [
+                        if inside {
+                            nothing()
+                        } else {
+                            box("span", "adm-soft", [text(column.label)])
+                        },
+                        day("from", "from"),
+                        text("–"),
+                        day("to", "to"),
+                    ],
+                ),
+            )
+        }
+        "reference" => {
+            label = if chosen.is_empty() {
+                if inside { "All" } else { "{column.label}: all" }
+            } else {
+                filter_label(state, field, chosen)
+            }
+            // Its list opens where it was asked for: the bar, or the sheet.
+            open = state.picker ?
+                state.picker.place == "filter" &&
+                    state.picker.field == field &&
+                    state.filtering == inside
+                : false
+            framed(choose_view(state, column, "filter", named, label, look, open, []))
+        }
+        _ => {
+            fun option(pair: Pair<String, String>) -> Html<Message> {
+                option_of(pair.first, pair.second, chosen)
+            }
+            all: List<Html<Message>> = [
+                option_of("", if inside { "All" } else { "{column.label}: all" }, chosen),
+            ]
+            framed(
+                element(
+                    "select",
+                    attributes = [
+                        id(named),
+                        classes(look),
+                        aria("label", column.label),
+                        value(chosen),
+                        on_change(changed),
+                    ],
+                    children = all + filter_choices(column).map(option),
+                ),
+            )
+        }
+    }
 }
 
 // An option of a select, picked when its value is the select's.
@@ -1523,168 +2632,296 @@ fun option_of(name: String, label: String, chosen: String) -> Html<Message> {
     }
 }
 
-fun filter_classes(on: Bool) -> String {
-    base = "rounded-lg border px-2 py-1 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/30 "
-    base +
-        (if on {
-            "border-indigo-300 bg-indigo-50 text-indigo-700 dark:border-indigo-500/40 dark:bg-indigo-500/10 dark:text-indigo-300"
+// What a filter's value is called.
+fun filter_label(state: State, field: String, chosen: String) -> String {
+    if chosen == "none" {
+        return "None"
+    }
+    column = column_of(current(state), field)
+    if column.kind == "reference" {
+        return state.filter_names.get("{field}:{chosen}") ?? "#{chosen}"
+    }
+    fun same(pair: Pair<String, String>) -> Bool {
+        pair.first == chosen
+    }
+    found = filter_choices(column).find(same)
+    found ? found.second : chosen
+}
+
+// The filters in force, each with a button taking it off.
+fun chips_view(state: State) -> Html<Message> {
+    if state.filters.is_empty() || !state.picked.is_empty() {
+        return nothing()
+    }
+    table = current(state)
+    fun chip(each: Pair<String, String>) -> Html<Message> {
+        field = each.first
+        whole = table.columns.any(field_is(field))
+        split = field.length() - (if field.ends_with("_from") { 5 } else { 3 })
+        label = if whole {
+            "{column_of(table, field).label}: {filter_label(state, field, each.second)}"
         } else {
-            "border-zinc-200 bg-white text-zinc-600 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-300"
-        })
+            // One end of a date: `day_from`, `day_to`.
+            name = column_of(table, field.slice(0, split)).label
+            "{name} {if field.ends_with("_from") { "from" } else { "to" }} {each.second}"
+        }
+        element(
+            "button",
+            attributes = [
+                kind("button"),
+                classes("adm-chip"),
+                aria("label", "Remove the filter {label}"),
+                on_click(Message.Filter(field, "")),
+            ],
+        ) {
+            box("span", "adm-cut", [text(label)])
+            text(" ×")
+        }
+    }
+    box("div", "adm-chips", state.filters.entries().map(chip))
+}
+
+// What can be done with the rows picked: in place of the filters, or at the
+// bottom of a phone's screen.
+fun picked_bar(state: State) -> Html<Message> {
+    table = current(state)
+    count = state.picked.length()
+    total = state.listing ? state.listing.total : 0
+    fun action(name: String) -> Html<Message> {
+        push("plain", words(name), Message.Act(name))
+    }
+    fun kept(row: Row) -> Bool {
+        state.picked.contains(row.id) && !row.can_delete
+    }
+    some_kept = state.listing ? state.listing.rows.any(kept) : false
+    element(
+        "div",
+        attributes = [classes("adm-picked"), role("toolbar"), aria("label", "Picked rows")],
+    ) {
+        box("strong", "", [text("{count} picked")])
+        push("quiet", "Clear", Message.ClearPicked)
+        if count < total && total <= 1000 {
+            push("quiet", "Pick all {total}", Message.PickAll)
+        } else {
+            nothing()
+        }
+        box(
+            "div",
+            "adm-row adm-actions",
+            table.actions.map(action) +
+                [
+                    export_link(state, state.picked, "CSV"),
+                    if some_kept {
+                        nothing()
+                    } else {
+                        push("danger", "Delete", Message.DeletePicked(true))
+                    },
+                ],
+        )
+    }
+}
+
+fun export_link(state: State, ids: List<Int>, label: String) -> Html<Message> {
+    element(
+        "a",
+        attributes = [
+            classes("adm-button plain"),
+            href(export_url(state, ids)),
+            attribute("download", "{state.table}.csv"),
+        ],
+    ) { label }
 }
 
 fun list_view(state: State) -> Html<Message> {
     table = current(state)
-    listing = state.listing
-    listing? {
-        if listing.rows.is_empty() {
-            return box(
-                "div",
-                "flex flex-1 items-center justify-center text-sm text-zinc-500",
-                [
-                    text(if state.search.is_empty() && state.filters.is_empty() {
-                        "No {table.label.lowercase()} yet."
-                    } else {
-                        "Nothing matches."
-                    }),
-                ],
-            )
-        }
-        fun column_of(field: String) -> Column {
-            table.columns.find(field_is(field)) ??
-                Column(field, field, "string", false, false, "text", false, false)
-        }
-        columns = table.list.map(column_of)
-        fun heading(column: Column) -> Html<Message> {
-            arrow = if state.sort == column.field {
-                " ↑"
-            } else {
-                if state.sort == "-{column.field}" { " ↓" } else { "" }
-            }
-            element(
-                "th",
-                attributes = [
-                    classes(
-                        "sticky top-0 z-10 border-b border-zinc-200 bg-zinc-50/95 px-4 py-2 text-left text-xs font-medium uppercase tracking-wide text-zinc-500 backdrop-blur dark:border-zinc-800 dark:bg-zinc-950/95",
-                    ),
-                ],
-            ) {
-                // The server computes it per row, so it does not sort.
-                if column.kind == "computed" {
-                    text(column.label)
-                } else {
-                    element(
-                        "button",
-                        attributes = [
-                            classes("hover:text-zinc-900 dark:hover:text-zinc-100"),
-                            on_click(Message.Sort(column.field)),
-                        ],
-                    ) { column.label + arrow }
-                }
-            }
-        }
-        all_picked = listing.rows.length() > 0 && state.picked.length() == listing.rows.length()
-        picking = !table.actions.is_empty()
-        fun line(row: Row) -> Html<Message> {
-            chosen = state.panel ? state.panel.id == row.id : false
-            picked = state.picked.contains(row.id)
-            fun cell(column: Column) -> Html<Message> {
-                if row.can_edit && table.editable.contains(column.field) {
-                    return element("td", attributes = [classes("px-4 py-1.5")]) {
-                        list_input(column, row)
-                    }
-                }
-                element(
-                    "td",
-                    attributes = [
-                        classes("max-w-xs truncate px-4 py-2.5"),
-                        on_click(Message.Open(row.id)),
-                    ],
-                ) { cell_view(state, table, column, row) }
-            }
-            fun ticked(on: Bool) -> Message {
-                Message.Toggle(row.id, on)
-            }
-            tick = if picking {
-                [
-                    element("td", attributes = [classes("w-10 px-4 py-2.5")]) {
-                        element(
-                            "input",
-                            attributes = [
-                                kind("checkbox"),
-                                classes("rounded border-zinc-300"),
-                                checked(picked),
-                                on_check(ticked),
-                            ],
-                        )
-                    },
-                ]
-            } else {
-                []
-            }
-            names = if chosen {
-                "cursor-pointer bg-indigo-50/70 dark:bg-indigo-500/10"
-            } else {
-                "cursor-pointer hover:bg-zinc-100/70 dark:hover:bg-zinc-800/50"
-            }
-            element(
-                "tr",
-                attributes = [classes(names)],
-                children = tick.append_all(columns.map(cell)),
-            )
-        }
-        head_tick = if picking {
-            [
-                element(
-                    "th",
-                    attributes = [
-                        classes(
-                            "sticky top-0 z-10 w-10 border-b border-zinc-200 bg-zinc-50/95 px-4 py-2 dark:border-zinc-800 dark:bg-zinc-950/95",
-                        ),
-                    ],
-                ) {
-                    element(
-                        "input",
-                        attributes = [
-                            kind("checkbox"),
-                            classes("rounded border-zinc-300"),
-                            checked(all_picked),
-                            on_check(Message.ToggleAll),
-                        ],
-                    )
-                },
-            ]
-        } else {
-            []
-        }
+    listing = state.listing ?? return box("div", "adm-scroll", [loading_rows()])
+    if listing.rows.is_empty() {
         return box(
             "div",
-            "flex-1 overflow-auto",
+            "adm-scroll adm-none",
             [
-                element(
-                    "table",
-                    attributes = [classes("w-full border-separate border-spacing-0 text-sm")],
-                ) {
-                    element("thead") {
-                        element("tr", children = head_tick.append_all(columns.map(heading)))
-                    }
-                    element(
-                        "tbody",
-                        attributes = [classes("divide-y divide-zinc-100 dark:divide-zinc-800/60")],
-                        children = listing.rows.map(line),
-                    )
+                box(
+                    "p",
+                    "",
+                    [
+                        text(if state.search.is_empty() && state.filters.is_empty() {
+                            "No {table.label.lowercase()} yet."
+                        } else {
+                            "Nothing matches."
+                        }),
+                    ],
+                ),
+                if state.filters.is_empty() {
+                    nothing()
+                } else {
+                    push("plain", "Clear the filters", Message.ClearFilters)
                 },
             ],
         )
     }
-    box("div", "flex-1", [loading_rows()])
+    fun named(field: String) -> Column {
+        column_of(table, field)
+    }
+    columns = table.list.map(named)
+    fun heading(column: Column) -> Html<Message> {
+        up = state.sort == column.field
+        down = state.sort == "-{column.field}"
+        order = if up {
+            "ascending"
+        } else if down {
+            "descending"
+        } else {
+            "none"
+        }
+        element("th", attributes = [attribute("scope", "col"), aria("sort", order)]) {
+            // The server computes it per row, so it does not sort.
+            if column.kind == "computed" {
+                text(column.label)
+            } else {
+                push(
+                    "adm-heading",
+                    column.label +
+                        (if up {
+                            " ↑"
+                        } else if down {
+                            " ↓"
+                        } else {
+                            ""
+                        }),
+                    Message.Sort(column.field),
+                )
+            }
+        }
+    }
+    fun is_picked(row: Row) -> Bool {
+        state.picked.contains(row.id)
+    }
+    tick: List<Html<Message>> = [
+        element("th", attributes = [classes("adm-tick")]) {
+            checkbox(listing.rows.all(is_picked), "Pick every row of the page", Message.ToggleAll)
+        },
+    ]
+    fun line(row: Row) -> Html<Message> {
+        row_view(state, table, columns, row)
+    }
+    element("div", attributes = [classes("adm-scroll")]) {
+        element("table", attributes = [classes("adm-table")]) {
+            element("thead") { element("tr", children = tick + columns.map(heading)) }
+            element("tbody", children = listing.rows.map(line))
+        }
+    }
+}
+
+fun checkbox(on: Bool, label: String, ticked: (Bool) -> Message) -> Html<Message> {
+    element("label", attributes = [classes("adm-box")]) {
+        element(
+            "input",
+            attributes = [kind("checkbox"), checked(on), aria("label", label), on_check(ticked)],
+        )
+    }
+}
+
+// A row: a line of the table, or a card on a phone, where its picture is on
+// the side, its name on top, and the first three other columns under it.
+fun row_view(state: State, table: Table, columns: List<Column>, row: Row) -> Html<Message> {
+    fun is_picture(column: Column) -> Bool {
+        column.widget == "image"
+    }
+    fun is_name(column: Column) -> Bool {
+        !is_picture(column)
+    }
+    picture = columns.find(is_picture)
+    name = columns.find(is_name)
+    fun rest(column: Column) -> Bool {
+        !(picture ? picture.field == column.field : false) &&
+            !(name ? name.field == column.field : false)
+    }
+    fun field_name(column: Column) -> String {
+        column.field
+    }
+    seen = columns.filter(rest).take(3).map(field_name)
+    first_panel = state.panels.first()
+    open = first_panel ? first_panel.id == row.id : false
+    picked = state.picked.contains(row.id)
+    fun ticked(on: Bool) -> Message {
+        Message.Toggle(row.id, on)
+    }
+    first = columns.first()
+    fun cell(column: Column) -> Html<Message> {
+        editable = row.can_edit && table.editable.contains(column.field)
+        place = if name ? name.field == column.field : false {
+            "adm-name"
+        } else if picture ? picture.field == column.field : false {
+            "adm-picture"
+        } else if seen.contains(column.field) {
+            "adm-seen"
+        } else {
+            "adm-more"
+        }
+        // Says what a value is where the column has no heading.
+        told = column.kind != "enum" && column.kind != "reference" || editable
+        blank = !editable && is_blank(column, row)
+        names = "{place}{if told { " adm-told" } else { "" }}{if blank { " adm-blank" } else { "" }}"
+        content = if editable {
+            list_input(state.zone, column, row)
+        } else {
+            cell_view(state, table, column, row)
+        }
+        // For the keyboard: a click anywhere on the row opens it too.
+        opener = if first ? first.field == column.field : false {
+            element(
+                "button",
+                attributes = [
+                    id("adm-row-{row.id}"),
+                    kind("button"),
+                    classes("adm-opener"),
+                    on_click(Message.Open(row.id)),
+                ],
+            ) { "Open {row.label}" }
+        } else {
+            nothing()
+        }
+        opening: List<Attribute<Message>> = if editable {
+            []
+        } else {
+            [on_click(Message.Open(row.id))]
+        }
+        element("td", attributes = [classes(names), data("label", column.label)] + opening) {
+            opener
+            content
+        }
+    }
+    names = "{if open { "on" } else { "" }}{if picked { " picked" } else { "" }}"
+    tick: List<Html<Message>> = [
+        element("td", attributes = [classes("adm-tick")]) {
+            checkbox(picked, "Pick {row.label}", ticked)
+        },
+    ]
+    element("tr", attributes = [classes(names)], children = tick + columns.map(cell))
+}
+
+fun is_blank(column: Column, row: Row) -> Bool {
+    if column.kind == "computed" || column.custom {
+        return false
+    }
+    text_of(shown_json(column, row)).is_empty()
+}
+
+// A column's value: a translated one's in the default language.
+fun shown_json(column: Column, row: Row) -> Json {
+    whole = row.values.get(column.field)
+    if column.kind == "translated" { whole.get(column.variants.first() ?? "") } else { whole }
 }
 
 fun loading_rows() -> Html<Message> {
     fun bar(index: Int) -> Html<Message> {
-        box("div", "h-9 animate-pulse rounded bg-zinc-100 dark:bg-zinc-900", [])
+        box("div", "adm-bar", [])
     }
-    box("div", "space-y-2 p-4", [1, 2, 3, 4, 5, 6].map(bar))
+    element(
+        "div",
+        attributes = [classes("adm-bars"), role("status"), aria("label", "Loading")],
+        children = [1, 2, 3, 4, 5, 6].map(bar),
+    )
 }
 
 // A cell of the list: the table's own view of it, or its value.
@@ -1698,672 +2935,992 @@ fun cell_view(state: State, table: Table, column: Column, row: Row) -> Html<Mess
             return custom
         }
     }
-    whole = row.values.get(column.field)
-    // A translated column shows its default language.
-    json = if column.kind == "translated" {
-        whole.get(column.variants.first() ?? "")
-    } else {
-        whole
-    }
-    if json.is_null() {
-        return box("span", "text-zinc-300 dark:text-zinc-600", [text("—")])
+    json = shown_json(column, row)
+    written = text_of(json)
+    if written.is_empty() {
+        return box("span", "adm-soft", [text("—")])
     }
     match column.kind {
-        "bool" => if json.as_bool() ?? false {
-            box(
-                "span",
-                "inline-flex h-5 items-center rounded-full bg-emerald-50 px-2 text-xs font-medium text-emerald-700 dark:bg-emerald-500/10 dark:text-emerald-300",
-                [text("Yes")],
-            )
+        "bool" => if written == "true" {
+            box("span", "adm-mark yes", [text("Yes")])
         } else {
-            box(
-                "span",
-                "inline-flex h-5 items-center rounded-full bg-zinc-100 px-2 text-xs font-medium text-zinc-500 dark:bg-zinc-800",
-                [text("No")],
-            )
+            box("span", "adm-mark", [text("No")])
         }
-        "enum" => box(
-            "span",
-            "inline-flex h-5 items-center rounded-full bg-indigo-50 px-2 text-xs font-medium text-indigo-700 dark:bg-indigo-500/10 dark:text-indigo-300",
-            [text(text_of(json))],
-        )
-        "reference" => box(
-            "span",
-            "text-indigo-600 dark:text-indigo-400",
-            [text(row.labels.get(column.field) ?? text_of(json))],
-        )
-        "instant" => box(
-            "span",
-            "tabular-nums text-zinc-600 dark:text-zinc-400",
-            [text(form_text(column, text_of(json)).replace("T", " "))],
-        )
-        "date" => box(
-            "span",
-            "tabular-nums text-zinc-600 dark:text-zinc-400",
-            [text(text_of(json))],
-        )
-        "int" => box("span", "tabular-nums", [text(text_of(json))])
-        "float" => box("span", "tabular-nums", [text(text_of(json))])
-        _ => if column.widget == "image" && !text_of(json).is_empty() {
+        "enum" => box("span", "adm-mark some", [text(written)])
+        "reference" => text(row.labels.get(column.field) ?? written)
+        "instant" => element(
+            "time",
+            attributes = [attribute("title", "{written} ({state.zone.name})")],
+        ) { shown_time(state.zone, written) }
+        _ => if column.widget == "image" {
             element(
                 "img",
                 attributes = [
-                    attribute("src", "/media/{text_of(json)}"),
+                    attribute("src", "/media/{written}"),
                     attribute("alt", ""),
                     attribute("loading", "lazy"),
-                    classes("h-8 w-8 rounded object-cover"),
+                    classes("adm-thumb"),
                 ],
             )
-        } else if column.field == table.list.first() ?? "" {
-            box("span", "font-medium", [text(text_of(json))])
         } else {
-            text(text_of(json))
+            text(written)
         }
     }
 }
 
 // A column changed from the list (`editable`): saved when it changes.
-fun list_input(column: Column, row: Row) -> Html<Message> {
-    current_text = form_text(column, text_of(row.values.get(column.field)))
-    fun edited(text: String) -> Message {
-        Message.ListEdit(row.id, column.field, text)
+fun list_input(zone: Zone, column: Column, row: Row) -> Html<Message> {
+    written = form_text(zone, column, text_of(row.values.get(column.field)))
+    fun edited(given: String) -> Message {
+        Message.ListEdit(row.id, column.field, given)
     }
     fun ticked(on: Bool) -> Message {
         Message.ListEdit(row.id, column.field, if on { "true" } else { "false" })
     }
-    names = "w-full min-w-20 rounded-md border border-zinc-200 bg-white px-2 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-indigo-500/30 dark:border-zinc-800 dark:bg-zinc-900"
+    named = [aria("label", "{column.label} of {row.label}")]
     match column.kind {
-        "bool" => element(
-            "input",
-            attributes = [
-                kind("checkbox"),
-                classes("h-4 w-4 rounded border-zinc-300 text-indigo-600"),
-                checked(current_text == "true"),
-                attribute("aria-label", column.label),
-                on_check(ticked),
-            ],
-        )
-        "enum" => {
-            fun option(name: String) -> Html<Message> {
-                option_of(name, name, current_text)
-            }
-            first: List<Html<Message>> = if column.optional || current_text.is_empty() {
-                [option_of("", "—", current_text)]
-            } else {
-                []
-            }
-            element(
-                "select",
-                attributes = [classes(names), value(current_text), on_change(edited)],
-                children = first.append_all(column.variants.map(option)),
-            )
-        }
-        "date" => element(
-            "input",
-            attributes = [classes(names), kind("date"), value(current_text), on_change(edited)],
-        )
-        "int" => element(
-            "input",
-            attributes = [
-                classes(names + " w-24"),
-                kind("number"),
-                attribute("step", "1"),
-                value(current_text),
-                on_change(edited),
-            ],
-        )
-        "float" => element(
-            "input",
-            attributes = [
-                classes(names + " w-24"),
-                kind("number"),
-                attribute("step", "any"),
-                value(current_text),
-                on_change(edited),
-            ],
-        )
-        _ => element(
-            "input",
-            attributes = [
-                classes(names),
-                kind(if column.widget == "text" { "text" } else { column.widget }),
-                value(current_text),
-                on_change(edited),
-            ],
-        )
+        "bool" => checkbox(written == "true", "{column.label} of {row.label}", ticked)
+        "enum" => variants_select(column, written, named + [on_change(edited)], "")
+        _ => plain_input(column, written, named + [on_change(edited)], "")
     }
 }
 
-fun footer(state: State) -> Html<Message> {
-    listing = state.listing
-    listing? {
-        if listing.pages <= 1 {
-            return text("")
+fun variants_select(
+    column: Column,
+    written: String,
+    more: List<Attribute<Message>>,
+    names: String,
+) -> Html<Message> {
+    fun option(name: String) -> Html<Message> {
+        option_of(name, name, written)
+    }
+    first: List<Html<Message>> = if column.optional || written.is_empty() {
+        [option_of("", "—", written)]
+    } else {
+        []
+    }
+    element(
+        "select",
+        attributes = [classes("adm-input {names}"), value(written)] + more,
+        children = first + column.variants.map(option),
+    )
+}
+
+// The browser's input for a column of one line.
+fun plain_input(
+    column: Column,
+    written: String,
+    more: List<Attribute<Message>>,
+    names: String,
+) -> Html<Message> {
+    own: List<Attribute<Message>> = match column.kind {
+        "date" => [kind("date")]
+        "instant" => [kind("datetime-local")]
+        "int" => [kind("number"), attribute("step", "1"), attribute("inputmode", "numeric")]
+        "float" => [kind("number"), attribute("step", "any"), attribute("inputmode", "decimal")]
+        _ => match column.widget {
+            "password" => [kind("password"), autocomplete("new-password")]
+            "email" => [kind("email")]
+            "url" => [kind("url")]
+            "color" => [kind("color")]
+            _ => [kind("text")]
         }
-        button_classes = "rounded-lg border border-zinc-200 px-3 py-1 text-sm disabled:opacity-40 dark:border-zinc-800"
-        return box(
-            "footer",
-            "flex shrink-0 items-center justify-between border-t border-zinc-200 bg-white px-4 py-2 text-sm text-zinc-500 dark:border-zinc-800 dark:bg-zinc-900",
+    }
+    element("input", attributes = [classes("adm-input {names}"), value(written)] + own + more)
+}
+
+fun footer_view(state: State) -> Html<Message> {
+    table = current(state)
+    listing = state.listing ?? return nothing()
+    fun has_time(field: String) -> Bool {
+        column_of(table, field).kind == "instant"
+    }
+    zone = if table.list.any(has_time) { "Times in {state.zone.name}" } else { "" }
+    pages = if listing.pages <= 1 {
+        nothing()
+    } else {
+        box(
+            "div",
+            "adm-row",
             [
-                text("Page {listing.page} of {listing.pages}"),
-                box(
-                    "div",
-                    "flex gap-2",
-                    [
-                        element(
-                            "button",
-                            attributes = [
-                                classes(button_classes),
-                                disabled(listing.page <= 1),
-                                on_click(Message.Page(listing.page - 1)),
-                            ],
-                        ) { "Previous" },
-                        element(
-                            "button",
-                            attributes = [
-                                classes(button_classes),
-                                disabled(listing.page >= listing.pages),
-                                on_click(Message.Page(listing.page + 1)),
-                            ],
-                        ) { "Next" },
-                    ],
+                sign_button(
+                    "plain",
+                    "‹",
+                    "Previous page",
+                    Message.Page(listing.page - 1),
+                    [disabled(listing.page <= 1)],
+                ),
+                box("span", "", [text("{listing.page} of {listing.pages}")]),
+                sign_button(
+                    "plain",
+                    "›",
+                    "Next page",
+                    Message.Page(listing.page + 1),
+                    [disabled(listing.page >= listing.pages)],
                 ),
             ],
         )
     }
-    text("")
+    box(
+        "footer",
+        "adm-footer",
+        [
+            if listing.total == 0 { nothing() } else { export_link(state, [], "Export CSV") },
+            box("span", "adm-soft adm-zone", [text(zone)]),
+            pages,
+        ],
+    )
 }
+
+// ----- A row's panel ---------------------------------------------------------------
 
 fun panel_view(state: State) -> Html<Message> {
-    panel = state.panel
-    panel? {
-        table = current(state)
-        row = panel.row
-        editable = row ? row.can_edit : true
-        fun field_view(column: Column) -> Html<Message> {
-            field_input(state, table, panel, column, editable)
-        }
-        loaded = panel.id == 0 || !(row is none)
-        heading = if panel.id == 0 {
-            "New {singular(table.label).lowercase()}"
-        } else {
-            row ? row.label : "…"
-        }
-        custom = row? {
-            if table.panel { state.views.panel(table.slug, row.values) } else { none }
-        } else {
-            none
-        }
-        deletable = row ? row.can_delete : false
-        buttons = if panel.confirming {
+    panel = state.panels.last() ?? return nothing()
+    table = table_of(state, panel.table)
+    row = panel.row
+    loaded = panel.id == 0 || !(row is none)
+    name = singular(table.label)
+    heading = if panel.id == 0 {
+        "New {name.lowercase()}"
+    } else {
+        row ? row.label : "…"
+    }
+    below = state.panels.get(state.panels.length() - 2)
+    wide = state.views.preview is none || !table.columns.any(is_markdown)
+    fun related(each: Related) -> Html<Message> {
+        related_view(state, panel, each)
+    }
+    custom = if table.panel && !(row is none) {
+        state.views.panel(table.slug, row.values)
+    } else {
+        none
+    }
+    editable = row ? row.can_edit : true
+    parts: List<Html<Message>> = if loaded {
+        [
+            custom? { box("div", "adm-custom", [custom]) } else { nothing() },
+            form_view(state, table, panel, editable),
+            box("div", "", if panel.id == 0 { [] } else { table.related.map(related) }),
+            history_view(state, panel),
+        ]
+    } else {
+        [
+            element("p", attributes = [classes("adm-wrong"), role("alert")]) { panel.problem },
+            if panel.problem.is_empty() { loading_rows() } else { nothing() },
+        ]
+    }
+    element(
+        "aside",
+        attributes = [
+            id("adm-panel"),
+            classes(if wide { "adm-panel" } else { "adm-panel adm-broad" }),
+            role("dialog"),
+            attribute("aria-labelledby", "adm-panel-name"),
+            tab_index(-1),
+        ],
+    ) {
+        box(
+            "div",
+            "adm-panel-top",
             [
-                box("span", "mr-auto text-sm text-red-600", [text("Delete this for good?")]),
-                element(
-                    "button",
-                    attributes = [
-                        classes(
-                            "rounded-lg px-3 py-1.5 text-sm text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800",
-                        ),
-                        on_click(Message.Close),
-                    ],
-                ) { "Keep" },
-                element(
-                    "button",
-                    attributes = [
-                        classes(
-                            "rounded-lg bg-red-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-red-500",
-                        ),
-                        on_click(Message.ConfirmDelete),
-                    ],
-                ) { "Delete" },
-            ]
-        } else {
-            [
-                if deletable && panel.id != 0 {
-                    element(
-                        "button",
-                        attributes = [
-                            classes(
-                                "mr-auto rounded-lg px-3 py-1.5 text-sm text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10",
-                            ),
-                            on_click(Message.Delete),
-                        ],
-                    ) { "Delete" }
+                below? {
+                    behind = below.row
+                    sign_button(
+                        "quiet",
+                        "‹",
+                        "Back to {behind ? behind.label : "the row before"}",
+                        Message.Close,
+                    )
                 } else {
-                    box("span", "mr-auto", [])
+                    nothing()
                 },
-                element(
-                    "button",
-                    attributes = [
-                        classes(
-                            "rounded-lg px-3 py-1.5 text-sm text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800",
-                        ),
-                        on_click(Message.Close),
-                    ],
-                ) { "Close" },
-                element(
-                    "button",
-                    attributes = [
-                        classes(
-                            "rounded-lg bg-indigo-600 px-4 py-1.5 text-sm font-medium text-white shadow-sm hover:bg-indigo-500 disabled:opacity-50",
-                        ),
-                        disabled(!editable || panel.saving),
-                        on_click(Message.Save),
-                    ],
-                ) { if panel.saving { "Saving…" } else { "Save" } },
-            ]
-        }
-        return box(
-            "aside",
-            "fixed inset-y-0 right-0 z-30 flex w-full max-w-md flex-col border-l border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900",
-            [
                 box(
                     "div",
-                    "flex h-14 shrink-0 items-center justify-between border-b border-zinc-200 px-5 dark:border-zinc-800",
+                    "adm-panel-name",
                     [
-                        box("h2", "truncate text-base font-semibold", [text(heading)]),
-                        element(
-                            "button",
-                            attributes = [
-                                classes(
-                                    "rounded-lg p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800",
-                                ),
-                                on_click(Message.Close),
-                                attribute("aria-label", "Close"),
-                            ],
-                        ) { "✕" },
+                        element("h2", attributes = [id("adm-panel-name"), classes("adm-cut")]) {
+                            heading
+                        },
+                        box(
+                            "p",
+                            "adm-soft",
+                            [text(if panel.id == 0 { "" } else { "{name} {panel.id}" })],
+                        ),
                     ],
                 ),
-                element(
-                    "form",
-                    attributes = [
-                        classes("flex-1 space-y-4 overflow-y-auto px-5 py-4"),
-                        on_submit(Message.Save),
-                    ],
-                    children = if loaded {
-                        (custom? {
-                            [box("div", "rounded-lg bg-zinc-50 p-3 dark:bg-zinc-950", [custom])]
-                        } else {
-                            []
-                        })
-                            .append_all(table.columns.map(field_view))
-                            .append(
-                                box(
-                                    "p",
-                                    "text-sm text-red-600",
-                                    [text(if panel.field.is_empty() { panel.problem } else { "" })],
-                                ),
-                            )
-                            .append(element("button", attributes = [classes("hidden")]))
-                    } else {
-                        [loading_rows()]
-                    },
-                ),
-                box(
-                    "div",
-                    "flex shrink-0 items-center gap-2 border-t border-zinc-200 px-5 py-3 dark:border-zinc-800",
-                    buttons,
-                ),
+                sign_button("quiet", "✕", "Close", Message.Close),
             ],
         )
+        box("div", "adm-panel-body", parts)
+        box("div", "adm-panel-end", panel_buttons(panel, editable && loaded))
     }
-    text("")
 }
 
-fun field_input(
+fun panel_buttons(panel: Panel, editable: Bool) -> List<Html<Message>> {
+    row = panel.row
+    if panel.confirming {
+        return [
+            box("strong", "adm-grow", [text("Delete this for good?")]),
+            push("plain", "Keep", Message.Keep),
+            push("danger", "Delete", Message.ConfirmDelete),
+        ]
+    }
+    busy = panel.saving || !panel.uploads.is_empty()
+    [
+        if row ? row.can_delete : false {
+            push("danger-quiet", "Delete", Message.Delete)
+        } else {
+            nothing()
+        },
+        box("span", "adm-soft adm-grow", [text(if unsaved(panel) { "Not saved yet" } else { "" })]),
+        push("plain", "Close", Message.Close),
+        if editable {
+            push(
+                "main",
+                if panel.saving { "Saving…" } else { "Save" },
+                Message.Save,
+                [disabled(busy)],
+            )
+        } else {
+            nothing()
+        },
+    ]
+}
+
+fun is_markdown(column: Column) -> Bool {
+    column.widget == "markdown"
+}
+
+fun form_view(state: State, table: Table, panel: Panel, editable: Bool) -> Html<Message> {
+    fun field(column: Column) -> Html<Message> {
+        field_view(state, table, panel, column, editable)
+    }
+    fun part(group: Group) -> Html<Message> {
+        columns = group_columns(table)(group)
+        element("fieldset", attributes = [classes("adm-group")]) {
+            box("legend", "", [text(group.title)])
+            box("div", "adm-fields", columns.map(field))
+        }
+    }
+    fun is_time(column: Column) -> Bool {
+        column.kind == "instant" && shown_in_form(column)
+    }
+    zone = if table.columns.any(is_time) { "Times are in {state.zone.name}." } else { "" }
+    element("form", attributes = [on_submit(Message.Save), attribute("novalidate", "")]) {
+        languages_view(table, panel)
+        element("p", attributes = [classes("adm-wrong"), role("alert")]) { panel.problem }
+        box("div", "adm-fields", ungrouped(table).map(field))
+        box("div", "", table.groups.map(part))
+        box("p", "adm-soft adm-hint", [text(zone)])
+        // Enter in an input saves.
+        element(
+            "button",
+            attributes = [classes("adm-enter"), tab_index(-1), aria("hidden", "true")],
+        )
+    }
+}
+
+fun is_translated(column: Column) -> Bool {
+    column.kind == "translated" && shown_in_form(column)
+}
+
+// The languages of the translated columns: a tab for each, marked when a
+// text written in the default language is not written in it.
+fun languages_view(table: Table, panel: Panel) -> Html<Message> {
+    columns = table.columns.filter(is_translated)
+    first = columns.first() ?? return nothing()
+    languages = first.variants
+    default = languages.first() ?? ""
+    if languages.length() < 2 {
+        return nothing()
+    }
+    fun written(column: Column, code: String) -> Bool {
+        !(panel.values.get("{column.field}:{code}") ?? "").trim().is_empty()
+    }
+    fun tab(code: String) -> Html<Message> {
+        fun lacks(column: Column) -> Bool {
+            written(column, default) && !written(column, code)
+        }
+        lacking = columns.count(lacks)
+        on = code == language_of(panel, default)
+        told = if lacking == 0 {
+            code.uppercase()
+        } else {
+            "{code.uppercase()}, {lacking} not translated"
+        }
+        element(
+            "button",
+            attributes = [
+                kind("button"),
+                role("tab"),
+                classes(if on { "adm-tab on" } else { "adm-tab" }),
+                aria("selected", if on { "true" } else { "false" }),
+                aria("label", told),
+                on_click(Message.Language(code)),
+            ],
+        ) {
+            text(code.uppercase())
+            if lacking == 0 { nothing() } else { box("span", "adm-dot", []) }
+        }
+    }
+    element(
+        "div",
+        attributes = [classes("adm-tabs"), role("tablist"), aria("label", "Language")],
+        children = languages.map(tab),
+    )
+}
+
+fun language_of(panel: Panel, default: String) -> String {
+    if panel.language.is_empty() { default } else { panel.language }
+}
+
+fun field_view(
     state: State,
     table: Table,
     panel: Panel,
     column: Column,
     editable: Bool,
 ) -> Html<Message> {
-    if column.hidden || column.field == "id" && panel.id == 0 {
-        return text("")
-    }
     field = column.field
-    current_text = panel.values.get(field) ?? ""
-    wrong = panel.field == field
-    locked = column.read_only || !editable
-    fun edited(text: String) -> Message {
-        Message.Edit(field, text)
+    default = column.variants.first() ?? ""
+    language = language_of(panel, default)
+    // The text shown: a translated column's in the language picked.
+    key = if column.kind == "translated" { "{field}:{language}" } else { field }
+    written = panel.values.get(key) ?? ""
+    problem = panel.problems.get(field) ?? ""
+    fixed = panel.field == field && !panel.fills && panel.id == 0
+    locked = column.read_only || !editable || fixed
+    fun edited(given: String) -> Message {
+        Message.Edit(key, given)
     }
     fun ticked(on: Bool) -> Message {
         Message.Tick(field, on)
     }
-    names = input_classes(wrong) + (if locked { " opacity-60" } else { "" })
+    named: List<Attribute<Message>> = [
+        id(field_id(field)),
+        aria("invalid", if problem.is_empty() { "false" } else { "true" }),
+        aria("describedby", "{field_id(field)}-wrong"),
+    ]
+    typed = named + [on_input(edited)]
+    look = if problem.is_empty() { "" } else { "wrong" }
+    needed = is_required(column) && !locked && (column.kind != "translated" || language == default)
     control = if locked && column.kind != "bool" {
-        shown_text = if column.kind == "reference" {
-            row = panel.row
-            row ? row.labels.get(field) ?? current_text : current_text
-        } else if column.kind == "many" {
+        shown = locked_text(state, panel, column, written)
+        element("div", attributes = [id(field_id(field)), classes("adm-locked")]) {
+            if shown.is_empty() { "—" } else { shown }
+        }
+    } else {
+        match column.kind {
+            "bool" => element("label", attributes = [classes("adm-check")]) {
+                element(
+                    "input",
+                    attributes = [
+                        id(field_id(field)),
+                        kind("checkbox"),
+                        checked(written == "true"),
+                        disabled(locked),
+                        on_check(ticked),
+                    ],
+                )
+                text(column.label)
+            }
+            "enum" => variants_select(column, written, named + [on_change(edited)], look)
+            "reference" => reference_view(state, panel, column, written, look)
+            "many" => many_view(state, panel, column, written)
+            "vector" => plain_input(column, written, typed, look)
+            _ => match column.widget {
+                "textarea" => long_input(written, typed, look)
+                "markdown" => markdown_view(state, panel, key, written, typed, look)
+                "image" => file_view(panel, field, written, true)
+                "file" => file_view(panel, field, written, false)
+                _ => if written.length() > 80 &&
+                    column.widget == "text" &&
+                    (column.kind == "string" || column.kind == "translated") {
+                    long_input(written, typed, look)
+                } else {
+                    plain_input(column, written, typed, look)
+                }
+            }
+        }
+    }
+    row = panel.row
+    custom = if column.custom && !(row is none) {
+        state.views.cell(table.slug, field, row.values)
+    } else {
+        none
+    }
+    suffix = if column.kind == "translated" && column.variants.length() > 1 {
+        " ({language})"
+    } else {
+        ""
+    }
+    box(
+        "div",
+        if is_short(column) { "adm-field adm-short" } else { "adm-field" },
+        [
+            if column.kind == "bool" {
+                nothing()
+            } else {
+                element("label", attributes = [label_for(field_id(field))]) {
+                    text(column.label + suffix)
+                    if needed {
+                        element(
+                            "span",
+                            attributes = [classes("adm-needed"), aria("label", "required")],
+                        ) {
+                            " *"
+                        }
+                    } else {
+                        nothing()
+                    }
+                }
+            },
+            custom? { box("div", "adm-custom", [custom]) } else { nothing() },
+            control,
+            element("p", attributes = [id("{field_id(field)}-wrong"), classes("adm-wrong")]) {
+                problem
+            },
+        ],
+    )
+}
+
+// Two of these fit side by side.
+fun is_short(column: Column) -> Bool {
+    ["int", "float", "bool", "date", "instant", "enum"].contains(column.kind)
+}
+
+fun locked_text(state: State, panel: Panel, column: Column, written: String) -> String {
+    match column.kind {
+        "reference" => panel.labels.get(column.field) ?? written
+        "many" => {
             fun label_of(each: Choice) -> String {
                 each.label
             }
-            links_of(current_text).map(label_of).join(", ")
-        } else {
-            current_text
+            links_of(written).map(label_of).join(", ")
         }
-        box(
-            "div",
-            "rounded-lg bg-zinc-50 px-3 py-2 text-sm text-zinc-600 dark:bg-zinc-950 dark:text-zinc-400",
-            [text(if shown_text.is_empty() { "—" } else { shown_text })],
-        )
+        "instant" => written.replace("T", " ")
+        _ => if column.widget == "password" && !written.is_empty() { "••••••••" } else { written }
+    }
+}
+
+fun long_input(written: String, more: List<Attribute<Message>>, names: String) -> Html<Message> {
+    element("textarea", attributes = [classes("adm-input adm-long {names}"), value(written)] + more)
+}
+
+// Markdown, and what it looks like: side by side where there is room, else
+// one or the other.
+fun markdown_view(
+    state: State,
+    panel: Panel,
+    key: String,
+    written: String,
+    more: List<Attribute<Message>>,
+    names: String,
+) -> Html<Message> {
+    preview = state.views.preview ?? return long_input(written, more, "{names} adm-code")
+    on = panel.previews.contains(key)
+    fun tab(label: String, shown: Bool) -> Html<Message> {
+        element(
+            "button",
+            attributes = [
+                kind("button"),
+                role("tab"),
+                classes(if shown == on { "adm-tab on" } else { "adm-tab" }),
+                aria("selected", if shown == on { "true" } else { "false" }),
+                on_click(Message.Preview(key, shown)),
+            ],
+        ) { label }
+    }
+    box(
+        "div",
+        if on { "adm-markdown adm-previewed" } else { "adm-markdown" },
+        [
+            element("div", attributes = [classes("adm-tabs"), role("tablist")]) {
+                tab("Write", false)
+                tab("Preview", true)
+            },
+            long_input(written, more, "{names} adm-code"),
+            box("div", "adm-preview", [preview(written)]),
+        ],
+    )
+}
+
+// ----- References ------------------------------------------------------------------
+
+// A button showing what is chosen, and under it, once pressed, a search box
+// with the rows found.
+fun choose_view(
+    state: State,
+    column: Column,
+    place: String,
+    named: String,
+    label: String,
+    look: String,
+    open: Bool,
+    more: List<Attribute<Message>>,
+) -> Html<Message> {
+    box(
+        "div",
+        "adm-choose",
+        [
+            element(
+                "button",
+                attributes = [
+                    id(named),
+                    kind("button"),
+                    classes("{look} adm-chosen"),
+                    aria("haspopup", "listbox"),
+                    aria("expanded", if open { "true" } else { "false" }),
+                    on_click(Message.Choose(place, column.field)),
+                ] +
+                    more,
+            ) { box("span", "adm-cut", [text(label)]) },
+            if open { choices_view(state) } else { nothing() },
+        ],
+    )
+}
+
+fun choices_view(state: State) -> Html<Message> {
+    picker = state.picker ?? return nothing()
+    choices = offered(state, picker)
+    fun option(each: Pair<Int, Choice>) -> Html<Message> {
+        choice = each.second
+        on = each.first == picker.at
+        element(
+            "li",
+            attributes = [
+                id("adm-choice-{each.first}"),
+                role("option"),
+                classes(if on { "on" } else { "" }),
+                aria("selected", if on { "true" } else { "false" }),
+                on_click(Message.Chosen(choice.id, choice.label)),
+            ],
+        ) { choice.label }
+    }
+    empty = if picker.choices is none {
+        "Loading…"
+    } else if picker.choices.is_empty() {
+        "Nothing found"
     } else {
-        match column.kind {
-            "bool" => box(
-                "label",
-                "flex items-center gap-2 text-sm",
+        ""
+    }
+    box(
+        "div",
+        "adm-choices",
+        [
+            // A click elsewhere closes the list.
+            element("div", attributes = [classes("adm-veil"), on_click(Message.ChooseClose)]),
+            box(
+                "div",
+                "adm-choices-box",
                 [
                     element(
                         "input",
                         attributes = [
-                            kind("checkbox"),
-                            classes("h-4 w-4 rounded border-zinc-300 text-indigo-600"),
-                            checked(current_text == "true"),
-                            disabled(locked),
-                            on_check(ticked),
+                            id("adm-find"),
+                            classes("adm-input"),
+                            kind("search"),
+                            role("combobox"),
+                            placeholder("Search…"),
+                            aria("label", "Search"),
+                            aria("expanded", "true"),
+                            aria("controls", "adm-choices"),
+                            aria(
+                                "activedescendant",
+                                if picker.at < 0 { "" } else { "adm-choice-{picker.at}" },
+                            ),
+                            autocomplete("off"),
+                            value(picker.text),
+                            on_input(Message.ChooseType),
+                            prevent_keys(["Enter", "ArrowDown", "ArrowUp"]),
                         ],
                     ),
-                    text(column.label),
-                ],
-            )
-            "enum" => {
-                fun option(name: String) -> Html<Message> {
-                    option_of(name, name, current_text)
-                }
-                first: List<Html<Message>> = if column.optional || current_text.is_empty() {
-                    [option_of("", "—", current_text)]
-                } else {
-                    []
-                }
-                element(
-                    "select",
-                    attributes = [classes(names), value(current_text), on_change(edited)],
-                    children = first.append_all(column.variants.map(option)),
-                )
-            }
-            "reference" => reference_input(panel, column, names, current_text)
-            "many" => many_input(panel, column, names, current_text)
-            "translated" => translated_input(panel, column, names)
-            "date" => element(
-                "input",
-                attributes = [classes(names), kind("date"), value(current_text), on_input(edited)],
-            )
-            "instant" => element(
-                "input",
-                attributes = [
-                    classes(names),
-                    kind("datetime-local"),
-                    value(current_text),
-                    on_input(edited),
-                ],
-            )
-            "int" => element(
-                "input",
-                attributes = [
-                    classes(names),
-                    kind("number"),
-                    attribute("step", "1"),
-                    value(current_text),
-                    on_input(edited),
-                ],
-            )
-            "float" => element(
-                "input",
-                attributes = [
-                    classes(names),
-                    kind("number"),
-                    attribute("step", "any"),
-                    value(current_text),
-                    on_input(edited),
-                ],
-            )
-            _ => match column.widget {
-                "textarea" => element(
-                    "textarea",
-                    attributes = [
-                        classes(names + " min-h-32 font-sans"),
-                        value(current_text),
-                        on_input(edited),
-                    ],
-                )
-                "markdown" => element(
-                    "textarea",
-                    attributes = [
-                        classes(names + " min-h-48 font-mono text-xs"),
-                        value(current_text),
-                        on_input(edited),
-                    ],
-                )
-                "password" => element(
-                    "input",
-                    attributes = [
-                        classes(names),
-                        kind("password"),
-                        value(current_text),
-                        on_input(edited),
-                    ],
-                )
-                "email" => element(
-                    "input",
-                    attributes = [
-                        classes(names),
-                        kind("email"),
-                        value(current_text),
-                        on_input(edited),
-                    ],
-                )
-                "url" => element(
-                    "input",
-                    attributes = [
-                        classes(names),
-                        kind("url"),
-                        value(current_text),
-                        on_input(edited),
-                    ],
-                )
-                "color" => element(
-                    "input",
-                    attributes = [
-                        classes("h-9 w-16 rounded border border-zinc-300"),
-                        kind("color"),
-                        value(current_text),
-                        on_input(edited),
-                    ],
-                )
-                "image" => file_input(field, current_text, true)
-                "file" => file_input(field, current_text, false)
-                _ => if current_text.length() > 80 {
+                    box("p", "adm-soft", [text(empty)]),
                     element(
-                        "textarea",
-                        attributes = [
-                            classes(names + " min-h-24"),
-                            value(current_text),
-                            on_input(edited),
-                        ],
-                    )
-                } else {
-                    element(
-                        "input",
-                        attributes = [classes(names), value(current_text), on_input(edited)],
-                    )
-                }
-            }
+                        "ul",
+                        attributes = [id("adm-choices"), role("listbox")],
+                        children = choices.with_index().map(option),
+                    ),
+                ],
+            ),
+        ],
+    )
+}
+
+fun is_open(state: State, field: String) -> Bool {
+    state.picker ? state.picker.place == "form" && state.picker.field == field : false
+}
+
+fun reference_view(
+    state: State,
+    panel: Panel,
+    column: Column,
+    written: String,
+    look: String,
+) -> Html<Message> {
+    field = column.field
+    label = if written.is_empty() {
+        "Choose…"
+    } else {
+        panel.labels.get(field) ?? "#{written}"
+    }
+    id_chosen = written.to_int() ?? 0
+    described: List<Attribute<Message>> = [aria("describedby", "{field_id(field)}-wrong")]
+    names = "adm-input {look}{if written.is_empty() { " adm-unset" } else { "" }}"
+    box(
+        "div",
+        "adm-reference",
+        [
+            choose_view(
+                state,
+                column,
+                "form",
+                field_id(field),
+                label,
+                names,
+                is_open(state, field),
+                described,
+            ),
+            if id_chosen == 0 {
+                nothing()
+            } else {
+                push(
+                    "plain",
+                    "Open",
+                    Message.OpenIn(column.reference, id_chosen),
+                    [aria("label", "Open {label}")],
+                )
+            },
+        ],
+    )
+}
+
+// A many-to-many field: the linked rows, each with a button taking it out,
+// and a list to add others from.
+fun many_view(state: State, panel: Panel, column: Column, written: String) -> Html<Message> {
+    field = column.field
+    links = links_of(written)
+    fun chip(each: Choice) -> Html<Message> {
+        fun other(link: Choice) -> Bool {
+            link.id != each.id
+        }
+        element(
+            "button",
+            attributes = [
+                kind("button"),
+                classes("adm-chip"),
+                aria("label", "Remove {each.label}"),
+                on_click(Message.Edit(field, links_text(links.filter(other)))),
+            ],
+        ) {
+            box("span", "adm-cut", [text(each.label)])
+            text(" ×")
         }
     }
-    custom = if column.custom && !(panel.row is none) {
-        state.views.cell(table.slug, field, panel.row.values)
-    } else {
-        none
-    }
-    label_text = column.label +
-        (if column.optional || column.has_default || column.kind == "bool" { "" } else { " *" })
     box(
         "div",
         "",
         [
-            if column.kind == "bool" {
-                text("")
-            } else {
-                box(
-                    "label",
-                    "mb-1 block text-sm font-medium text-zinc-700 dark:text-zinc-300",
-                    [text(label_text)],
-                )
-            },
-            custom? { box("div", "mb-2", [custom]) } else { text("") },
-            control,
-            box("p", "mt-1 text-xs text-red-600", [text(if wrong { panel.problem } else { "" })]),
+            box("div", "adm-chips", links.map(chip)),
+            choose_view(
+                state,
+                column,
+                "form",
+                field_id(field),
+                "Add {column.label.lowercase()}…",
+                "adm-input adm-unset",
+                is_open(state, field),
+                [],
+            ),
         ],
     )
 }
 
-// A reference: a search box over the referred table, and the choices it
-// finds.
-fun reference_input(
-    panel: Panel,
-    column: Column,
-    names: String,
-    current_text: String,
-) -> Html<Message> {
-    field = column.field
-    fun edited(text: String) -> Message {
-        Message.Edit(field, text)
+// The rows of another table that refer to this one.
+fun related_view(state: State, panel: Panel, related: Related) -> Html<Message> {
+    table = table_of(state, related.table)
+    found = panel.related.get(related_key(related))
+    fun named(field: String) -> Column {
+        column_of(table, field)
     }
-    fun searched(text: String) -> Message {
-        Message.FindChoice(field, text)
+    fun other(column: Column) -> Bool {
+        column.field != related.field && column.widget != "image"
     }
-    found = panel.choices.get(field) ?? []
-    row = panel.row
-    current_label = row ? row.labels.get(field) ?? "" : ""
-    fun has_current(each: Choice) -> Bool {
-        "{each.id}" == current_text
+    columns = table.list.map(named).filter(other)
+    fun line(row: Row) -> Html<Message> {
+        fun more_of(column: Column) -> Html<Message>? {
+            if column.kind != "computed" &&
+                !column.custom &&
+                text_of(shown_json(column, row)) == row.label ||
+                is_blank(column, row) {
+                return none
+            }
+            // Says what it is: a list of values has no headings.
+            element("span", attributes = [data("label", column.label), classes("adm-told")]) {
+                cell_view(state, table, column, row)
+            }
+        }
+        element("li") {
+            element(
+                "button",
+                attributes = [
+                    kind("button"),
+                    classes("adm-related-row"),
+                    on_click(Message.OpenIn(table.slug, row.id)),
+                ],
+            ) {
+                box("strong", "adm-cut", [text(row.label)])
+                box("span", "adm-soft adm-cut", columns.map(more_of).present().take(3))
+            }
+        }
     }
-    known = if current_text.is_empty() || found.any(has_current) {
-        found
-    } else {
+    total = found ? found.total : 0
+    rows = found ? found.rows : []
+    box(
+        "section",
+        "adm-related",
         [
-            Choice(
-                current_text.to_int() ?? 0,
-                if current_label.is_empty() { "#{current_text}" } else { current_label },
+            box(
+                "div",
+                "adm-row adm-between",
+                [
+                    box(
+                        "h3",
+                        "",
+                        [
+                            text(table.label),
+                            box("span", "adm-soft", [text(found ? " {total}" : "")]),
+                        ],
+                    ),
+                    if found ? found.can_add : false {
+                        push(
+                            "plain",
+                            "+ Add",
+                            Message.NewIn(related.table, related.field),
+                            [aria("label", "Add to {table.label.lowercase()}")],
+                        )
+                    } else {
+                        nothing()
+                    },
+                ],
             ),
-        ].append_all(found)
+            if !(found is none) && rows.is_empty() {
+                box("p", "adm-soft", [text("None yet.")])
+            } else {
+                box("ul", "", rows.take(10).map(line))
+            },
+            if total > 10 {
+                push(
+                    "quiet",
+                    "Show all {total}",
+                    Message.ShowRelated(related.table, related.field, panel.id),
+                )
+            } else {
+                nothing()
+            },
+        ],
+    )
+}
+
+fun history_view(state: State, panel: Panel) -> Html<Message> {
+    if !state.schema.history || panel.id == 0 {
+        return nothing()
     }
-    fun option(each: Choice) -> Html<Message> {
-        option_of("{each.id}", each.label, current_text)
-    }
-    first: List<Html<Message>> = if column.optional || current_text.is_empty() {
-        [option_of("", "—", current_text)]
-    } else {
-        []
+    changes = panel.changes
+    fun line(change: Change) -> Html<Message> {
+        change_view(state, change, false)
     }
     box(
-        "div",
-        "flex gap-2",
+        "section",
+        "adm-related",
         [
-            element(
-                "select",
-                attributes = [classes(names), value(current_text), on_change(edited)],
-                children = first.append_all(known.map(option)),
+            push(
+                "quiet adm-history",
+                "History",
+                Message.ShowChanges,
+                [aria("expanded", if changes is none { "false" } else { "true" })],
             ),
+            changes? {
+                if changes.is_empty() {
+                    box("p", "adm-soft", [text("Not changed since the history was turned on.")])
+                } else {
+                    box("ul", "adm-changes", changes.map(line))
+                }
+            } else {
+                nothing()
+            },
+        ],
+    )
+}
+
+// ----- Files -----------------------------------------------------------------------
+
+// A file or picture column: what it holds (served at /media/), over which a
+// file is dropped or chosen; it is uploaded at once.
+fun file_view(panel: Panel, field: String, path: String, picture: Bool) -> Html<Message> {
+    fun picked(name: String) -> Message {
+        Message.Upload(field)
+    }
+    percent = panel.uploads.get(field)
+    held = if path.is_empty() {
+        box(
+            "span",
+            "adm-soft",
+            [
+                text(if picture {
+                    "Drop a picture or choose one"
+                } else {
+                    "Drop a file or choose one"
+                }),
+            ],
+        )
+    } else if picture {
+        element("img", attributes = [attribute("src", "/media/{path}"), attribute("alt", path)])
+    } else {
+        box("span", "adm-cut", [text(path.split("/").last() ?? path)])
+    }
+    shown = percent? {
+        element(
+            "progress",
+            attributes = [
+                attribute("max", "100"),
+                attribute("value", "{percent}"),
+                aria("label", "Uploading"),
+            ],
+        )
+    } else {
+        held
+    }
+    accept = if picture { "image/png,image/jpeg,image/gif,image/webp,image/avif" } else { "" }
+    box(
+        "div",
+        "",
+        [
+            element("div", attributes = [classes("adm-drop")]) {
+                shown
+                // Over all of it, so that a file can be dropped anywhere.
+                element(
+                    "input",
+                    attributes = [
+                        kind("file"),
+                        id(field_id(field)),
+                        attribute("accept", accept),
+                        disabled(!(percent is none)),
+                        aria("describedby", "{field_id(field)}-wrong"),
+                        on_change(picked),
+                    ],
+                )
+            },
+            if path.is_empty() || !(percent is none) {
+                nothing()
+            } else {
+                box(
+                    "div",
+                    "adm-row",
+                    [
+                        element(
+                            "label",
+                            attributes = [label_for(field_id(field)), classes("adm-button quiet")],
+                        ) { "Replace" },
+                        push("quiet", "Remove", Message.Edit(field, "")),
+                        element(
+                            "a",
+                            attributes = [
+                                href("/media/{path}"),
+                                attribute("target", "_blank"),
+                                attribute("rel", "noopener"),
+                                classes("adm-button quiet"),
+                            ],
+                        ) { "Open" },
+                    ],
+                )
+            },
+        ],
+    )
+}
+
+// ----- The jump box, and notices ---------------------------------------------------
+
+fun palette_view(state: State) -> Html<Message> {
+    palette = state.palette ?? return nothing()
+    targets = jump_targets(state)
+    fun target_view(each: Pair<Int, Hit>) -> Html<Message> {
+        hit = each.second
+        on = each.first == palette.at
+        where = if hit.id == 0 {
+            "Table"
+        } else {
+            singular(table_of(state, hit.table).label)
+        }
+        element(
+            "li",
+            attributes = [
+                id("adm-jump-{each.first}"),
+                role("option"),
+                classes(if on { "on" } else { "" }),
+                aria("selected", if on { "true" } else { "false" }),
+                on_click(Message.JumpTo(hit.table, hit.id)),
+            ],
+        ) {
+            box("span", "adm-cut", [text(hit.label)])
+            box("span", "adm-soft", [text(where)])
+        }
+    }
+    over(
+        "adm-from-top",
+        "Jump to",
+        Message.JumpClose,
+        [
             element(
                 "input",
                 attributes = [
-                    classes(
-                        "w-28 shrink-0 rounded-lg border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs dark:border-zinc-800 dark:bg-zinc-950",
-                    ),
+                    classes("adm-input"),
                     kind("search"),
-                    placeholder("Find…"),
-                    value(panel.searching.get(field) ?? ""),
-                    on_input(searched),
+                    role("combobox"),
+                    placeholder("Jump to a table or a row…"),
+                    aria("label", "Jump to a table or a row"),
+                    aria("expanded", "true"),
+                    aria("controls", "adm-jumps"),
+                    aria("activedescendant", "adm-jump-{palette.at}"),
+                    autocomplete("off"),
+                    value(palette.text),
+                    on_input(Message.JumpType),
+                    prevent_keys(["ArrowDown", "ArrowUp"]),
+                    autofocus(true),
                 ],
+            ),
+            if targets.is_empty() {
+                box("p", "adm-soft", [text("Nothing found")])
+            } else {
+                nothing()
+            },
+            element(
+                "ul",
+                attributes = [id("adm-jumps"), role("listbox")],
+                children = targets.with_index().map(target_view),
             ),
         ],
     )
 }
 
-fun palette_view(state: State) -> Html<Message> {
-    palette = state.palette
-    palette? {
-        targets = jump_targets(state)
-        fun target_view(each: Pair<Int, Hit>) -> Html<Message> {
-            hit = each.second
-            chosen = each.first == palette.at
-            table = state.schema.tables.find(slug_is(hit.table))
-            where = if hit.id == 0 { "Table" } else { table ? singular(table.label) : hit.table }
-            names = if chosen {
-                "flex w-full items-center justify-between rounded-lg bg-indigo-600 px-3 py-2 text-left text-sm text-white"
-            } else {
-                "flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800"
-            }
-            element(
-                "button",
-                attributes = [classes(names), on_click(Message.JumpTo(hit.table, hit.id))],
-            ) {
-                box("span", "truncate", [text(hit.label)])
-                box(
-                    "span",
-                    if chosen { "text-xs text-indigo-200" } else { "text-xs text-zinc-400" },
-                    [text(where)],
-                )
-            }
-        }
-        return box(
-            "div",
-            "fixed inset-0 z-40 flex items-start justify-center bg-zinc-900/40 p-4 pt-[15vh] backdrop-blur-sm",
-            [
-                box(
-                    "div",
-                    "w-full max-w-lg overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900",
-                    [
-                        element(
-                            "input",
-                            attributes = [
-                                classes(
-                                    "w-full border-b border-zinc-200 bg-transparent px-4 py-3 text-base focus:outline-none dark:border-zinc-800",
-                                ),
-                                placeholder("Jump to a table or a row…"),
-                                value(palette.text),
-                                on_input(Message.JumpType),
-                                autofocus(true),
-                            ],
-                        ),
-                        box(
-                            "div",
-                            "max-h-80 overflow-y-auto p-2",
-                            if targets.is_empty() {
-                                [
-                                    box(
-                                        "p",
-                                        "px-3 py-6 text-center text-sm text-zinc-500",
-                                        [text("Nothing found")],
-                                    ),
-                                ]
-                            } else {
-                                targets.with_index().map(target_view)
-                            },
-                        ),
-                    ],
-                ),
-            ],
-        )
-    }
-    text("")
-}
-
+// Always there, so that a screen reader reads what appears in it.
 fun notice_view(state: State) -> Html<Message> {
-    if state.notice.is_empty() {
-        return text("")
-    }
     element(
         "div",
-        attributes = [
-            classes(
-                "fixed bottom-4 left-1/2 z-50 -translate-x-1/2 rounded-lg bg-zinc-900 px-4 py-2 text-sm text-white shadow-lg dark:bg-zinc-100 dark:text-zinc-900",
-            ),
-            on_click(Message.Dismiss),
-        ],
-    ) { state.notice }
+        attributes = [classes("adm-notices"), role(if state.failed { "alert" } else { "status" })],
+    ) {
+        if state.notice.is_empty() {
+            nothing()
+        } else {
+            element(
+                "div",
+                attributes = [
+                    classes(if state.failed { "adm-notice failed" } else { "adm-notice" }),
+                    on_click(Message.Dismiss(state.notice)),
+                ],
+            ) { state.notice }
+        }
+    }
 }
 
 // `publish_all` as `Publish all`.
@@ -2384,180 +3941,4 @@ fun singular(label: String) -> String {
         return label.slice(0, label.length() - 1)
     }
     label
-}
-
-// A file or picture column: what it holds (served at /media/), a file
-// input that uploads the chosen file at once, and a button to empty it.
-fun file_input(field: String, path: String, picture: Bool) -> Html<Message> {
-    fun chosen(name: String) -> Message {
-        Message.Upload(field)
-    }
-    shown = if path.is_empty() {
-        text("")
-    } else if picture {
-        element(
-            "img",
-            attributes = [
-                attribute("src", "/media/{path}"),
-                attribute("alt", path),
-                classes("mb-2 max-h-40 rounded-lg border border-zinc-200 dark:border-zinc-800"),
-            ],
-        )
-    } else {
-        element(
-            "a",
-            attributes = [
-                href("/media/{path}"),
-                attribute("target", "_blank"),
-                classes("mb-2 block text-sm text-indigo-600 underline"),
-            ],
-        ) { path }
-    }
-    accept = if picture { "image/png,image/jpeg,image/gif,image/webp,image/avif" } else { "" }
-    clear = if path.is_empty() {
-        text("")
-    } else {
-        element(
-            "button",
-            attributes = [
-                kind("button"),
-                classes("text-xs text-zinc-500 hover:text-red-600"),
-                on_click(Message.Edit(field, "")),
-            ],
-        ) { "Remove" }
-    }
-    element("div") {
-        shown
-        element("div", attributes = [classes("flex items-center gap-3")]) {
-            element(
-                "input",
-                attributes = [
-                    kind("file"),
-                    attribute("id", "admin-file-{field}"),
-                    attribute("accept", accept),
-                    classes(
-                        "block text-sm text-zinc-600 file:mr-3 file:rounded-lg file:border-0 file:bg-zinc-100 file:px-3 file:py-1.5 file:text-sm file:font-medium hover:file:bg-zinc-200 dark:text-zinc-400 dark:file:bg-zinc-800",
-                    ),
-                    on_change(chosen),
-                ],
-            )
-            clear
-        }
-    }
-}
-
-// A many-to-many field: the linked rows, each with a button taking it out,
-// and a search box with the rows that can be added.
-fun many_input(panel: Panel, column: Column, names: String, current_text: String) -> Html<Message> {
-    field = column.field
-    links = links_of(current_text)
-    fun searched(text: String) -> Message {
-        Message.FindChoice(field, text)
-    }
-    fun linked(each: Choice) -> Bool {
-        fun same(other: Choice) -> Bool {
-            other.id == each.id
-        }
-        links.any(same)
-    }
-    fun chip(each: Choice) -> Html<Message> {
-        fun other(link: Choice) -> Bool {
-            link.id != each.id
-        }
-        box(
-            "span",
-            "inline-flex items-center gap-1 rounded-full bg-indigo-50 py-0.5 pl-2.5 pr-1 text-xs font-medium text-indigo-700 dark:bg-indigo-500/10 dark:text-indigo-300",
-            [
-                text(each.label),
-                element(
-                    "button",
-                    attributes = [
-                        kind("button"),
-                        attribute("aria-label", "Remove {each.label}"),
-                        classes(
-                            "rounded-full px-1 hover:bg-indigo-100 dark:hover:bg-indigo-500/20",
-                        ),
-                        on_click(Message.Edit(field, links_text(links.filter(other)))),
-                    ],
-                ) { "×" },
-            ],
-        )
-    }
-    fun addable(each: Choice) -> Html<Message> {
-        added: List<Choice> = links.append_all([each])
-        element(
-            "button",
-            attributes = [
-                kind("button"),
-                classes(
-                    "rounded-full border border-dashed border-zinc-300 px-2.5 py-0.5 text-xs text-zinc-600 hover:border-indigo-400 hover:text-indigo-700 dark:border-zinc-700 dark:text-zinc-400",
-                ),
-                on_click(Message.Edit(field, links_text(added))),
-            ],
-        ) { "+ {each.label}" }
-    }
-    fun not_linked(each: Choice) -> Bool {
-        !linked(each)
-    }
-    offered = (panel.choices.get(field) ?? []).filter(not_linked)
-    chips: List<Html<Message>> = if links.is_empty() {
-        [box("span", "text-sm text-zinc-400", [text("None")])]
-    } else {
-        links.map(chip)
-    }
-    box(
-        "div",
-        "space-y-2",
-        [
-            box("div", "flex flex-wrap gap-1.5", chips),
-            element(
-                "input",
-                attributes = [
-                    classes(names),
-                    kind("search"),
-                    placeholder("Find {column.label.lowercase()}…"),
-                    value(panel.searching.get(field) ?? ""),
-                    on_input(searched),
-                ],
-            ),
-            box("div", "flex flex-wrap gap-1.5", offered.map(addable)),
-        ],
-    )
-}
-
-// A translated column: a box per language, the default first.
-fun translated_input(panel: Panel, column: Column, names: String) -> Html<Message> {
-    field = column.field
-    long = column.widget == "textarea" || column.widget == "markdown"
-    fun language(code: String) -> Html<Message> {
-        key = "{field}:{code}"
-        fun edited(text: String) -> Message {
-            Message.Edit(key, text)
-        }
-        written = panel.values.get(key) ?? ""
-        box_input = if long {
-            element(
-                "textarea",
-                attributes = [classes(names + " min-h-24 pl-12"), value(written), on_input(edited)],
-            )
-        } else {
-            element(
-                "input",
-                attributes = [classes(names + " pl-12"), value(written), on_input(edited)],
-            )
-        }
-        box(
-            "div",
-            "relative",
-            [
-                box(
-                    "span",
-                    "pointer-events-none absolute left-3 top-2 text-xs font-semibold uppercase text-zinc-400",
-                    [text(code)],
-                ),
-                box_input,
-            ],
-        )
-    }
-    box("div", "space-y-1.5", column.variants.map(language))
 }

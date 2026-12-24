@@ -4601,11 +4601,18 @@ static char *schema_ready(Database *database, Connection *connection, const char
             failure = driver_create(connection, schema, name, NULL);
         }
         // A table the program adds when the database has the others: the
-        // admin's accounts, in a database another program made.
+        // admin's accounts and history, in a database another program made.
         char *added = schema_section(schema, SECTION_ADDED(connection->driver));
         if (failure != NULL && !empty && added[0] != '\0') {
-            char *error = driver_command(connection, added);
-            free(error);
+            char *statement = added;
+            while (statement != NULL) {
+                char *end = strstr(statement, ";\n");
+                if (end != NULL) {
+                    *end = '\0';
+                }
+                free(driver_command(connection, statement));
+                statement = end == NULL ? NULL : end + 2;
+            }
             free(failure);
             failure = driver_compare(connection, schema, name, &empty);
         }

@@ -843,7 +843,10 @@ function setAttributes(element, old, attributes, send) {
       }
       element.__destrier[event] = value;
     } else if (PROPERTIES.has(name)) {
-      if (element[name] !== value) element[name] = value;
+      // (An option without a value has its text for one, none yet: a value
+      // of "" would seem set already.)
+      const unset = name === "value" && element.localName === "option" && !(name in old);
+      if (unset || element[name] !== value) element[name] = value;
     } else if (typeof value === "boolean") {
       if (value) element.setAttribute(name, "");
       else element.removeAttribute(name);
@@ -1491,6 +1494,30 @@ function perform(command, send, replay, program) {
         .catch((error) => send(`fetched ${command.id}\n0\n${error.message || error}`));
       break;
     }
+    case "upload": {
+      // `fetch` tells nothing of a body on its way: this does.
+      const form = new FormData();
+      const chosen = document.getElementById(command.input);
+      if (chosen && chosen.files && chosen.files.length > 0) form.append(command.field, chosen.files[0]);
+      const request = new XMLHttpRequest();
+      request.open("POST", command.url);
+      for (const [name, value] of Object.entries(command.headers)) request.setRequestHeader(name, value);
+      let told = -1;
+      request.upload.onprogress = ({ loaded, total }) => {
+        const percent = total > 0 ? Math.floor((loaded / total) * 100) : 0;
+        if (percent === told) return;
+        told = percent;
+        send(`uploading ${command.id}\n${percent}`);
+      };
+      request.onload = () => send(`fetched ${command.id}\n${request.status}\n${request.responseText}`);
+      request.onerror = () => send(`fetched ${command.id}\n0\nthe file could not be sent`);
+      request.send(form);
+      break;
+    }
+    case "focus":
+      // (After the elements added take their own `autofocus`.)
+      setTimeout(() => document.getElementById(command.element)?.focus(), 0);
+      break;
     case "after":
       setTimeout(() => send(`timer ${command.id}`), command.milliseconds);
       break;

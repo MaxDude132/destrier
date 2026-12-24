@@ -90,14 +90,14 @@ const MODEL_NAMES: [&str; 15] = [
     "create", "save", "delete", "update", "query",
 ];
 
-/// The creation of a migrated schema without the admin's accounts table,
-/// when it has one.
+/// The creation of a migrated schema without the admin's own tables (its
+/// accounts, its history), when it has them.
 fn without_accounts(state: &Database) -> Option<String> {
-    let accounts = crate::web::admin::ACCOUNTS;
+    let own = [crate::web::admin::ACCOUNTS, crate::web::admin::CHANGES];
     let mut state = state.clone();
     let before = state.members.len();
     state.members.retain(
-        |member| !matches!(member, DatabaseMember::Table(table) if table.name.name == accounts),
+        |member| !matches!(member, DatabaseMember::Table(table) if own.contains(&table.name.name.as_str())),
     );
     if state.members.len() == before {
         return None;
@@ -344,26 +344,36 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         return errors;
     }
     // Without migrations, a database the program's admin shows gets the
-    // accounts table when it already has the others (made by a program
+    // admin's own tables when it already has the others (made by a program
     // without the admin): the runtime makes these statements, its
     // sections `sections::added` (each backend's, as in `BACKENDS`), when the database differs.
     for (index, schema) in schemas.iter().enumerate() {
         if histories[index].is_some() {
             continue;
         }
-        let Some(table) = schema
-            .tables
-            .iter()
-            .position(|table| program.admin_accounts.contains(&table.class))
-        else {
+        let own: Vec<usize> = (0..schema.tables.len())
+            .filter(|&table| program.admin_accounts.contains(&schema.tables[table].class))
+            .collect();
+        if own.is_empty() {
             continue;
-        };
+        }
         while creations[index].split('\x1e').count() < schema::sections::added(0) {
             creations[index].push('\x1e');
         }
         for backend in BACKENDS {
             creations[index].push('\x1e');
-            creations[index].push_str(&backend.create_table(schema, table));
+            // The database may have the accounts and not the history yet.
+            let made: Vec<String> = own
+                .iter()
+                .map(|&table| {
+                    backend.create_table(schema, table).replacen(
+                        "CREATE TABLE ",
+                        "CREATE TABLE IF NOT EXISTS ",
+                        1,
+                    )
+                })
+                .collect();
+            creations[index].push_str(made.join(";\n").trim_matches([';', '\n']));
         }
     }
 
