@@ -83,7 +83,7 @@ brew_install() {
     for package in "$@"; do
         if ! brew list --versions "$package" > /dev/null; then
             echo "== installing $package"
-            HOMEBREW_NO_AUTO_UPDATE=1 brew install "$package"
+            HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install "$package"
         fi
     done
 }
