@@ -49,6 +49,38 @@ print(greet(name = "Ada"))
 
 Defaults belong to the declaration, not to its type. A function used as a value (`increment = add`) and anything called through a function type takes every argument. Shapes cannot declare defaults. Reading a class from JSON (`parse<T>`) still needs every field in the text.
 
+A class used as a type takes any value with the same members (see [generics and shapes](generics.md)), and that value's class need not declare the same defaults, or any. A call that leaves arguments out takes them from the class the binding is declared with, then runs the value's own method:
+
+```destrier
+class Bell {
+    name: String
+
+    fun ring(times: Int = 2) -> String {
+        "the {self.name} rings {times} times"
+    }
+}
+
+class Horn {
+    name: String
+
+    fun ring(times: Int) -> String {
+        "the {self.name} honks {times} times"
+    }
+}
+
+fun announce(bell: Bell) -> String {
+    bell.ring()
+}
+
+print(announce(Bell("door")))
+print(announce(Horn("car")))
+```
+
+```text output
+the door rings 2 times
+the car honks 2 times
+```
+
 A function declared inside another one follows the same rules, and its defaults can use the names around it:
 
 ```destrier

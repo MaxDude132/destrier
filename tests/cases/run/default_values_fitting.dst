@@ -1,0 +1,211 @@
+// A value of another class that fits, used through a class whose methods
+// have default values: the call takes the defaults of the class it is
+// written against, and runs the value's own method.
+
+class Console {
+    name: String
+
+    fun write(text: String, end: String = ".") {
+        print("{self.name}: {text}{end}")
+    }
+
+    fun mark(times: Int = 2, sign: String = self.name) -> String {
+        "console {sign.repeat(times)}"
+    }
+}
+
+// No default values of its own.
+class Quiet {
+    name: String
+
+    fun write(text: String, end: String) {}
+
+    fun mark(times: Int, sign: String) -> String {
+        "quiet {sign} {times}"
+    }
+}
+
+// Default values of its own, for calls on a `Loud`.
+class Loud {
+    name: String
+
+    fun write(text: String, end: String = "!!!") {
+        print("{self.name.uppercase()}: {text}{end}")
+        print("(again) {text}{end}")
+    }
+
+    fun mark(times: Int = 9, sign: String = "loud") -> String {
+        "loud {sign} {times}"
+    }
+}
+
+fun twice(out: Console) {
+    out.write("one")
+    print("between")
+    out.write("two", end = "?")
+    out.write("three")
+}
+
+fun marks(out: Console) -> String {
+    "{out.mark()}, {out.mark(1)}, {out.mark(sign = "x")}, {out.mark(3, "y")}"
+}
+
+// Calls that give every argument.
+fun plain(out: Console) -> String {
+    out.mark(1, "z")
+}
+
+fun apply(work: (Int) -> String) -> String {
+    work(4)
+}
+
+fun passed(out: Console) -> String {
+    apply(out.mark)
+}
+
+fun bounded<T: Console>(out: T) -> T {
+    print(out.mark())
+    out
+}
+
+twice(Console("a"))
+twice(Quiet("b"))
+twice(Loud("c"))
+Loud("d").write("own")
+
+print(marks(Console("h")))
+print(marks(Quiet("i")))
+print(marks(Loud("j")))
+print(Loud("k").mark())
+print(plain(Quiet("l")))
+print(passed(Quiet("m")))
+print(passed(Loud("n")))
+print(bounded(Loud("o")).mark())
+
+outs: List<Console> = [Console("p"), Quiet("q"), Loud("r")]
+for out in outs {
+    out.write("listed")
+    print(out.mark())
+}
+
+// A method that does not use `self`, called on the class and on values
+// whose own method does; each returns its own class.
+class Note {
+    text: String
+
+    fun copy(number: Int = 1) -> Note {
+        Note("note {number}")
+    }
+}
+
+class Page {
+    text: String
+
+    fun copy(number: Int = 5) -> Page {
+        Page("{self.text} {number}")
+    }
+}
+
+fun copied(note: Note) -> String {
+    note.copy().text + ", " + note.copy(3).text
+}
+
+print(Note.copy().text)
+print(copied(Note("s")))
+print(copied(Page("t")))
+
+// Through an exposed field, and by a class that has the members itself.
+class Desk {
+    expose out: Console
+    size: Int
+}
+
+class Booth {
+    name: String
+    out: Console
+    size: Int
+
+    fun write(text: String, end: String) {
+        print("booth {self.name}: {text}{end}")
+    }
+
+    fun mark(times: Int, sign: String) -> String {
+        "booth {sign} {times}"
+    }
+}
+
+fun at(desk: Desk) -> String {
+    desk.write("here")
+    desk.mark()
+}
+
+print(at(Desk(Console("v"), 1)))
+print(at(Booth("w", Console("v"), 1)))
+print(marks(Desk(Console("x"), 1)))
+
+// Generic classes.
+class Box<T> {
+    item: T
+    label: String
+
+    fun show(times: Int, mark: String = self.label, last: T = self.item) -> String {
+        "box {mark.repeat(times)}"
+    }
+
+    fun get(or: List<T> = [self.item]) -> List<T> {
+        or + [self.item]
+    }
+
+    fun added(or: List<T> = []) -> List<T> {
+        or
+    }
+}
+
+class IntBox {
+    item: Int
+    label: String
+
+    fun show(times: Int, mark: String, last: Int) -> String {
+        "intbox {times} {mark} {last}"
+    }
+
+    fun get(or: List<Int>) -> List<Int> {
+        or
+    }
+
+    fun added(or: List<Int>) -> List<Int> {
+        or + [7]
+    }
+}
+
+class Other<T> {
+    extra: T
+    item: String
+    label: String
+
+    fun show(times: Int, mark: String, last: String) -> String {
+        "other {times} {mark} {last}"
+    }
+
+    fun get(or: List<String>) -> List<String> {
+        or + ["o"]
+    }
+
+    fun added(or: List<String>) -> List<String> {
+        or
+    }
+}
+
+fun f(b: Box<Int>) -> String {
+    "{b.show(2)} {b.show(1, last = 9)} {b.get()} {b.added()}"
+}
+
+fun g<T>(b: Box<T>, v: T) -> List<T> {
+    b.get() + [v] + b.added()
+}
+
+print(f(Box(1, "l")))
+print(f(IntBox(4, "i")))
+print(g(Box("x", "l"), "y"))
+print(g(IntBox(4, "i"), 5))
+print(g(Other(1, "p", "o"), "q"))

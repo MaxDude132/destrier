@@ -38,6 +38,32 @@ pub fn is_helper(name: &str) -> bool {
     name.contains('#')
 }
 
+/// The mask of a helper among a class's methods, and the class it was
+/// written for: `10` and `text.Box` for `show#10#text.Box`, called on a
+/// value, and `10` alone for `show#10`, called on the class.
+fn method_helper(name: &str) -> Option<(&str, Option<&str>)> {
+    let (_, rest) = name.split_once('#')?;
+    let (mask, owner) = match rest.split_once('#') {
+        Some((mask, owner)) => (mask, Some(owner)),
+        None => (rest, None),
+    };
+    let is_mask = !mask.is_empty() && mask.bytes().all(|given| matches!(given, b'0' | b'1'));
+    is_mask.then_some((mask, owner))
+}
+
+/// Whether a method is a helper giving default values. It is not part of
+/// what its class asks of the values that fit it.
+pub fn is_method_helper(name: &str) -> bool {
+    method_helper(name).is_some()
+}
+
+/// The class whose default values a helper called on a value gives. The
+/// helper is a method of that class alone, but runs on a value of any class
+/// that fits it (`b.show()` where `b: Box`), calling the value's own `show`.
+pub fn method_helper_owner(name: &str) -> Option<&str> {
+    method_helper(name)?.1
+}
+
 /// Checks the program, first writing the helpers its calls need.
 pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
     let mut problems = crate::stores::expand(program, sources);
@@ -229,14 +255,20 @@ impl Writer {
                 }
                 format!(".{helper_method}")
             }
-            DefaultsOwner::Method { class, method } => {
+            DefaultsOwner::Method { class, method }
+            | DefaultsOwner::ClassFunction { class, method } => {
                 let declared = find_class(program, class)?;
                 let function = declared
                     .methods
                     .iter()
                     .find(|function| function.name.name == *method)?
                     .clone();
-                let helper_method = format!("{method}#{mask}");
+                let on_value = matches!(request.defaults.owner, DefaultsOwner::Method { .. });
+                let helper_method = if on_value {
+                    format!("{method}#{mask}#{class}")
+                } else {
+                    format!("{method}#{mask}")
+                };
                 if declared
                     .methods
                     .iter()
@@ -246,11 +278,7 @@ impl Writer {
                     self.helpers.insert(key, callee.clone());
                     return Some(callee);
                 }
-                let takes_self = function
-                    .parameters
-                    .iter()
-                    .any(|parameter| matches!(parameter, Parameter::SelfParameter(_)));
-                let object = if takes_self {
+                let object = if on_value {
                     self.expression(ExpressionKind::SelfValue)
                 } else {
                     self.expression(ExpressionKind::Name(class.clone()))
@@ -260,8 +288,19 @@ impl Writer {
                     object: Box::new(object),
                     field,
                 });
-                let helper =
+                let mut helper =
                     self.function_helper(&function, &helper_method, &request.given, 0, callee);
+                // A method that does not use `self` may be called on a value
+                // whose own method does.
+                if on_value
+                    && !helper
+                        .parameters
+                        .iter()
+                        .any(|parameter| matches!(parameter, Parameter::SelfParameter(_)))
+                {
+                    let span = self.span();
+                    helper.parameters.insert(0, Parameter::SelfParameter(span));
+                }
                 find_class_mut(program, class)?.methods.push(helper);
                 format!(".{helper_method}")
             }

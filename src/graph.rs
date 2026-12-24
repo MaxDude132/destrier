@@ -1236,7 +1236,13 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// A helper for default values is that of the class it was written for,
+    /// whatever class the value is of.
     fn method(&self, class: ClassId, name: &str) -> Option<&'a Function> {
+        let class = match crate::defaults::method_helper_owner(name) {
+            Some(owner) => *self.class_names.get(owner)?,
+            None => class,
+        };
         self.classes
             .get(self.checked.types.template(class))
             .and_then(|class| class.methods.iter().find(|method| method.name.name == name))
@@ -3195,7 +3201,13 @@ impl<'a> Analyzer<'a> {
             // Few classes have the method, and whether one fits the type
             // compares all of its members: asked last (it was an eighth of
             // building a page again after an edit).
-            let own = self.method(class, method).is_some();
+            let own = match crate::defaults::method_helper_owner(method) {
+                // Nothing says what the value is: of the helper's class.
+                Some(owner) if receiver_type.is_none() => {
+                    self.class_names.get(owner) == Some(&class)
+                }
+                _ => self.method(class, method).is_some(),
+            };
             if !own && self.checked.types.exposed_via(class, method).is_none() {
                 continue;
             }
