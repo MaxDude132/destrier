@@ -60,6 +60,7 @@ from browser import value,
 from browser import unsafe_html
 from json import Json, parse
 from i18n import slugify
+from csv import to_csv
 
 // The settings of an admin: `Admin(Blog, title = "Blog admin")`, with the
 // database first. They are read when the program is built, so each is
@@ -83,6 +84,33 @@ class Administrator {
 // The admin's page is built with the server from the program's tables: the
 // compiler writes a `Schema` and the code calling the `view_...` methods,
 // and starts `admin_page`. Everything below runs in the browser.
+
+// Rows of cells as a CSV file, marked as UTF-8 for spreadsheets that would
+// guess wrong and spoil its accents.
+fun spreadsheet(lines: List<List<String>>) -> String {
+    "﻿" + to_csv(lines)
+}
+
+// A text as a cell of a spreadsheet: one a spreadsheet would run as a
+// formula (`=...`, `@...`, `+...`) is given a quote in front, unless it is
+// a number or a phone number.
+fun spreadsheet_cell(text: String) -> String {
+    first = text.characters().first() ?? return text
+    fun plain(character: String) -> Bool {
+        "0123456789 ().,-/".contains(character)
+    }
+    rest = text.slice(1, text.length())
+    match first {
+        "=" => "'" + text
+        "@" => "'" + text
+        "\t" => "'" + text
+        "\r" => "'" + text
+        "+" => if rest.characters().all(plain) { text } else { "'" + text }
+        "-" => if rest.characters().all(plain) { text } else { "'" + text }
+        _ => text
+    }
+}
+
 
 // A column as the page shows it.
 class Column {
