@@ -226,8 +226,18 @@ fn a_bundle_says_when_its_icon_or_libraries_are_missing() {
         String::from_utf8_lossy(&made.stderr)
     );
     let errors = String::from_utf8_lossy(&made.stderr);
-    assert!(
+    // On a Mac with Homebrew's wgpu-native, `dst` finds that one.
+    let installed = ["/opt/homebrew/lib", "/usr/local/lib"]
+        .iter()
+        .any(|folder| Path::new(folder).join("libwgpu_native.dylib").is_file());
+    assert_eq!(
         errors.contains("warning: wgpu-native (libwgpu_native.dylib) was not found"),
+        !installed,
+        "{errors}"
+    );
+    // The screen readers' library comes with `dst` alone.
+    assert!(
+        errors.contains("(libdestrier_access.dylib) was not found"),
         "{errors}"
     );
     assert!(

@@ -271,6 +271,10 @@ fn run(label: &str, snippet: &Snippet) -> Result<(), String> {
         .current_dir(&folder)
         .env("DESTRIER_CHECK_LEAKS", "1")
         .env("DESTRIER_SYSTEM_FONTS", "0")
+        // No window opens, as on a machine with no display: with SDL3 and
+        // wgpu-native installed (Homebrew's, on a Mac), one would, and wait
+        // for someone to close it.
+        .env("SDL_VIDEO_DRIVER", "none")
         .env("TZ", "Europe/Paris")
         .stdin(Stdio::null())
         .output()
