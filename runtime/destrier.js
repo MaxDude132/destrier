@@ -1491,6 +1491,30 @@ function perform(command, send, replay, program) {
         .catch((error) => send(`fetched ${command.id}\n0\n${error.message || error}`));
       break;
     }
+    case "upload": {
+      // `fetch` tells nothing of a body on its way: this does.
+      const form = new FormData();
+      const chosen = document.getElementById(command.input);
+      if (chosen && chosen.files && chosen.files.length > 0) form.append(command.field, chosen.files[0]);
+      const request = new XMLHttpRequest();
+      request.open("POST", command.url);
+      for (const [name, value] of Object.entries(command.headers)) request.setRequestHeader(name, value);
+      let told = -1;
+      request.upload.onprogress = ({ loaded, total }) => {
+        const percent = total > 0 ? Math.floor((loaded / total) * 100) : 0;
+        if (percent === told) return;
+        told = percent;
+        send(`uploading ${command.id}\n${percent}`);
+      };
+      request.onload = () => send(`fetched ${command.id}\n${request.status}\n${request.responseText}`);
+      request.onerror = () => send(`fetched ${command.id}\n0\nthe file could not be sent`);
+      request.send(form);
+      break;
+    }
+    case "focus":
+      // (After the elements added take their own `autofocus`.)
+      setTimeout(() => document.getElementById(command.element)?.focus(), 0);
+      break;
     case "after":
       setTimeout(() => send(`timer ${command.id}`), command.milliseconds);
       break;

@@ -23,8 +23,8 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 use std::path::Path;
 
-/// The Tailwind build that runs in the browser.
-pub const TAILWIND: &str = "https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4";
+/// The page's stylesheet, served beside it.
+const STYLES: &str = include_str!("../library/admin.css");
 
 /// The name of the admin page's program, which names its `.wasm` file.
 const NAME: &str = "admin";
@@ -72,7 +72,8 @@ pub fn builds_page(program: &Program) -> bool {
 }
 
 /// The files a server keeps to serve its admin, when the program has one:
-/// `/admin/index.html`, `/admin/destrier.js` and `/admin/admin.wasm`.
+/// `/admin/index.html`, `/admin/admin.css`, `/admin/destrier.js` and
+/// `/admin/admin.wasm`.
 pub fn embedded_files(
     program: &Program,
     sources: &SourceMap,
@@ -103,6 +104,7 @@ pub fn embedded_files(
             .map_err(|error| format!("error: cannot read the built admin's `{file}`: {error}\n"))?;
         files.push((served, bytes));
     }
+    files.push(("/admin/admin.css".to_string(), STYLES.as_bytes().to_vec()));
     files.push((
         "/admin/index.html".to_string(),
         driver::page_html(NAME, reload, &page_head, "/admin/", None).into_bytes(),
@@ -278,11 +280,11 @@ fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, St
     };
     let mut out = String::new();
     out.push_str(
-        "from admin import Schema, Table, Column, Views, Message, admin_state, admin_view, admin_update\n\
-         from browser import Page, Head, Html, script\n\
-         from ui import web_piece, web_base_css\n\
+        "from admin import Schema, Table, Column, Group, Related, Views, Message, admin_state, admin_view, admin_update\n\
+         from browser import Page, Head, Html, stylesheet\n\
+         from ui import markdown, web_piece, web_base_css\n\
          from json import Json, parse\n\
-         from time import Date, Instant\n",
+         from time import Date, Instant, Zone\n",
     );
     // The library modules the copied views use.
     for (module, short) in &copier.library {
@@ -346,6 +348,19 @@ fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, St
         );
     }
     out.push_str("        _ => none\n    }\n}\n\n");
+    // What a Markdown column looks like, as the form shows it beside the
+    // text.
+    let previews = spec.tables.iter().any(|table| {
+        table
+            .columns
+            .iter()
+            .any(|column| column.widget == "markdown" && !column.hidden)
+    });
+    if previews {
+        out.push_str(
+            "fun admin_preview(text: String) -> Html<Message> {\n    web_piece(markdown(text))\n}\n\n",
+        );
+    }
     // The description of the tables.
     let tables: Vec<String> = spec
         .tables
@@ -354,14 +369,22 @@ fn page_source(spec: &AdminSpec, copier: &Copier) -> (String, HashMap<String, St
         .collect();
     let _ = write!(
         out,
-        "schema = Schema({title}, [\n{tables}\n])\n\
-         head = Head(title = {title}, tags = [script({tailwind})])\n\
-         Page(admin_state(schema, Views(admin_cell, admin_panel, {style})), admin_view, admin_update, opened = Message.Opened, head = head).start()\n",
+        "schema = Schema({title}, [\n{tables}\n], history = {history})\n\
+         head = Head(title = {title}, tags = [stylesheet(\"/admin/admin.css?{version:x}\")])\n\
+         zone = match Zone.local() {{\n    Failure(_) => Zone.utc()\n    found => found\n}}\n\
+         Page(admin_state(schema, Views(admin_cell, admin_panel, {style}{preview}), zone), admin_view, admin_update, opened = Message.Opened, head = head).start()\n",
         title = quoted(&spec.title),
         tables = tables.join(",\n"),
-        tailwind = quoted(TAILWIND),
+        history = spec.history,
+        // A new version of the styles is not taken from a browser's cache.
+        version = driver::cache_key(&[STYLES.as_bytes()]),
+        preview = if previews {
+            ", preview = admin_preview"
+        } else {
+            ""
+        },
         // The widgets' stylesheet, when a view gives widgets.
-        style = if spec
+        style = if previews || spec
             .tables
             .iter()
             .any(|table| !table.views.is_empty() || table.methods.contains_key("view_panel"))
@@ -415,7 +438,7 @@ fn method_call(table: &TableSpec, admin: &str, method: &str, argument: &str) -> 
 }
 
 fn table_value(spec: &AdminSpec, table: &TableSpec) -> String {
-    let columns: Vec<String> = table
+    let mut columns: Vec<(&str, String)> = table
         .columns
         .iter()
         .map(|column| {
@@ -433,7 +456,7 @@ fn table_value(spec: &AdminSpec, table: &TableSpec) -> String {
                     .map(|(_, variants)| variants.clone())
                     .unwrap_or_default()
             };
-            format!(
+            let text = format!(
                 "        Column({field}, {label}, {kind}, {optional}, {has_default}, {widget}, {read_only}, {hidden}, reference = {reference}, variants = {variants}, custom = {custom}, slug_from = {slug_from})",
                 field = quoted(&column.field),
                 label = quoted(&column.label),
@@ -447,16 +470,25 @@ fn table_value(spec: &AdminSpec, table: &TableSpec) -> String {
                 variants = string_list(&variants),
                 custom = table.views.contains(&column.field),
                 slug_from = quoted(&column.slug_from),
-            )
+            );
+            (column.field.as_str(), text)
         })
         .chain(table.many.iter().map(|many| {
-            format!(
+            let text = format!(
                 "        Column({field}, {label}, \"many\", true, true, \"text\", false, false, reference = {reference})",
                 field = quoted(&many.field),
                 label = quoted(&many.label),
                 reference = quoted(&spec.tables[many.target].slug),
-            )
+            );
+            (many.field.as_str(), text)
         }))
+        .collect();
+    // In the order they are declared.
+    let order = table.order_of_fields();
+    columns.sort_by_key(|(field, _)| order.iter().position(|name| name == field));
+    let columns: Vec<String> = columns
+        .into_iter()
+        .map(|(_, text)| text)
         .chain(table.computed.iter().map(|name| {
             let label = table
                 .computed_labels
@@ -470,8 +502,24 @@ fn table_value(spec: &AdminSpec, table: &TableSpec) -> String {
             )
         }))
         .collect();
+    let groups: Vec<String> = table
+        .groups
+        .iter()
+        .map(|(title, fields)| format!("Group({}, {})", quoted(title), string_list(fields)))
+        .collect();
+    let related: Vec<String> = table
+        .related
+        .iter()
+        .map(|related| {
+            format!(
+                "Related({}, {})",
+                quoted(&spec.tables[related.table].slug),
+                quoted(&related.field)
+            )
+        })
+        .collect();
     format!(
-        "    Table({slug}, {label}, [\n{columns}\n    ], {list}, {filters}, {searchable}, {actions}, panel = {panel}, editable = {editable})",
+        "    Table({slug}, {label}, [\n{columns}\n    ], {list}, {filters}, {searchable}, {actions}, panel = {panel}, editable = {editable}, groups = [{groups}], related = [{related}])",
         slug = quoted(&table.slug),
         label = quoted(&table.label),
         columns = columns.join(",\n"),
@@ -481,6 +529,8 @@ fn table_value(spec: &AdminSpec, table: &TableSpec) -> String {
         actions = string_list(&table.actions),
         panel = table.methods.contains_key("view_panel"),
         editable = string_list(&table.editable),
+        groups = groups.join(", "),
+        related = related.join(", "),
     )
 }
 
