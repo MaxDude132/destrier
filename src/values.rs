@@ -51,8 +51,12 @@ pub enum Replacement {
 
 /// Checks the program, generating wrappers for the built-ins it uses as
 /// values first.
-pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
-    let (checked, diagnostics) = crate::failures::check_with(program, sources);
+pub fn check(
+    program: &mut Program,
+    sources: &mut SourceMap,
+    known: Option<Checked>,
+) -> (Checked, Vec<Diagnostic>) {
+    let (checked, diagnostics) = crate::failures::check_with(program, sources, known);
     if !diagnostics.is_empty() || checked.value_requests.is_empty() {
         return (checked, diagnostics);
     }
@@ -99,7 +103,7 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
     crate::modules::rename_items(&mut generated.items, names, HashMap::default());
     crate::modules::replace_expressions(&mut program.items, &replacements);
     program.items.extend(generated.items);
-    checker::check_program(program)
+    checker::check_again(program, checked)
 }
 
 struct Writer<'a> {

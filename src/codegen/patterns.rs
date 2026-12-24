@@ -137,7 +137,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let test = self.builder.build_float_compare(
                     FloatPredicate::OEQ,
                     value.value.into_float_value(),
-                    self.context.f64_type().const_float(*expected),
+                    self.context.f64_type().const_float(expected.0),
                     "",
                 )?;
                 self.require(test, fail)

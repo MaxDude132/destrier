@@ -318,7 +318,11 @@ const GENERATED_FILE: &str = "<list items>";
 
 /// Checks the program, after naming the parameters of its list blocks and
 /// converting the items their item types convert.
-pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
+pub fn check_with(
+    program: &mut Program,
+    sources: &mut SourceMap,
+    known: Option<Checked>,
+) -> (Checked, Vec<Diagnostic>) {
     if uses(program, FLATTEN) && !declares(program, FLATTEN) {
         let base = sources.end() + 1;
         let (written, errors) = parser::parse_generated_at(FLATTEN_SOURCE, base);
@@ -328,7 +332,10 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
             .push(SourceFile::new(GENERATED_FILE, FLATTEN_SOURCE.to_string()).at(base));
         program.items.extend(written.items);
     }
-    let (checked, diagnostics) = checker::check_program(program);
+    let (checked, diagnostics) = match known {
+        Some(known) => checker::check_again(program, known),
+        None => checker::check_program(program),
+    };
     if !diagnostics.is_empty() {
         return (checked, old_pages(pointed(diagnostics), sources));
     }
@@ -346,7 +353,7 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
     for item in &mut program.items {
         crate::web::visit::walk_item(&mut rewriter, item);
     }
-    let (checked, diagnostics) = checker::check_program(program);
+    let (checked, diagnostics) = checker::check_again(program, checked);
     (checked, pointed(diagnostics))
 }
 
@@ -390,7 +397,8 @@ fn pointed(mut diagnostics: Vec<Diagnostic>) -> Vec<Diagnostic> {
     diagnostics
 }
 
-fn uses(program: &Program, name: &str) -> bool {
+/// (The walk may change the tree; this one does not.)
+fn uses(program: &mut Program, name: &str) -> bool {
     struct Finder<'a> {
         name: &'a str,
         found: bool,
@@ -406,8 +414,7 @@ fn uses(program: &Program, name: &str) -> bool {
         }
     }
     let mut finder = Finder { name, found: false };
-    let mut items = program.items.clone();
-    for item in &mut items {
+    for item in &mut program.items {
         crate::web::visit::walk_item(&mut finder, item);
     }
     finder.found

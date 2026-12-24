@@ -677,7 +677,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ty: CType::Int,
             }),
             ExpressionKind::Float(value) => Ok(Value {
-                value: self.context.f64_type().const_float(*value).into(),
+                value: self.context.f64_type().const_float(value.0).into(),
                 ty: CType::Float,
             }),
             ExpressionKind::Bool(value) => Ok(Value {

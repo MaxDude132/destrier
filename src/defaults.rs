@@ -74,7 +74,7 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
         };
         return (checker::check_program(&empty).0, problems);
     }
-    let (checked, diagnostics) = check_defaults(program, sources);
+    let (checked, diagnostics) = check_defaults(program, sources, None);
     if !diagnostics.is_empty() || !crate::sql::uses_databases(&checked) {
         return (checked, diagnostics);
     }
@@ -82,7 +82,7 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
     if !problems.is_empty() {
         return (checked, problems);
     }
-    check_defaults(program, sources)
+    check_defaults(program, sources, Some(checked))
 }
 
 /// Checks the program, writing the helpers for calls that leave arguments
@@ -91,8 +91,9 @@ pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Di
 pub fn check_defaults(
     program: &mut Program,
     sources: &mut SourceMap,
+    known: Option<Checked>,
 ) -> (Checked, Vec<Diagnostic>) {
-    let (checked, diagnostics) = crate::values::check(program, sources);
+    let (checked, diagnostics) = crate::values::check(program, sources, known);
     if !diagnostics.is_empty() || checked.default_requests.is_empty() {
         return (checked, diagnostics);
     }
@@ -127,7 +128,7 @@ pub fn check_defaults(
         calls,
         std::mem::take(&mut writer.local_helpers),
     );
-    checker::check_program(program)
+    checker::check_again(program, checked)
 }
 
 struct Writer {

@@ -21,8 +21,12 @@ pub const GENERATED_FILE: &str = "<equality>";
 
 /// Checks the program, adding the `equals` methods its enum comparisons
 /// need first.
-pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
-    let (checked, diagnostics) = crate::items::check_with(program, sources);
+pub fn check_with(
+    program: &mut Program,
+    sources: &mut SourceMap,
+    known: Option<Checked>,
+) -> (Checked, Vec<Diagnostic>) {
+    let (checked, diagnostics) = crate::items::check_with(program, sources, known);
     if !diagnostics.is_empty() || checked.equality_requests.is_empty() {
         return (checked, diagnostics);
     }
@@ -74,7 +78,7 @@ pub fn check_with(program: &mut Program, sources: &mut SourceMap) -> (Checked, V
     }
     program.items.extend(items);
     crate::enums::resolve(program);
-    checker::check_program(program)
+    checker::check_again(program, checked)
 }
 
 /// `enum E { fun equals(other: E) -> Bool { ... } }` for one enum, with

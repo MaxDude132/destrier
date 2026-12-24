@@ -7,6 +7,23 @@
 use crate::source::Span;
 use std::sync::Arc;
 
+/// A `Float` written in the source. Its bits are hashed, so that the tree can
+/// be (the checker compares what it checked before by hash).
+#[derive(Clone, Copy, PartialEq)]
+pub struct Real(pub f64);
+
+impl std::hash::Hash for Real {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl std::fmt::Debug for Real {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Program {
     pub items: Vec<Item>,
@@ -53,7 +70,7 @@ pub struct Program {
 }
 
 /// `private name: Type` or `private fun name()` in a class.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Hash)]
 pub struct PrivateMember {
     /// The member's name, where it is declared.
     pub name: Span,
@@ -61,7 +78,7 @@ pub struct PrivateMember {
     pub file: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Item {
     Function(Function),
     Class(Class),
@@ -110,7 +127,7 @@ pub enum Item {
 }
 
 /// `store Name: Type`, with settings in parentheses after the type.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct StoreDeclaration {
     pub name: Identifier,
     pub value_type: TypeExpression,
@@ -126,7 +143,7 @@ pub struct StoreDeclaration {
 /// `redis Cache on redis(url) { list Inbox(user: Int): Message ... }`: keys
 /// of a Redis server, each declared with its kind and its values' type. The
 /// `redis` pass turns each key into a class before checking.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct RedisBlock {
     pub name: Identifier,
     pub location: Expression,
@@ -137,7 +154,7 @@ pub struct RedisBlock {
 /// One key of a [`RedisBlock`]: `list Inbox(user: Int): Message`. With
 /// parameters it stands for a family of keys, one per argument
 /// (`Inbox:5`).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct RedisKey {
     pub kind: RedisKind,
     pub name: Identifier,
@@ -148,7 +165,7 @@ pub struct RedisKey {
 }
 
 /// What a [`RedisKey`] holds.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RedisKind {
     /// One value.
     Value,
@@ -198,7 +215,7 @@ impl RedisKind {
 }
 
 /// `foreign "library" { declarations }`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Foreign {
     /// What to link, as written: `"m"` links `-lm`.
     pub library: String,
@@ -214,7 +231,7 @@ pub struct Foreign {
 
 /// `struct Name { field: CType, ... }` in a foreign block: a C struct passed
 /// and given by value, seen as a class of its own with these fields.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct ForeignStruct {
     pub name: Identifier,
     pub fields: Vec<(Identifier, ForeignTypeExpression)>,
@@ -224,7 +241,7 @@ pub struct ForeignStruct {
 /// `callback Name(parameter: CType, ...) -> CType` in a foreign block: the
 /// type of a C function pointer, which takes a Destrier function of the
 /// matching types.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct ForeignCallback {
     pub name: Identifier,
     pub parameters: Vec<(Identifier, ForeignTypeExpression)>,
@@ -235,7 +252,7 @@ pub struct ForeignCallback {
 /// `handle Name = "release"` in a foreign block: a pointer the program
 /// owns, seen as a class of its own, given to the C function `release`
 /// after its last use (or when a `with` block closes it).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct ForeignHandle {
     pub name: Identifier,
     pub release: String,
@@ -244,7 +261,7 @@ pub struct ForeignHandle {
 
 /// `fun name(parameter: CType, ...) -> CType = "c_name"` in a `foreign`
 /// block.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct ForeignFunction {
     pub name: Identifier,
     pub parameters: Vec<(Identifier, ForeignTypeExpression)>,
@@ -259,7 +276,7 @@ pub struct ForeignFunction {
 }
 
 /// A C type in a foreign declaration, as written.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct ForeignTypeExpression {
     pub ty: ForeignType,
     /// For [`ForeignType::Handle`]: the handle's name, then its release
@@ -428,7 +445,7 @@ impl ForeignType {
 }
 
 /// The call of a C function that a foreign function's body is.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct ForeignCall {
     /// The library, as written after `foreign`.
     pub library: String,
@@ -447,7 +464,7 @@ pub struct ForeignCall {
 }
 
 /// Annotations before a declaration, outermost first.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Annotated {
     /// Each `@expression`, in the order written: the first is applied last.
     pub annotations: Vec<Expression>,
@@ -457,7 +474,7 @@ pub struct Annotated {
 }
 
 /// Whether an [`App`] is a whole server or a router.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AppKind {
     Server,
     Router,
@@ -471,7 +488,7 @@ pub enum AppKind {
 
 /// `name = Server(arguments)` or `name = Router(arguments)` at the top
 /// level.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct App {
     pub name: Identifier,
     pub kind: AppKind,
@@ -484,7 +501,7 @@ pub struct App {
 /// `database Name on location { tables, views and triggers }`: a database's
 /// schema and where it lives. Each table is also a top-level class of rows,
 /// named by the table's own name.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Database {
     pub name: Identifier,
     /// The expression after `on`: a `sql.Location` (`sqlite(path)` or
@@ -502,7 +519,7 @@ pub struct Database {
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum DatabaseMember {
     Table(Table),
     /// `table User`, with no body: a table declared at the top level of a
@@ -518,7 +535,7 @@ pub enum DatabaseMember {
 
 /// `table User { name: String unique  team: Team on delete cascade }`. Every
 /// table also has an `id: Int` key, assigned by the database.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Table {
     pub name: Identifier,
     pub columns: Vec<Column>,
@@ -526,7 +543,7 @@ pub struct Table {
 }
 
 /// A table's column: a field, with what follows its type.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Column {
     pub field: Field,
     /// `unique`: no two rows may hold the same value.
@@ -552,7 +569,7 @@ pub struct Column {
 }
 
 /// What deleting a referenced row does to the rows referring to it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum OnDelete {
     /// `cascade`: they are deleted too.
     Cascade,
@@ -573,7 +590,7 @@ impl OnDelete {
 }
 
 /// `view Name { "SELECT ..." }`: a stored query, read through raw SQL.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct View {
     pub name: Identifier,
     pub query: Expression,
@@ -582,7 +599,7 @@ pub struct View {
 
 /// `trigger name after insert on Table { "SQL" }`: SQL the database runs
 /// for each row the event touches; `new` and `old` name that row.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Trigger {
     pub name: Identifier,
     /// `before` or `after`.
@@ -597,7 +614,7 @@ pub struct Trigger {
 /// `migration Shop { ... }`: what one migration file does to the schema of
 /// the database `Shop`, in order, then an optional `data { ... }` block of
 /// Destrier run with the tables as they are after those steps.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Migration {
     pub database: Identifier,
     pub steps: Vec<MigrationStep>,
@@ -605,7 +622,7 @@ pub struct Migration {
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct MigrationStep {
     pub kind: StepKind,
     /// `destructive` before the step: required on the steps that drop data.
@@ -613,7 +630,7 @@ pub struct MigrationStep {
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum StepKind {
     /// `create table Name { columns }`
     CreateTable(Table),
@@ -671,7 +688,7 @@ impl StepKind {
 /// of the file `path/to/module.dst` in as plain names. `from .module` is
 /// relative to the importing file. `import a as c` binds `a` under the
 /// name `c`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Import {
     /// The dots before the path: 0 looks from the entry script's folder, 1
     /// (`from .shapes`) from the importing file's folder, and each further
@@ -688,7 +705,7 @@ pub struct Import {
 }
 
 /// One name of an [`Import`]: `fill`, or `fill as fill_text`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct ImportName {
     /// The name the module declares.
     pub name: String,
@@ -707,14 +724,14 @@ impl ImportName {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Identifier {
     pub name: String,
     pub span: Span,
 }
 
 /// `fun name<T>(parameters) -> ReturnType { body }`
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Function {
     pub name: Identifier,
     /// `<T, U: Named>`; empty when the function is not generic.
@@ -727,13 +744,13 @@ pub struct Function {
 }
 
 /// `T` or `T: Named` in `<...>` after a function, class or enum name.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct TypeParameterDeclaration {
     pub name: Identifier,
     pub bound: Option<TypeExpression>,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 // Parameters are few and short-lived: boxing the default buys nothing.
 #[allow(clippy::large_enum_variant)]
 pub enum Parameter {
@@ -750,7 +767,7 @@ pub enum Parameter {
 }
 
 /// `class Name { fields and methods }`
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Class {
     pub name: Identifier,
     /// `<T>`; empty when the class is not generic.
@@ -765,7 +782,7 @@ pub struct Class {
 /// The parser follows the enum item with one [`Item::Class`] per variant,
 /// named `Name.Variant`, and one [`Item::Function`] per method, named
 /// `Name.method`, whose `self` parameter is written out as `self: Name`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Enum {
     pub name: Identifier,
     /// `<T>`, shared by every variant and method.
@@ -779,7 +796,7 @@ pub struct Enum {
 }
 
 /// `name: Type`, in a class or a shape.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Field {
     pub name: Identifier,
     pub type_expression: TypeExpression,
@@ -793,7 +810,7 @@ pub struct Field {
 }
 
 /// `type Name = TypeExpression`
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct TypeDeclaration {
     pub name: Identifier,
     /// `type Source<T> = ...`: substituted where the type is used.
@@ -802,13 +819,13 @@ pub struct TypeDeclaration {
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct TypeExpression {
     pub kind: TypeKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum TypeKind {
     /// `Int`, `User`, `List<Int>`
     Named {
@@ -840,20 +857,20 @@ pub enum TypeKind {
     Pack(Identifier),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct FunctionTypeParameter {
     pub name: Option<Identifier>,
     pub type_expression: TypeExpression,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum ShapeMember {
     Field(Field),
     Method(MethodSignature),
 }
 
 /// `fun name(self, other: Type) -> ReturnType`, without a body.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct MethodSignature {
     pub name: Identifier,
     pub parameters: Vec<Parameter>,
@@ -863,13 +880,13 @@ pub struct MethodSignature {
 
 /// `{ statements }`. The value of a block is its last statement, when that
 /// statement is an expression.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Block {
     pub statements: Vec<Statement>,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum Statement {
     /// `name = value` or `name: Type = value`
     Binding {
@@ -884,7 +901,7 @@ pub enum Statement {
     Function(Box<Function>),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Expression {
     pub kind: ExpressionKind,
     pub span: Span,
@@ -892,7 +909,7 @@ pub struct Expression {
 
 /// Which postfix operator passes a value up: `?` for absence, `!` for
 /// failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PassUpOperator {
     /// `value?`: a `T?` gives `T`, `none` leaves the function.
     Absence,
@@ -902,7 +919,7 @@ pub enum PassUpOperator {
 
 /// What a presence block or a choice tests: `?` presence, `!` success,
 /// `!?` both.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ValueTest {
     /// `value? { }`, `value ? a : b`: a `T?` that is not `none`.
     Absence,
@@ -932,12 +949,12 @@ impl PassUpOperator {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum ExpressionKind {
     Integer(i64),
     /// An integer literal too big for 64 bits, as its decimal digits.
     BigInteger(String),
-    Float(f64),
+    Float(Real),
     Bool(bool),
     None,
     /// `()`
@@ -1051,7 +1068,7 @@ pub enum ExpressionKind {
 }
 
 /// One resource of a `with`: `name = value`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct WithBinding {
     pub name: Identifier,
     pub value: Expression,
@@ -1238,26 +1255,26 @@ impl Expression {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum StringPart {
     Text(String),
     Interpolation(Expression),
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Argument {
     /// Set for named arguments: `add(a = 1)`.
     pub name: Option<Identifier>,
     pub value: Expression,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnaryOperator {
     Negate,
     Not,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BinaryOperator {
     Add,
     Subtract,
@@ -1341,7 +1358,7 @@ impl UnaryOperator {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct MatchArm {
     pub pattern: Pattern,
     pub guard: Option<Expression>,
@@ -1349,20 +1366,20 @@ pub struct MatchArm {
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct Pattern {
     pub kind: PatternKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub enum PatternKind {
     /// `_`
     Wildcard,
     /// `name`: matches anything and binds it.
     Binding(String),
     Integer(i64),
-    Float(f64),
+    Float(Real),
     String(String),
     Bool(bool),
     None,
@@ -1392,13 +1409,13 @@ pub enum PatternKind {
 }
 
 /// `..` or `..name` in a list pattern.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct ListRest {
     pub name: Option<Identifier>,
     pub span: Span,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Hash)]
 pub struct FieldPattern {
     pub name: Identifier,
     /// `None` for the shorthand `{ name }`, which binds the field to `name`.

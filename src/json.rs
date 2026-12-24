@@ -7,7 +7,7 @@
 //! names the program's classes and the `json` module's helpers through
 //! placeholders (`Name3`), renamed to their full names after parsing.
 
-use crate::checker::Checked;
+use crate::checker::{self, Checked};
 use crate::diagnostic::Diagnostic;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
@@ -24,6 +24,7 @@ pub const GENERATED_FILE: &str = "<json>";
 pub fn check(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<Diagnostic>) {
     let (mut checked, mut diagnostics) = check_json(program, sources);
     if diagnostics.is_empty() {
+        checker::finish(program, &mut checked);
         diagnostics = crate::assets::read(&mut checked, sources);
     }
     (checked, diagnostics)
@@ -66,7 +67,7 @@ fn check_json(program: &mut Program, sources: &mut SourceMap) -> (Checked, Vec<D
     crate::enums::resolve(program);
     // A class read with fields left out calls its constructor without
     // them, which needs the defaults' helpers.
-    crate::defaults::check_defaults(program, sources)
+    crate::defaults::check_defaults(program, sources, Some(checked))
 }
 
 struct Generator<'a> {

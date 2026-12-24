@@ -2722,3 +2722,9 @@ Build step 5 (the thread pool) needed these.
     - **Text written as JSON** is copied in runs also when it holds letters beyond ASCII, and read in runs after one.
     - **Building a page again after an edit:** which classes a method call may reach asks for the method first, and only then whether the class fits the type.
     - **Tests:** `borrowed_fields.dst`, `map_packed_keys.dst` and `json_runs.dst` in `tests/cases/run`.
+385. **A program is checked once per build (Dec 24).** What Destrier code means did not change: `dst check` and `dst llvm` give the same text, byte for byte, for the 602 programs of the repository.
+    - **What was slow:** the passes between the checker and code generation (list blocks, the `equals` of enums, `expect`, failures, built-ins used as values, default values, database reads, JSON) each rewrite a little of the program and need its types again. Each checked all of it, library modules included: six times for a page, and a page was loaded and checked a second time for its native renderer.
+    - **After a pass, only what it changed is checked again** (`src/checker/again.rs`): the checker keeps a hash of every function, class and of the script, and what it found in each. A pass adding a method to a class or an enum (`equals`, the helper of a default value) also has those checked that compared a class member by member, or an enum with `==`. Any other change to a declaration still checks the whole program.
+    - **A page's native renderer** is built from the page already checked.
+    - **The members of a class or an enum** are listed once and shared, instead of being copied each time one is looked up.
+    - **Tests:** `checking_again_finds_what_checking_everything_does` in `src/checker/again.rs` takes every program of `tests/cases/run`, `examples` and `benchmarks` through the passes, and compares each partial check with a whole one.

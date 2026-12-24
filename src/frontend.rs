@@ -415,7 +415,9 @@ fn build_from(
         && !driver::cached_file(&cached_renderer)
             .is_some_and(|found| std::fs::copy(&found, &renderer).is_ok());
     std::thread::scope(|scope| -> Result<(), String> {
-        let native = renderer_wanted.then(|| scope.spawn(|| native_renderer(path, &renderer)));
+        let native = renderer_wanted.then(|| {
+            scope.spawn(|| driver::build_renderer(&program, &checked, &renderer).map_err(shown))
+        });
         let web = if from_cache {
             Ok(())
         } else {
@@ -525,27 +527,6 @@ fn write_beside(name: &str, folder: &Path, head: &PageHead) -> Result<(), String
             .map_err(|error| format!("error: cannot write the page's `{file}`: {error}\n"))?;
     }
     Ok(())
-}
-
-/// Builds the page at `path` natively, as its renderer, into `output`. It
-/// loads and checks the page again (a few milliseconds), so that it can run
-/// beside the WebAssembly build, which has the checked page.
-fn native_renderer(path: &str, output: &Path) -> Result<(), String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("error: cannot read `{path}`: {error}\n"))?;
-    let loaded = modules::load(path, text)
-        .map_err(|(diagnostics, sources)| render_all(&diagnostics, &sources))?;
-    let mut program = loaded.program;
-    let mut sources = loaded.sources;
-    let (mut checked, diagnostics) = json::check(&mut program, &mut sources);
-    if !diagnostics.is_empty() {
-        return Err(render_all(&diagnostics, &sources));
-    }
-    lift::lift(&mut program, &mut checked);
-    driver::build_renderer(&program, &checked, output).map_err(|error| match error {
-        BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),
-        BuildError::Tool(message) => format!("error: {message}\n"),
-    })
 }
 
 /// Runs the page's renderer: the page's `paths`, then each one's HTML,

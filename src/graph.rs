@@ -2117,7 +2117,7 @@ impl<'a> Analyzer<'a> {
         self.members
             .borrow_mut()
             .entry(std::ptr::from_ref(ty) as usize)
-            .or_insert_with(|| self.checked.types.members(ty).map(Arc::new))
+            .or_insert_with(|| self.checked.types.members(ty))
             .clone()
     }
 

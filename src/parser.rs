@@ -2956,7 +2956,7 @@ impl Parser {
             }
             TokenKind::Float(value) => {
                 self.advance();
-                ExpressionKind::Float(value)
+                ExpressionKind::Float(Real(value))
             }
             TokenKind::True => {
                 self.advance();
@@ -3376,7 +3376,7 @@ impl Parser {
             _ => {
                 return Ok(match first {
                     TokenKind::Integer(value) => PatternKind::Integer(value),
-                    TokenKind::Float(value) => PatternKind::Float(value),
+                    TokenKind::Float(value) => PatternKind::Float(Real(value)),
                     _ => unreachable!(),
                 });
             }

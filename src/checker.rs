@@ -24,10 +24,15 @@ use crate::types::*;
 use std::fmt::Write;
 use std::sync::Arc;
 
+mod again;
+
+pub use again::{check_again, finish};
+
 /// What the checker learned about a program: the resolved declarations and
 /// the inferred type of every binding, printed by `dst check`.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Checked {
+    /// What `dst check` prints, once [`finish`] wrote it.
     pub summary: String,
     /// The class table: program classes in declaration order, then the
     /// built-in `FileError`, `IndexError`, `KeyError`, `DivisionByZero`,
@@ -118,6 +123,8 @@ pub struct Checked {
     /// The bytes of each asset, by the span of its call, read by
     /// [`crate::assets::read`] once the files' names are known.
     pub assets: HashMap<Span, Vec<u8>>,
+    /// The checker itself, for [`check_again`].
+    memory: again::Memory,
 }
 
 /// One call leaving out arguments that have default values.
@@ -179,51 +186,9 @@ pub struct JsonRequest {
     pub reads: bool,
 }
 
+/// Checks `program`, without the summary (see [`finish`]).
 pub fn check_program(program: &Program) -> (Checked, Vec<Diagnostic>) {
-    let mut checker = Checker {
-        entry_end: program.entry_end,
-        sources_end: program.sources_end,
-        private_spans: (program.private_members.iter())
-            .map(|member| (member.name, *member))
-            .collect(),
-        ..Checker::default()
-    };
-    checker.declare(program);
-    checker.resolve_declarations(program);
-    checker.check_bodies(program);
-    checker
-        .diagnostics
-        .sort_by_key(|diagnostic| diagnostic.span.start);
-    let summary = without_library(&checker.summary(program));
-    let checked = Checked {
-        summary,
-        types: std::mem::take(&mut checker.types),
-        functions: std::mem::take(&mut checker.functions),
-        annotations: std::mem::take(&mut checker.annotations),
-        expression_types: std::mem::take(&mut checker.expression_types),
-        local_functions: std::mem::take(&mut checker.local_functions),
-        outer_parameters: HashMap::default(),
-        local_defaults: std::mem::take(&mut checker.local_defaults),
-        json_requests: std::mem::take(&mut checker.json_requests),
-        equality_requests: std::mem::take(&mut checker.equality_requests),
-        default_requests: std::mem::take(&mut checker.default_requests),
-        value_requests: std::mem::take(&mut checker.value_requests),
-        block_parameters: std::mem::take(&mut checker.block_parameters),
-        item_conversions: std::mem::take(&mut checker.item_conversions),
-        failure_requests: std::mem::take(&mut checker.failure_requests),
-        narrowed_fields: std::mem::take(&mut checker.narrowed_fields),
-        eager_fors: std::mem::take(&mut checker.eager_fors),
-        comparison_types: std::mem::take(&mut checker.comparison_types),
-        shape_equalities: std::mem::take(&mut checker.shape_equalities),
-        explicit_calls: std::mem::take(&mut checker.explicit_calls),
-        fetches: std::mem::take(&mut checker.fetches),
-        batch_values: std::mem::take(&mut checker.batch_values),
-        batch_items: std::mem::take(&mut checker.batch_items),
-        match_covers: std::mem::take(&mut checker.match_covers),
-        asset_paths: std::mem::take(&mut checker.asset_paths),
-        assets: HashMap::default(),
-    };
-    (checked, checker.diagnostics)
+    again::check_hashed(program, again::Hashes::of(program))
 }
 
 /// The summary without the declarations of library modules (`json.Json`,
@@ -559,8 +524,16 @@ fn rebuild(success: &Type, optional: bool, error: Option<&Type>) -> Type {
 }
 
 #[derive(Default)]
-struct Checker {
+pub(crate) struct Checker {
     types: Types,
+    /// What was found for each declaration and for the script, and the
+    /// hashes of what they were then (see [`again`]).
+    units: Vec<again::Unit>,
+    hashes: again::Hashes,
+    /// Whether an intersection (`A & B`) copied the members of a class.
+    combined_classes: bool,
+    /// The keys written to `expression_types` for the unit being checked.
+    typed: Vec<Span>,
     /// The type parameters in scope: a generic function's, and its class's
     /// for a method.
     type_parameters: Vec<Arc<TypeParameter>>,
@@ -1218,14 +1191,7 @@ impl Checker {
                     class_index += 1;
                 }
                 Item::Function(function) => {
-                    let (signature, _) = self.signature(function, &declarations, None);
-                    self.functions[function_index] = Arc::new(signature);
-                    if self.function_type_parameters.len() <= function_index {
-                        self.function_type_parameters
-                            .resize(function_index + 1, Vec::new());
-                    }
-                    self.function_type_parameters[function_index] =
-                        std::mem::take(&mut self.last_type_parameters);
+                    self.resolve_function(function_index, function, &declarations);
                     function_index += 1;
                 }
                 _ => {}
@@ -1237,68 +1203,81 @@ impl Checker {
         self.types.finish_enums();
     }
 
+    /// Resolves the signature of the top-level function at `index`.
+    fn resolve_function(
+        &mut self,
+        index: usize,
+        function: &Function,
+        declarations: &[&TypeDeclaration],
+    ) {
+        let (signature, _) = self.signature(function, declarations, None);
+        self.functions[index] = Arc::new(signature);
+        if self.function_type_parameters.len() <= index {
+            self.function_type_parameters.resize(index + 1, Vec::new());
+        }
+        self.function_type_parameters[index] = std::mem::take(&mut self.last_type_parameters);
+    }
+
     /// The methods of an enum are the functions `Enum.method`; those whose
     /// first parameter is `self` are methods of its values.
     fn resolve_enum_methods(&mut self, program: &Program) {
         for item in &program.items {
-            let Item::Enum(enumeration) = item else {
+            if let Item::Enum(enumeration) = item
+                && let Some(Declaration::Enum(id)) =
+                    self.declarations.get(&enumeration.name.name).copied()
+            {
+                self.resolve_methods_of(id, enumeration, 0);
+            }
+        }
+    }
+
+    /// Resolves the methods of the enum `id` from the one at `first` on.
+    fn resolve_methods_of(&mut self, id: EnumId, enumeration: &Enum, first: usize) {
+        for method in &enumeration.methods[first..] {
+            let name = format!("{}.{}", enumeration.name.name, method.name);
+            let Some(Declaration::Function(index)) = self.declarations.get(&name).copied() else {
                 continue;
             };
-            let Some(Declaration::Enum(id)) =
-                self.declarations.get(&enumeration.name.name).copied()
-            else {
-                continue;
-            };
-            for method in &enumeration.methods {
-                let name = format!("{}.{}", enumeration.name.name, method.name);
-                let Some(Declaration::Function(index)) = self.declarations.get(&name).copied()
-                else {
-                    continue;
-                };
-                let signature = (*self.functions[index]).clone();
-                let has_self = signature
-                    .parameters
-                    .first()
-                    .is_some_and(|(parameter, _)| parameter == "self");
-                if has_self {
-                    for &variant in &self.types.enums[id].variants.clone() {
-                        let class = &self.types.classes[variant];
-                        if class.fields.iter().any(|(field, _)| *field == method.name)
-                            || class.methods.iter().any(|other| other.name == method.name)
-                        {
-                            let class_name = class.name.clone();
-                            self.error(
-                                Diagnostic::error(
-                                    format!(
-                                        "`{class_name}` also defines `{}`",
-                                        method.name
-                                    ),
-                                    self.class_spans[variant],
-                                )
-                                .with_label(format!("has its own `{}`", method.name))
-                                .with_related(method.span, "the enum's method")
-                                .with_help(
-                                    "a variant cannot replace a method of its enum: rename one of them",
-                                ),
-                            );
-                        }
+            let signature = (*self.functions[index]).clone();
+            let has_self = signature
+                .parameters
+                .first()
+                .is_some_and(|(parameter, _)| parameter == "self");
+            if has_self {
+                for &variant in &self.types.enums[id].variants.clone() {
+                    let class = &self.types.classes[variant];
+                    if class.fields.iter().any(|(field, _)| *field == method.name)
+                        || class.methods.iter().any(|other| other.name == method.name)
+                    {
+                        let class_name = class.name.clone();
+                        self.error(
+                            Diagnostic::error(
+                                format!("`{class_name}` also defines `{}`", method.name),
+                                self.class_spans[variant],
+                            )
+                            .with_label(format!("has its own `{}`", method.name))
+                            .with_related(method.span, "the enum's method")
+                            .with_help(
+                                "a variant cannot replace a method of its enum: rename one of them",
+                            ),
+                        );
                     }
-                    let defaults = enum_defaults(&signature, &enumeration.name.name, 1);
-                    self.types.enums[id].methods.push(Signature {
-                        defaults,
-                        name: method.name.clone(),
-                        parameters: signature.parameters[1..].to_vec(),
-                        return_type: signature.return_type,
-                    });
-                } else {
-                    let defaults = enum_defaults(&signature, &enumeration.name.name, 0);
-                    self.types.enums[id].static_methods.push(Signature {
-                        defaults,
-                        name: method.name.clone(),
-                        parameters: signature.parameters,
-                        return_type: signature.return_type,
-                    });
                 }
+                let defaults = enum_defaults(&signature, &enumeration.name.name, 1);
+                self.types.enums[id].methods.push(Signature {
+                    defaults,
+                    name: method.name.clone(),
+                    parameters: signature.parameters[1..].to_vec(),
+                    return_type: signature.return_type,
+                });
+            } else {
+                let defaults = enum_defaults(&signature, &enumeration.name.name, 0);
+                self.types.enums[id].static_methods.push(Signature {
+                    defaults,
+                    name: method.name.clone(),
+                    parameters: signature.parameters,
+                    return_type: signature.return_type,
+                });
             }
         }
     }
@@ -2072,9 +2051,12 @@ impl Checker {
             return Type::Error;
         }
         let mut shape = Shape::default();
+        self.combined_classes |= matches!(left, Type::Class(_)) || matches!(right, Type::Class(_));
         for (ty, span) in [(left, left_span), (right, right_span)] {
             let members = match ty {
-                Type::Class(_) | Type::Shape(_) => self.types.members(ty).unwrap_or_default(),
+                Type::Class(_) | Type::Shape(_) => {
+                    Arc::unwrap_or_clone(self.types.members(ty).unwrap_or_default())
+                }
                 _ => {
                     self.error(
                         Diagnostic::error("`&` combines shapes", span)
@@ -2265,41 +2247,69 @@ impl Checker {
         }
     }
 
-    fn check_bodies(&mut self, program: &Program) {
+    /// Checks the bodies of the units marked in `stale`, the script's last.
+    fn check_bodies(
+        &mut self,
+        program: &Program,
+        units: &mut [again::Unit],
+        stale: &[bool],
+        checked: &mut Checked,
+    ) {
         let mut class_index = 0;
         let mut function_index = 0;
+        let mut index = 0;
         for item in &program.items {
             match item {
+                Item::Statement(_) => continue,
                 Item::Function(function) => {
-                    let signature = self.functions[function_index].clone();
-                    self.check_function(function, &signature, None);
+                    if stale[index] {
+                        let signature = self.functions[function_index].clone();
+                        self.check_function(function, &signature, None);
+                    }
                     function_index += 1;
                 }
                 Item::Class(class) => {
-                    let before = self.type_parameters.len();
-                    let own = self.types.classes[class_index].type_parameters.clone();
-                    self.type_parameters.extend(own);
-                    self.check_field_defaults(class, class_index);
-                    for method in &class.methods {
-                        let info = &self.types.classes[class_index];
-                        let signature = info
-                            .methods
-                            .iter()
-                            .chain(&info.static_methods)
-                            .find(|signature| signature.name == method.name.name)
-                            .cloned();
-                        if let Some(signature) = signature {
-                            self.check_function(method, &signature, Some(class_index));
-                        }
+                    if stale[index] {
+                        self.check_class(class, class_index);
                     }
-                    self.type_parameters.truncate(before);
                     class_index += 1;
                 }
                 _ => {}
             }
+            if stale[index] {
+                self.settle(&mut units[index], checked);
+            }
+            index += 1;
         }
+        if stale[index] {
+            self.check_script(program);
+            self.settle(&mut units[index], checked);
+        }
+    }
 
-        // The script: every top-level statement, in order.
+    /// Checks the default values and the methods of a class.
+    fn check_class(&mut self, class: &Class, class_index: ClassId) {
+        let before = self.type_parameters.len();
+        let own = self.types.classes[class_index].type_parameters.clone();
+        self.type_parameters.extend(own);
+        self.check_field_defaults(class, class_index);
+        for method in &class.methods {
+            let info = &self.types.classes[class_index];
+            let signature = info
+                .methods
+                .iter()
+                .chain(&info.static_methods)
+                .find(|signature| signature.name == method.name.name)
+                .cloned();
+            if let Some(signature) = signature {
+                self.check_function(method, &signature, Some(class_index));
+            }
+        }
+        self.type_parameters.truncate(before);
+    }
+
+    /// Checks the script: every top-level statement, in order.
+    fn check_script(&mut self, program: &Program) {
         let statements: Vec<&Statement> = program
             .items
             .iter()
@@ -3014,6 +3024,7 @@ impl Checker {
             ty = converted;
         }
         self.expression_types.insert(expression.span, ty.clone());
+        self.typed.push(expression.span);
         ty
     }
 
@@ -5144,6 +5155,7 @@ impl Checker {
             }
         {
             self.expression_types.insert(object.span, receiver.clone());
+            self.typed.push(object.span);
             let Some(Member::Method(mut signature)) = self.member(&receiver, field, object.span)
             else {
                 return Type::Error;
