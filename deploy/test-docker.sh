@@ -3,7 +3,7 @@
 # the health check, a request that writes to the database, and a clean stop
 # on SIGTERM. Needs Docker. Pass build arguments through, for example
 #
-#     deploy/test-docker.sh --build-arg DST_VERSION=1.3.0
+#     deploy/test-docker.sh --build-arg DST_VERSION=1.4.0
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
