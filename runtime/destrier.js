@@ -4141,6 +4141,111 @@ if (typeof registerProcessor === "function") {
   });
 }
 
+// ----- What was done before the program ran ---------------------------------------------
+//
+// A page's ready-made HTML can be typed in and clicked before its program is
+// here. What was typed goes in the program's own fields, telling it as typing
+// does, and the clicks (kept by runtime/early.js, written in the page) are
+// made again on its own buttons.
+
+// Where `element` is in `root`, and what it is, to find the one the program
+// makes in its place.
+function placeOf(root, element) {
+  const steps = [];
+  for (let node = element; node !== root; node = node.parentNode) {
+    if (!node?.parentNode) return null;
+    steps.unshift(elementsOf(node.parentNode).indexOf(node));
+  }
+  return { steps, like: likeness(element) };
+}
+
+function elementsOf(node) {
+  return Array.from(node.childNodes).filter((child) => child.localName);
+}
+
+function likeness(element) {
+  return JSON.stringify([element.localName, ...["id", "name", "type"].map((name) => element.getAttribute(name))]);
+}
+
+function elementAt(root, { steps, like }) {
+  let node = root;
+  for (const step of steps) node = node && elementsOf(node)[step];
+  return node && node !== root && likeness(node) === like ? node : null;
+}
+
+// What someone changed in a field: null when it is as the page was sent.
+function changeOf(field) {
+  const type = (field.getAttribute("type") || "").toLowerCase();
+  if (field.localName === "select") {
+    const all = options(field);
+    const sent = all.map((option) => option.defaultSelected);
+    // With none marked, a list that shows one choice shows its first.
+    if (!field.multiple && !sent.includes(true)) sent[0] = true;
+    if (all.every((option, index) => option.selected === sent[index])) return null;
+    return { chosen: all.map((option) => option.selected) };
+  }
+  if (type === "checkbox" || type === "radio") {
+    return field.checked === field.defaultChecked ? null : { checked: field.checked };
+  }
+  if (["file", "hidden", "button", "submit", "reset", "image"].includes(type)) return null;
+  return field.value === field.defaultValue ? null : { value: field.value };
+}
+
+function changeField(field, { chosen, checked, value }) {
+  if (checked !== undefined) {
+    // (A click is what tells the program.)
+    if (field.checked !== checked) field.click();
+    return;
+  }
+  if (chosen) options(field).forEach((option, index) => (option.selected = chosen[index] === true));
+  else field.value = value;
+  for (const name of ["input", "change"]) field.dispatchEvent(new Event(name, { bubbles: true }));
+}
+
+// Reads what was done to the ready-made page in `root`, before it goes.
+// Gives a function that does it again, once the program's view is there.
+function earlyWork(root) {
+  const early = globalThis.destrierEarly;
+  early?.stop();
+  globalThis.destrierEarly = undefined;
+  if (typeof root.querySelectorAll !== "function") return () => {};
+  const fields = [];
+  for (const field of root.querySelectorAll("input, select, textarea")) {
+    const change = changeOf(field);
+    const place = change && placeOf(root, field);
+    if (place) fields.push({ place, change });
+  }
+  const happened = [];
+  for (const { type, target } of early?.happened ?? []) {
+    const place = placeOf(root, target);
+    if (place) happened.push({ type, place, text: target.textContent });
+  }
+  const active = document.activeElement;
+  const focused = active && active !== root && root.contains?.(active) ? placeOf(root, active) : null;
+  // (Fields such as an email's have no selection to read.)
+  const selection = focused && active.selectionStart != null ? [active.selectionStart, active.selectionEnd] : null;
+  return () => {
+    for (const { place, change } of fields) {
+      const field = elementAt(root, place);
+      if (field && !field.disabled) changeField(field, change);
+    }
+    const field = focused && elementAt(root, focused);
+    if (field) {
+      field.focus({ preventScroll: true });
+      if (selection) field.setSelectionRange?.(...selection);
+    }
+    for (const { type, place, text } of happened) {
+      // Not on a button that says something else by now: the program's view
+      // may differ from the page that was sent.
+      const element = elementAt(root, place);
+      if (!element || (type === "click" && element.textContent !== text)) continue;
+      if (type === "submit") element.requestSubmit();
+      else if (element.click) element.click();
+      else element.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+    }
+  };
+}
+
 // Loads the program from `url` and runs it in `root` (an element, emptied).
 // Gives a function that sends an event by hand (for tests).
 export async function run(url, root) {
@@ -4180,6 +4285,7 @@ export async function run(url, root) {
   }
   // The ready-made HTML goes; the program's first view replaces it before
   // the browser paints, as do the views after the replayed answers.
+  const doAgain = earlyWork(root);
   root.textContent = "";
   let shown;
   let busy = false;
@@ -4309,6 +4415,13 @@ export async function run(url, root) {
   if (location.hash.length > 1) scrollFor(new URL(location.href));
   // The replayed answers arrive as microtasks of this task; after them,
   // fetches go to the network.
-  setTimeout(() => replay.clear(), 0);
+  if (replay.size === 0) {
+    doAgain();
+  } else {
+    setTimeout(() => {
+      replay.clear();
+      doAgain();
+    }, 0);
+  }
   return send;
 }

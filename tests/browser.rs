@@ -473,6 +473,106 @@ Page("Max", view, update, run = start, head = head, paths = ["/", "/about/", "/b
     );
 }
 
+/// What is typed and clicked in a page's ready-made HTML, before its program
+/// is there, reaches the program (issue #438).
+#[test]
+fn a_page_keeps_what_was_done_before_its_program_runs() {
+    if !tools() {
+        return;
+    }
+    let work = work("early");
+    std::fs::write(
+        work.join("join.dst"),
+        r#"from browser import Page, Html, Step, div, p, button, input, form, textarea
+
+enum Msg {
+    Named { name: String }
+    Noted { note: String }
+    Ticked { on: Bool }
+    Joined
+    Sent
+}
+
+class State {
+    name: String = "guest"
+    note: String = ""
+    ready: Bool = false
+    joined: Int = 0
+    sent: Int = 0
+}
+
+fun view(state: State) -> Html<Msg> {
+    div {
+        input(value = state.name, on_input = Msg.Named)
+        input(kind = "checkbox", checked = state.ready, on_check = Msg.Ticked)
+        textarea(value = state.note, on_input = Msg.Noted)
+        button(on_click = Msg.Joined) { "Join" }
+        button(on_click = Msg.Joined) { "Joined {state.joined}" }
+        form(on_submit = Msg.Sent) {
+            button(kind = "submit") { "Send" }
+        }
+        p { "{state.name} {state.note} {state.ready} {state.joined} {state.sent}" }
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Named { name } => Step(state.with(name = name))
+        Msg.Noted { note } => Step(state.with(note = note))
+        Msg.Ticked { on } => Step(state.with(ready = on))
+        Msg.Joined => Step(state.with(joined = state.joined + 1))
+        Msg.Sent => Step(state.with(sent = state.sent + 1))
+    }
+}
+
+Page(State(), view, update).start()
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "join.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let folder = work.join("join-web");
+    // The page keeps the clicks itself, before anything is loaded.
+    let index = std::fs::read_to_string(folder.join("index.html")).unwrap();
+    let (before, _) = index.split_once("<div id=\"app\">").unwrap();
+    assert!(before.contains("globalThis.destrierEarly"), "{index}");
+    let shown = |early: &str| {
+        let ran = Command::new("node")
+            .arg(root().join("tests/browser/page.mjs"))
+            .arg(&folder)
+            .arg("join")
+            .arg("[]")
+            .env("PAGE_EARLY", early)
+            .output()
+            .expect("node runs");
+        assert!(
+            ran.status.success(),
+            "{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+        String::from_utf8_lossy(&ran.stdout).to_string()
+    };
+    let done = shown(
+        r#"[{"type": [2, "hello"]}, {"type": [0, "Ada"]}, {"tick": 1}, {"click": "Join"}, {"click": "Join"}, {"submit": 0}]"#,
+    );
+    assert!(done.contains("<p>Ada hello true 2 1</p>"), "{done}");
+    assert!(
+        done.contains("early focus input in the page true"),
+        "{done}"
+    );
+    // The first click changes what the second button says: the second click
+    // was not meant for what it says now.
+    let once = shown(r#"[{"click": "Joined 0"}, {"click": "Joined 0"}]"#);
+    assert!(once.contains("<p>guest  false 1 0</p>"), "{once}");
+    // Nothing done: the page as it starts.
+    let none = shown("[]");
+    assert!(none.contains("<p>guest  false 0 0</p>"), "{none}");
+}
+
 #[test]
 fn a_page_path_must_be_one_a_folder_can_hold() {
     if !tools() {

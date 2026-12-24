@@ -1,0 +1,40 @@
+// `Map()` and `Set()` given straight to a parameter are of its type
+// (issue #439), and `expect` compares with an empty collection.
+class Page {
+    options: Map<String, String>
+
+    fun count(more: Map<String, Int>) -> Int {
+        more.length() + self.options.length()
+    }
+}
+
+fun goal(options: Map<String, String>) -> Bool {
+    options.get("goal") == "highest"
+}
+
+fun known(names: Set<String>, name: String) -> Bool {
+    names.contains(name)
+}
+
+fun size(options: Map<String, Int>?) -> Int {
+    options ? options.length() : -1
+}
+
+fun entries<K, V>(map: Map<K, V>) -> Int {
+    map.length()
+}
+
+fun names() -> List<String> {
+    []
+}
+
+print(goal(Map()))
+print(goal(options = Map("goal" -> "highest")))
+print(known(Set(), "Ada"))
+print(size(Map()))
+print(entries(Map()))
+print(Page(Map()).count(Map()))
+expect(names() == [])
+expect([] == names())
+expect(Map("a" -> 1) != Map())
+expect(Map("a" -> 1) == Map())

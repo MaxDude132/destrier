@@ -560,6 +560,57 @@ fn files_are_compressed_and_not_sent_again_unchanged() {
     assert_eq!((code, printed.as_str()), (0, "server: stopping\n"));
 }
 
+/// `languages()` over the network, and what a middleware reads in `url`.
+const LANGUAGES: &str = r#"from server import Language, Server, languages
+from http import Request, Response
+
+app = Server(middleware = [languages(supported = ["en", "fr"])])
+
+@app.middleware
+fun addressed(request: Request, next: (Request) -> Response) -> Response {
+    response = next(request)
+    response.with(headers = response.headers.with("x-url", request.url))
+}
+
+@app.get("/language")
+fun language(lang: Language) -> String {
+    lang
+}
+
+tested = app.test(Request.get("/language?lang=fr"))
+if tested.headers.get("x-url") ?? "" != "/language" {
+    panic("another `url` in `app.test`")
+}
+app.serve(port = 0)!
+"#;
+
+/// `?lang=` picks the language and a cookie keeps it (issue #437), and a
+/// request's `url` is its path, as in `app.test`.
+#[test]
+fn a_language_is_picked_by_the_query() {
+    let served = Served::start_program("languages", LANGUAGES, &[]);
+    let french = served.get("/language?lang=fr");
+    assert_eq!(french.body, "fr");
+    assert!(
+        french.head.contains("set-cookie: language=fr"),
+        "{}",
+        french.head
+    );
+    assert!(
+        french.head.contains("content-language: fr"),
+        "{}",
+        french.head
+    );
+    assert!(
+        french.head.contains("x-url: /language\n"),
+        "{}",
+        french.head
+    );
+    let other = served.get("/language?lang=xx");
+    assert_eq!(other.body, "en");
+    assert!(!other.head.contains("set-cookie"), "{}", other.head);
+}
+
 /// A folder's files on a server whose middleware sees every request.
 const WATCHED_FILES: &str = r#"from server import Server, cors
 from http import Request, Response

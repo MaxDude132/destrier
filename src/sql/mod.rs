@@ -421,16 +421,11 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     };
 
     // The calls first: raw statements add functions to their database.
-    let redis_keys = program
+    let own_get = program
         .items
         .iter()
         .filter_map(|item| match item {
-            Item::Class(class)
-                if class
-                    .methods
-                    .iter()
-                    .any(|method| method.name.name == "redis_key") =>
-            {
+            Item::Class(class) if class.methods.iter().any(is_plain_get) => {
                 Some(class.name.name.clone())
             }
             _ => None,
@@ -445,7 +440,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         joins: None,
         chains: HashMap::default(),
         function_chains: HashMap::default(),
-        redis_keys,
+        own_get,
         items: Vec::new(),
     };
     for item in &program.items {
@@ -463,6 +458,7 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     for mut item in std::mem::take(&mut program.set_aside) {
         rewriter.item(&mut item);
     }
+    add_only(program, rewriter.generator);
     // A function's query counts through its calls, narrowed or sorted by
     // their callers; that of a function the program does not call counts
     // as it is.
@@ -2803,9 +2799,9 @@ struct Rewriter<'g, 'a> {
     qualifier: Option<String>,
     /// The relations a condition reads, joined (see [`Joins`]).
     joins: Option<Joins>,
-    /// The classes of Redis keys (`value Greeting: String`), whose `get()`
-    /// is their own.
-    redis_keys: crate::stable::HashSet<String>,
+    /// The classes with a `get()` of their own (those of Redis keys, `value
+    /// Greeting: String`, among them).
+    own_get: crate::stable::HashSet<String>,
     /// The queries of the program built in one chain of calls
     /// (`Order.filter(...).order_by(...)`), by the span of the chain's last
     /// call so far: what the derived indexes are made for (see
@@ -2919,6 +2915,106 @@ fn name_expression(name: &str, span: Span) -> Expression {
         kind: ExpressionKind::Name(name.to_string()),
         span,
     }
+}
+
+/// A method `get` without parameters.
+fn is_plain_get(method: &Function) -> bool {
+    method.name.name == "get" && takes_nothing(&method.parameters)
+}
+
+/// Whether a method takes nothing beside `self`.
+fn takes_nothing(parameters: &[Parameter]) -> bool {
+    parameters
+        .iter()
+        .all(|parameter| matches!(parameter, Parameter::SelfParameter(_)))
+}
+
+/// Gives the classes and shapes with a `get()` of their own a method
+/// `only#` doing the same: `found.get()` is written `found.only#()` before
+/// the type of `found` is known, for a query's only row.
+fn add_only(program: &mut Program, generator: &mut Generator) {
+    let mut added = Vec::new();
+    for item in &mut program.items {
+        match item {
+            Item::Class(class) => {
+                if let Some(get) = class.methods.iter().find(|method| is_plain_get(method)) {
+                    let only = only_of(get, "only#", ExpressionKind::SelfValue, generator);
+                    class.methods.push(only);
+                }
+            }
+            Item::TypeDeclaration(declaration) => {
+                let TypeKind::Shape(members) = &mut declaration.value.kind else {
+                    continue;
+                };
+                let get = members.iter().find_map(|member| match member {
+                    ShapeMember::Method(method)
+                        if method.name.name == "get" && takes_nothing(&method.parameters) =>
+                    {
+                        Some(method.clone())
+                    }
+                    _ => None,
+                });
+                if let Some(mut only) = get {
+                    only.name.name = "only#".to_string();
+                    members.push(ShapeMember::Method(only));
+                }
+            }
+            // An enum's methods are functions of their own, with `self`
+            // written out: `Shape.get(self: Shape)`.
+            Item::Function(function) if function.parameters.len() == 1 => {
+                if let Some(owner) = function.name.name.strip_suffix(".get") {
+                    let owner = owner.to_string();
+                    let receiver = ExpressionKind::Name("self".to_string());
+                    let only = only_of(function, &format!("{owner}.only#"), receiver, generator);
+                    added.push((owner, only));
+                }
+            }
+            _ => {}
+        }
+    }
+    for (owner, only) in added {
+        let declared = program.items.iter_mut().find_map(|item| match item {
+            Item::Enum(declared) if declared.name.name == owner => Some(declared),
+            _ => None,
+        });
+        if let Some(declared) = declared {
+            let mut name = only.name.clone();
+            name.name = "only#".to_string();
+            declared.methods.push(name);
+            program.items.push(Item::Function(only));
+        }
+    }
+}
+
+/// A copy of the method `get` named `name`, which calls it on `receiver`.
+fn only_of(
+    get: &Function,
+    name: &str,
+    receiver: ExpressionKind,
+    generator: &mut Generator,
+) -> Function {
+    let first = generator.site_positions + generator.sites * 2;
+    generator.take_slots(1);
+    let span = Span::at(first);
+    let receiver = Expression {
+        kind: receiver,
+        span: Span::at(first + 1),
+    };
+    let mut only = get.clone();
+    only.name.name = name.to_string();
+    // (A method that does not use `self` is written without it.)
+    if only.parameters.is_empty() {
+        only.parameters.push(Parameter::SelfParameter(span));
+    }
+    only.body = Block {
+        statements: vec![Statement::Expression(call(
+            field(receiver, "get", span),
+            Vec::new(),
+            span,
+        ))],
+        span,
+    };
+    only
 }
 
 fn call(callee: Expression, arguments: Vec<Expression>, span: Span) -> Expression {
@@ -3362,16 +3458,18 @@ impl<'g, 'a> Rewriter<'g, 'a> {
             }
             return true;
         }
-        // `query.get()`: the only row of a query (not a Redis key's value:
-        // `Greeting.get()`, `Hits(page).get()`).
-        let redis_key = match &object.kind {
-            ExpressionKind::Name(name) => self.redis_keys.contains(name),
+        // `query.get()`: the only row of a query, unless a class with a
+        // `get()` of its own is named here (a Redis key's value:
+        // `Greeting.get()`, `Hits(page).get()`). Where the class is not
+        // written, its `only#` calls its `get` (see [`add_only`]).
+        let own = match &object.kind {
+            ExpressionKind::Name(name) => self.own_get.contains(name),
             ExpressionKind::Call { callee, .. } => {
-                matches!(&callee.kind, ExpressionKind::Name(name) if self.redis_keys.contains(name))
+                matches!(&callee.kind, ExpressionKind::Name(name) if self.own_get.contains(name))
             }
             _ => false,
         };
-        if method == "get" && arguments.is_empty() && !redis_key {
+        if method == "get" && arguments.is_empty() && !own {
             let span = expression.span;
             let object = (**object).clone();
             *expression = call(crate::sql::field(object, "only#", span), Vec::new(), span);
