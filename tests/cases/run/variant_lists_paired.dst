@@ -1,0 +1,124 @@
+// A list, map or generator whose items are all of one variant (or class),
+// passed where the enum (or a shape) is declared: what pairs its items makes
+// pairs of the declared type (#444), and other variants can be added to it.
+
+enum Effect {
+    Rest
+    Grow { amount: Int }
+}
+
+class Cat {
+    name: String
+}
+
+class Dog {
+    age: Int
+    name: String
+}
+
+fun name(effect: Effect) -> String {
+    match effect {
+        Effect.Grow { amount } => "grow {amount}"
+        Effect.Rest => "rest"
+    }
+}
+
+fun second(entry: Pair<Int, Effect>) -> String {
+    "{entry.first} {name(entry.second)}"
+}
+
+fun first(entry: Pair<Effect, Int>) -> String {
+    "{name(entry.first)} {entry.second}"
+}
+
+fun both(entry: Pair<Effect, Effect>) -> String {
+    "{name(entry.first)}, {name(entry.second)}"
+}
+
+fun generic<M>(lead: List<M>, effects: List<Effect>) -> List<String> {
+    fun one(entry: Pair<Int, Effect>) -> String {
+        name(entry.second)
+    }
+    effects.with_index().map(one)
+}
+
+fun numbered(effects: List<Effect>) -> List<String> {
+    effects.with_index().map(second)
+}
+
+fun kept(effects: List<Effect>) -> Int {
+    pairs = effects.with_index()
+    typed: List<Pair<Int, Effect>> = pairs
+    for entry in typed {
+        print(second(entry))
+    }
+    pairs.length()
+}
+
+fun zipped(effects: List<Effect>) -> List<String> {
+    effects.zip([7, 8]).map(first)
+}
+
+fun zipped_other(effects: List<Effect>) -> List<String> {
+    [7, 8].zip(effects).map(second)
+}
+
+fun zipped_both(left: List<Effect>, right: List<Effect>) -> List<String> {
+    left.zip(right).map(both)
+}
+
+fun entries(effects: Map<Int, Effect>) -> List<String> {
+    for entry in effects.entries() {
+        print(second(entry))
+    }
+    effects.entries().map(second)
+}
+
+fun mapped(effects: List<Effect>) -> List<String> {
+    found = effects.with_index().to_map()
+    found.values().map(name)
+}
+
+fun named(entry: Pair<Int, { name: String }>) -> String {
+    "{entry.first} {entry.second.name}"
+}
+
+fun names(animals: List<{ name: String }>) -> List<String> {
+    animals.with_index().map(named)
+}
+
+fun appended(effects: List<Effect>) -> List<String> {
+    effects.append(Effect.Rest).map(name)
+}
+
+fun with_another(effects: Map<Int, Effect>) -> List<String> {
+    effects.with(2, Effect.Rest).values().map(name)
+}
+
+fun with_absent(effects: List<Effect?>) -> List<String> {
+    effects.append(Effect.Rest).append(none).present().map(name)
+}
+
+fun nested(effects: List<List<Effect>>) -> List<String> {
+    effects.append([Effect.Rest]).flatten().map(name)
+}
+
+print(name(Effect.Rest))
+lead: List<Int> = []
+print(generic(lead, [Effect.Grow(1)]))
+print(generic(lead, [Effect.Grow(1), Effect.Rest]))
+print(numbered([Effect.Grow(1), Effect.Grow(2)]))
+print(numbered([Effect.Rest]))
+print(numbered([]))
+print(kept([Effect.Grow(3)]))
+print(zipped([Effect.Grow(1), Effect.Grow(2)]))
+print(zipped_other([Effect.Grow(1), Effect.Grow(2)]))
+print(zipped_both([Effect.Grow(1)], [Effect.Rest]))
+print(entries(Map(4 -> Effect.Grow(1))))
+print(mapped([Effect.Grow(1), Effect.Grow(5)]))
+print(names([Dog(3, "Rex")]))
+print(names([Cat("Tom")]))
+print(appended([Effect.Grow(1)]))
+print(with_another(Map(1 -> Effect.Grow(1))))
+print(with_absent([Effect.Grow(1)]))
+print(nested([[Effect.Grow(1)]]))

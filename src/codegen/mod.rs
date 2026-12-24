@@ -2752,6 +2752,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             Type::List(element) => match actual {
                 CType::List(actual_element) if **actual_element != CType::Never => {
                     let adapted = self.adapt(element, actual_element, span)?;
+                    let adapted = self.widen_item(element, adapted);
                     let target = CType::List(Rc::new(adapted.clone()));
                     // `convert` copies the items: `[none]` where a
                     // `List<String?>` goes.
@@ -2773,6 +2774,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             Type::Map(..) | Type::Set(_) if matches!(actual, CType::Map(key, _) | CType::Set(key) if **key == CType::Never) => {
                 self.concretize(declared).unwrap_or_else(|| actual.clone())
             }
+            Type::Map(_, element) => match actual {
+                CType::Map(key, actual_element) => CType::Map(
+                    key.clone(),
+                    Rc::new(self.widen_item(element, (**actual_element).clone())),
+                ),
+                _ => actual.clone(),
+            },
             Type::Generator(_) => match actual {
                 CType::Generator(actual_element) if **actual_element != CType::Never => {
                     actual.clone()
@@ -2802,6 +2810,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 _ => actual.clone(),
             },
         })
+    }
+
+    /// The concrete type of a collection's items declared as `declared`,
+    /// when those given are `actual`: items that are all of one variant are
+    /// values of their enum, since the function may add others to them.
+    fn widen_item(&mut self, declared: &Type, actual: CType) -> CType {
+        match (declared, &actual) {
+            (Type::Enum(_), CType::Class(_)) => self.concretize(declared).unwrap_or(actual),
+            (Type::Optional(inner), CType::Optional(given)) => {
+                CType::optional(self.widen_item(inner, (**given).clone()))
+            }
+            _ => actual,
+        }
     }
 
     // ----- Classes -----------------------------------------------------------

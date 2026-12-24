@@ -1,0 +1,20 @@
+rest
+["grow 1"]
+["grow 1", "rest"]
+["0 grow 1", "1 grow 2"]
+["0 rest"]
+[]
+0 grow 3
+1
+["grow 1 7", "grow 2 8"]
+["7 grow 1", "8 grow 2"]
+["grow 1, rest"]
+4 grow 1
+["4 grow 1"]
+["grow 1", "grow 5"]
+["0 Rex"]
+["0 Tom"]
+["grow 1", "rest"]
+["grow 1", "rest"]
+["grow 1", "rest"]
+["grow 1", "rest"]
