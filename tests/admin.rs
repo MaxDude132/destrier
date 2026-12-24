@@ -779,7 +779,7 @@ fn the_page_is_served_at_admin() {
         .split("href=\"")
         .find(|part| part.starts_with("/admin/admin.css"))
         .and_then(|part| part.split('"').next())
-        .map(&get)
+        .map(get)
         .unwrap_or_default();
     let _ = child.kill();
     let _ = child.wait();
