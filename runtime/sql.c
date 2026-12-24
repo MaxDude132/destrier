@@ -1492,6 +1492,9 @@ static List *sql_run(String *name, String *driver, String *address, String *sche
         free(failure);
         return NULL;
     }
+    // The other threads often fell asleep while the statement ran: its rows
+    // are then read without atomic counts.
+    sharing_check();
     return cells_list(&cells, columns, changed, info);
 }
 

@@ -2715,3 +2715,10 @@ Build step 5 (the thread pool) needed these.
     - **A loop over a map** asks the processor ahead for the node, and the key, it comes to next.
     - **`items.reversed().take(n)`** copies the last `n` items alone.
     - **Tests:** `recursive_statements.dst` in `tests/cases/run`.
+384. **Fifth round of five slow points (Dec 23).** The reference is the benchmark of the fourth round; what Destrier code means did not change.
+    - **A field read for a short use** (`style.padding` compared, `self.x - other.x`, `order.items.length()`, an argument its function only borrows) is lent by the object that holds it instead of being counted and given back: the binding it is read from keeps the object, and objects do not change. A list, map or set read for the last time is still taken from its object, so that adding to it stays in place.
+    - **The `sql` and `server` modules** run the steps of one request or statement in order, compiled into their function, as the `ui` module does since item 383.
+    - **Maps and sets with class keys** whose `compare` orders by one or two `Int` fields first (`if self.x != other.x { self.x - other.x } else { self.y - other.y }`, or a pair starting with an `Int`) keep those fields in their nodes as one number, so a lookup neither reads the keys on its way nor compares them field by field. Two fields fit when both take 32 bits at most; any other key, and any other `compare`, is compared as before. Not under `dst debug` and `dst coverage`, which follow `compare` line by line.
+    - **Text written as JSON** is copied in runs also when it holds letters beyond ASCII, and read in runs after one.
+    - **Building a page again after an edit:** which classes a method call may reach asks for the method first, and only then whether the class fits the type.
+    - **Tests:** `borrowed_fields.dst`, `map_packed_keys.dst` and `json_runs.dst` in `tests/cases/run`.

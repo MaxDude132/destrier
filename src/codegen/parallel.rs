@@ -168,13 +168,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         {
             return Ok(None);
         }
-        // An interface module's code works on one widget at a time: a block
+        // An interface module's code works on one widget at a time, and that
+        // of `server` and `sql` on one request or statement: a block
         // of it with nothing to wait for runs in order, compiled into its
         // function (drawing a page of rows ran a million such blocks). What
         // the functions given to it do (the app's way to draw or measure)
         // counts as nothing to wait for.
         let name = self.state().function.get_name().to_string_lossy();
-        if crate::modules::is_interface_name(&name)
+        if crate::modules::is_short_steps_name(&name)
             && plan.nodes.iter().all(|node| {
                 node.effects
                     .iter()

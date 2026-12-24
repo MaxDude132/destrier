@@ -2149,6 +2149,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "destrier_map_without"
             | "destrier_map_without_owned"
             | "destrier_map_with_all" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_packed_key" => self
+                .context
+                .i64_type()
+                .fn_type(&[pointer, pointer, pointer], false),
             "destrier_map_found" => {
                 pointer_return.fn_type(&[pointer, pointer, i64_type, bool_type.into()], false)
             }
@@ -2435,9 +2439,39 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         } else {
             (self.null(), self.null())
         };
-        let value = self
-            .context
-            .const_struct(&[size.into(), retain.into(), release.into()], false);
+        // The fields a map keeps of a class key (`TypeInfo` in the runtime).
+        let i64_type = self.context.i64_type();
+        let mut leading = [i64_type.const_zero(); 3];
+        if let CType::Class(instance) = ty
+            && let Some((first, second, whole)) = self.leading_fields(ty)
+        {
+            let layout = self.instances[*instance].llvm;
+            let i32_type = self.context.i32_type();
+            let offset = |index: usize| {
+                let path = [
+                    i32_type.const_zero(),
+                    i32_type.const_int(index as u64 + 2, false),
+                ];
+                // SAFETY: only the offset of the field is taken.
+                unsafe { self.null().const_in_bounds_gep(layout, &path) }.const_to_int(i64_type)
+            };
+            leading[0] = offset(first);
+            if let Some(second) = second {
+                leading[1] = offset(second);
+            }
+            leading[2] = i64_type.const_int(u64::from(whole), false);
+        }
+        let value = self.context.const_struct(
+            &[
+                size.into(),
+                retain.into(),
+                release.into(),
+                leading[0].into(),
+                leading[1].into(),
+                leading[2].into(),
+            ],
+            false,
+        );
         let name = self.fresh("type");
         let global = self.module.add_global(value.get_type(), None, &name);
         global.set_initializer(&value);

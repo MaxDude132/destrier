@@ -3091,23 +3091,61 @@ static bool web_renderer_start(WebRenderer *renderer) {
     web_add_format(&block, "DESTRIER_PAGE_ANSWERS=%llu%c",
                    (unsigned long long)(uintptr_t)out_write, 0);
     web_add(&block, "", 1);
-    STARTUPINFOA start;
+    // Its standard error is this program's, as a handle it may take.
+    HANDLE said = NULL;
+    if (!DuplicateHandle(GetCurrentProcess(), GetStdHandle(STD_ERROR_HANDLE), GetCurrentProcess(),
+                         &said, 0, TRUE, DUPLICATE_SAME_ACCESS)) {
+        said = NULL;
+    }
+    // It takes these handles and no others. Any handle a started program may
+    // take at that moment would go along otherwise: a connection just
+    // accepted, not yet marked as this program's own, whose visitor then
+    // waited for an end that came only once the renderer stopped; or the
+    // pipes of another renderer starting.
+    HANDLE taken[4] = {in_read, out_write};
+    DWORD count = 2;
+    if (nothing != INVALID_HANDLE_VALUE) {
+        taken[count++] = nothing;
+    }
+    if (said != NULL) {
+        taken[count++] = said;
+    }
+    SIZE_T room = 0;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &room);
+    LPPROC_THREAD_ATTRIBUTE_LIST list = malloc(room);
+    if (list == NULL) {
+        out_of_memory();
+    }
+    BOOL started = InitializeProcThreadAttributeList(list, 1, 0, &room);
+    bool listed = started;
+    started = started && UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                   taken, count * sizeof(HANDLE), NULL, NULL);
+    STARTUPINFOEXA start;
     memset(&start, 0, sizeof start);
-    start.cb = sizeof start;
-    start.dwFlags = STARTF_USESTDHANDLES;
-    start.hStdInput = in_read;
-    start.hStdOutput = nothing;
-    start.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    start.StartupInfo.cb = sizeof start;
+    start.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    start.StartupInfo.hStdInput = in_read;
+    start.StartupInfo.hStdOutput = nothing;
+    start.StartupInfo.hStdError = said;
+    start.lpAttributeList = list;
     PROCESS_INFORMATION process;
     char command[MAX_PATH + 3];
     snprintf(command, sizeof command, "\"%s\"", web_renderer_path);
-    BOOL started = CreateProcessA(web_renderer_path, command, NULL, NULL, TRUE,
-                                  CREATE_NO_WINDOW, block.bytes, NULL, &start, &process);
+    started = started && CreateProcessA(web_renderer_path, command, NULL, NULL, TRUE,
+                                        CREATE_NO_WINDOW | EXTENDED_STARTUPINFO_PRESENT,
+                                        block.bytes, NULL, &start.StartupInfo, &process);
+    if (listed) {
+        DeleteProcThreadAttributeList(list);
+    }
+    free(list);
     free(block.bytes);
     CloseHandle(in_read);
     CloseHandle(out_write);
     if (nothing != INVALID_HANDLE_VALUE) {
         CloseHandle(nothing);
+    }
+    if (said != NULL) {
+        CloseHandle(said);
     }
     if (!started) {
         CloseHandle(in_write);

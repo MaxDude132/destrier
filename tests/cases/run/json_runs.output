@@ -11,3 +11,13 @@ $: expected a closing `"`, found the end of the text at character 14
 ""
 $: expected a value, found the end of the text at character 3
 5002
+"naïve café"
+true
+"日本語\n😀\"é\""
+true
+"é\u0007è\\ê"
+true
+"éééééééééééééééééééééééééééééééééééééééé\taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+true
+""
+true

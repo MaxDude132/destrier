@@ -316,6 +316,13 @@ pub fn is_interface_name(name: &str) -> bool {
     })
 }
 
+/// Whether a full name belongs to a library module whose code runs once per
+/// request or statement (`sql.rows`, `server.App.route`) or per widget, in
+/// steps far too short for another thread.
+pub fn is_short_steps_name(name: &str) -> bool {
+    is_interface_name(name) || name.starts_with("sql.") || name.starts_with("server.")
+}
+
 /// The source of a library module.
 pub fn library_module(name: &str) -> Option<&'static str> {
     LIBRARY

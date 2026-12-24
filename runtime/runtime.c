@@ -5108,6 +5108,13 @@ typedef struct TypeInfo {
     int64_t size;
     void (*retain)(void *value);
     void (*release)(void *value);
+    // For a class whose `compare` looks at one or two `Int` fields first, in
+    // this order: where they are in the object (0 for none), and whether
+    // `compare` looks at nothing else (src/codegen/library.rs,
+    // `leading_fields`). Maps read them instead of the key (`packed_key`).
+    int64_t first;
+    int64_t second;
+    int64_t whole;
 } TypeInfo;
 
 // A function value: generated code calls `code` directly. The runtime calls
@@ -7432,6 +7439,50 @@ static inline int64_t json_plain_words(const char *bytes, int64_t at, int64_t le
     return at - start;
 }
 
+// Whether JSON writes a byte of a text as an escape. Those of the characters
+// past ASCII, all at or above 0x80, are written as they are.
+static inline bool json_escapes(char byte) {
+    return (unsigned char)byte < 32 || byte == '"' || byte == '\\';
+}
+
+// The first byte at or after `at` that `json_escapes`, or `length`.
+static inline int64_t json_next_escape(const char *bytes, int64_t at, int64_t length) {
+#if defined(__SSE2__)
+    const __m128i quotes = _mm_set1_epi8('"'), backslashes = _mm_set1_epi8('\\'),
+                  control = _mm_set1_epi8(31);
+    for (; at + 16 <= length; at += 16) {
+        __m128i block = _mm_loadu_si128((const __m128i *)(const void *)(bytes + at));
+        // As unsigned bytes, those up to 31 are their own minimum with it.
+        __m128i found = _mm_or_si128(
+            _mm_or_si128(_mm_cmpeq_epi8(block, quotes), _mm_cmpeq_epi8(block, backslashes)),
+            _mm_cmpeq_epi8(_mm_min_epu8(block, control), block));
+        int mask = _mm_movemask_epi8(found);
+        if (mask != 0) {
+            return at + __builtin_ctz((unsigned)mask);
+        }
+    }
+#else
+    const uint64_t ones = 0x0101010101010101ULL, highs = 0x8080808080808080ULL;
+    for (; at + 8 <= length; at += 8) {
+        uint64_t word;
+        memcpy(&word, bytes + at, 8);
+        uint64_t quote = word ^ (ones * '"');
+        uint64_t backslash = word ^ (ones * '\\');
+        // A zero of `quote` or `backslash`, or a byte below 32, sets a high
+        // bit (exactly when there is one).
+        uint64_t found = ((word - ones * 32) & ~word) | ((quote - ones) & ~quote) |
+                         ((backslash - ones) & ~backslash);
+        if ((found & highs) != 0) {
+            break;
+        }
+    }
+#endif
+    while (at < length && !json_escapes(bytes[at])) {
+        at++;
+    }
+    return at;
+}
+
 // Writes the quoted text to `out` when it is not NULL; returns its length.
 static int64_t json_quote_into(const String *text, char *out) {
     static const char hex[] = "0123456789abcdef";
@@ -7440,78 +7491,35 @@ static int64_t json_quote_into(const String *text, char *out) {
         out[0] = '"';
     }
     int64_t index = 0;
-    while (index < text->length) {
-        unsigned char byte = (unsigned char)text->bytes[index];
-        // Plain ASCII: itself.
-        if (byte >= 32 && byte < 0x80 && byte != '"' && byte != '\\') {
-            int64_t run = index + 1;
-            // Eight bytes at a time while none of them needs escaping.
-            run += json_plain_words(text->bytes, run, text->length);
-            while (run < text->length) {
-                unsigned char next = (unsigned char)text->bytes[run];
-                if (next < 32 || next >= 0x80 || next == '"' || next == '\\') {
-                    break;
-                }
-                run++;
-            }
-            if (out != NULL) {
-                memcpy(out + written, text->bytes + index, (size_t)(run - index));
-            }
-            written += run - index;
-            index = run;
-            continue;
+    for (;;) {
+        int64_t next = json_next_escape(text->bytes, index, text->length);
+        if (out != NULL) {
+            memcpy(out + written, text->bytes + index, (size_t)(next - index));
         }
-        // An ASCII character to escape, without decoding.
-        if (byte < 0x80) {
-            char escape[6] = {'\\', 0, 0, 0, 0, 0};
-            int64_t length = 2;
-            if (byte == '"' || byte == '\\') {
-                escape[1] = (char)byte;
-            } else if (byte == '\n') {
-                escape[1] = 'n';
-            } else if (byte == '\t') {
-                escape[1] = 't';
-            } else {
-                memcpy(escape, "\\u00", 4);
-                escape[4] = byte < 16 ? '0' : '1';
-                escape[5] = hex[byte % 16];
-                length = 6;
-            }
-            if (out != NULL) {
-                memcpy(out + written, escape, (size_t)length);
-            }
-            written += length;
-            index++;
-            continue;
+        written += next - index;
+        if (next == text->length) {
+            break;
         }
-        int64_t end = json_character_end(text, index);
-        int64_t code = json_code(text, index, end);
-        char escape[6];
-        const char *piece = escape;
+        unsigned char byte = (unsigned char)text->bytes[next];
+        char escape[6] = {'\\', 0, 0, 0, 0, 0};
         int64_t length = 2;
-        escape[0] = '\\';
-        if (json_is(text, index, end, '"')) {
-            escape[1] = '"';
-        } else if (json_is(text, index, end, '\\')) {
-            escape[1] = '\\';
-        } else if (json_is(text, index, end, '\n')) {
+        if (byte == '"' || byte == '\\') {
+            escape[1] = (char)byte;
+        } else if (byte == '\n') {
             escape[1] = 'n';
-        } else if (json_is(text, index, end, '\t')) {
+        } else if (byte == '\t') {
             escape[1] = 't';
-        } else if (code < 32) {
-            memcpy(escape, "\\u00", 4);
-            escape[4] = code < 16 ? '0' : '1';
-            escape[5] = hex[code % 16];
-            length = 6;
         } else {
-            piece = text->bytes + index;
-            length = end - index;
+            memcpy(escape, "\\u00", 4);
+            escape[4] = byte < 16 ? '0' : '1';
+            escape[5] = hex[byte % 16];
+            length = 6;
         }
         if (out != NULL) {
-            memcpy(out + written, piece, (size_t)length);
+            memcpy(out + written, escape, (size_t)length);
         }
         written += length;
-        index = end;
+        index = next + 1;
     }
     if (out != NULL) {
         out[written] = '"';
@@ -8165,7 +8173,7 @@ static String *json_build_string(JsonBuild *build) {
             if (decode_character(bytes + build->at, end - build->at, &used) < 32) {
                 return NULL;
             }
-            build->at = end;
+            build->at = end + json_plain_words(bytes, end, build->length);
         }
         if (build->at >= build->length) {
             return NULL;
@@ -10233,7 +10241,7 @@ typedef struct MapNode {
     // `key_skip`, and `key_length` its length (at most
     // UINT32_MAX, enough to compare with keys of up to `key_skip` + 8
     // bytes); see `compare_to_node`. A lookup rarely has to read the key
-    // itself.
+    // itself. For class keys, see `packed_key`.
     uint16_t key_skip;
     uint32_t key_length;
     struct MapNode *left;
@@ -10293,7 +10301,7 @@ static inline void restamp(Map *map) {
     atomic_store_explicit(&map->stamp, fresh_stamp(), memory_order_release);
 }
 
-static const TypeInfo no_value = {0, NULL, NULL};
+static const TypeInfo no_value = {0};
 
 static inline int64_t value_offset(const TypeInfo *key_type) {
     return (key_type->size + 7) / 8 * 8;
@@ -10400,6 +10408,36 @@ static inline int64_t compare_keys(const Map *map, const void *left, const void 
     return map->compare((void *)left, (void *)right);
 }
 
+// Class keys that `compare` orders by `Int` fields (`TypeInfo.first`): a node
+// keeps those fields as one number in `key_word`, in the same order, with
+// `key_length` 1, so that a step down the tree reads neither the key nor
+// calls `compare`. Two fields fit when each takes 32 bits at most; a key that
+// does not fit has `key_length` 0, and is compared as any other. False when
+// the key does not fit.
+static inline bool packed_key(const TypeInfo *type, const void *key, uint64_t *word) {
+    const char *object = *(const char *const *)key;
+    int64_t first = *(const int64_t *)(object + type->first);
+    if (!is_small(first)) {
+        return false;
+    }
+    if (type->second == 0) {
+        *word = (uint64_t)first ^ ((uint64_t)1 << 63);
+        return true;
+    }
+    int64_t second = *(const int64_t *)(object + type->second);
+    if (!is_small(second) || first >> 32 != first >> 63 || second >> 32 != second >> 63) {
+        return false;
+    }
+    *word = ((uint64_t)((uint32_t)(first >> 1) ^ UINT32_C(0x80000000)) << 32) |
+            ((uint32_t)(second >> 1) ^ UINT32_C(0x80000000));
+    return true;
+}
+
+// `packed_key` for the lookups the compiler generates.
+int64_t destrier_packed_key(const TypeInfo *type, const void *key, uint64_t *word) {
+    return packed_key(type, key, word);
+}
+
 // String keys are ordered by their bytes (`string_order`). Each node keeps
 // 8 bytes of its key as a big-endian number, padded with zeros, and the
 // key's length, so most steps down the tree compare two numbers and never
@@ -10450,6 +10488,8 @@ static inline uint64_t string_word(const String *text, int64_t skip) {
 // so far learnt about it.
 typedef struct KeyProbe {
     const void *key;
+    // Whether `word` is the key's `packed_key`.
+    bool packed;
     // The key's word at `skip` (see `string_word`): steps under one node
     // mostly use the same skip, so it is worked out again only on change.
     uint64_t word;
@@ -10461,9 +10501,11 @@ typedef struct KeyProbe {
 } KeyProbe;
 
 static inline KeyProbe key_probe(const Map *map, const void *key) {
-    KeyProbe probe = {key, 0, 0, 0, 0};
+    KeyProbe probe = {.key = key};
     if (string_keys(map)) {
         probe.word = string_word(*(String *const *)key, 0);
+    } else if (map->key_type->first != 0) {
+        probe.packed = packed_key(map->key_type, key, &probe.word);
     }
     return probe;
 }
@@ -10562,6 +10604,8 @@ static inline void set_key_summary(const Map *map, MapNode *node) {
         }
         node->key_word = string_word(key, node->key_skip);
         node->key_length = key->length > (int64_t)UINT32_MAX ? UINT32_MAX : (uint32_t)key->length;
+    } else if (map->key_type->first != 0) {
+        node->key_length = packed_key(map->key_type, node->entry, &node->key_word);
     }
 }
 
@@ -10570,6 +10614,14 @@ static inline void set_key_summary(const Map *map, MapNode *node) {
 static inline __attribute__((always_inline)) int64_t compare_to_node(const Map *map, KeyProbe *probe,
                                                                     const MapNode *node) {
     if (!string_keys(map)) {
+        if (probe->packed && node->key_length == 1) {
+            if (probe->word != node->key_word) {
+                return probe->word < node->key_word ? -1 : 1;
+            }
+            if (map->key_type->whole != 0) {
+                return 0;
+            }
+        }
         return compare_keys(map, probe->key, node->entry);
     }
     const String *text = *(String *const *)probe->key;
@@ -10754,6 +10806,7 @@ static MapNode *build(const Map *map, MapNode *left, MapNode *right, const char 
     int64_t right_height = node_height(right);
     node->height = (int16_t)(1 + (left_height > right_height ? left_height : right_height));
     node->key_skip = skip;
+    node->key_length = 0;
     memcpy(node->entry, entry, (size_t)size);
     set_key_summary(map, node);
     if (retain) {
