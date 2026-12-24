@@ -1670,18 +1670,20 @@ function showProblem(root, text) {
 // An app (the graphics module) draws in a canvas. Each event goes to the
 // program as text (see `destrier_graphics_event` in runtime/graphics.c); the
 // program answers with the frame, which the runtime has already turned into
-// triangles in its memory: vertices of 20 floats (the position in clip
-// space, the color, the place in the image atlas, the normal, the place in
-// the world), segments of 16 numbers (first vertex, count, how it is drawn,
-// whether a 3D scene starts there, view, whether it keeps to a box, the box
-// in clip space, the first vertex and the count of what casts shadows,
-// whether there are shadows, then, for copies of a shape, how many, the
-// first one and whether they cast shadows), a block of 192 floats of lights
-// for each view, and the atlas of images, whose changed rows are copied to
-// the GPU. The 3D shapes drawn frame after frame are kept on the GPU too: a
-// frame has 28 floats for each copy of one, and only new shapes are copied
-// there. They are drawn here with WebGPU, as wgpu-native draws them on the desktop, with the
-// same shaders.
+// what the GPU draws in its memory: vertices of 20 floats (the position in
+// clip space, the color, the place in the image atlas, the normal, the place
+// in the world), quads of 16 floats (a flat parallelogram each: a letter, an
+// image, a round shape), segments of 20 numbers (first vertex, count, how it
+// is drawn, whether a 3D scene starts there, view, whether it keeps to a
+// box, the box in clip space, the first vertex and the count of what casts
+// shadows, whether there are shadows, then, for copies of a shape or quads,
+// how many, the first one, whether they cast shadows and where the shape
+// is), a block of 192 floats of lights for each view, and the layers of the
+// atlas of images, whose changed rows are copied to the GPU. The 3D shapes
+// drawn frame after frame are kept on the GPU too: a frame has 28 floats for
+// each copy of one, and only new shapes are copied there. They are drawn
+// here with WebGPU, as wgpu-native draws them on the desktop, with the same
+// shaders.
 
 const GRAPHICS_SHADER = `
 struct Light { position: vec4f, color: vec4f }
@@ -1691,10 +1693,11 @@ struct View {
     camera: mat4x4f,
 }
 @group(0) @binding(0) var<uniform> scene: View;
-@group(0) @binding(1) var atlas: texture_2d<f32>;
+@group(0) @binding(1) var atlas: texture_2d_array<f32>;
 @group(0) @binding(2) var atlas_sampler: sampler;
 @group(0) @binding(3) var shadow_map: texture_depth_2d;
 @group(0) @binding(4) var shadow_sampler: sampler_comparison;
+@group(0) @binding(5) var<storage, read> joints: array<vec4f>;
 struct Out {
     @builtin(position) position: vec4f,
     @location(0) color: vec4f,
@@ -1713,16 +1716,31 @@ struct Out {
     out.world = world;
     return out;
 }
-// A corner of a shape the GPU keeps, in one of its copies (see
-// GRAPHICS_COPY_FLOATS in graphics.c).
+// The corner of a quad: left top, right top, left bottom, and the other half.
+fn quad_corner(index: u32) -> vec2f {
+    return vec2f(f32(index == 1u || index > 3u), f32(index == 2u || index == 3u || index == 5u));
+}
+@vertex fn quad_vertex(@builtin(vertex_index) index: u32, @location(0) sides: vec4f,
+        @location(1) rest: vec4f, @location(2) color: vec4f,
+        @location(3) about: vec4f) -> Out {
+    let corner = quad_corner(index);
+    var out: Out;
+    out.position = vec4f(sides.xy + sides.zw * corner.x + rest.xy * corner.y, 0.0, 1.0);
+    out.color = color;
+    if (rest.z == 5.0) {
+        out.surface = vec4f((corner * 2.0 - 1.0) * (about.xy + about.w), rest.z, 1.0);
+        out.normal = vec4f(about.xyz, rest.w);
+    } else {
+        out.surface = vec4f(mix(about.xy, about.zw, corner), rest.z, 1.0);
+    }
+    return out;
+}
 struct Copy {
     @location(3) across: vec4f, @location(4) up: vec4f, @location(5) toward: vec4f,
     @location(6) stretch: vec4f, @location(7) color: vec4f, @location(8) image: vec4f,
     @location(9) light: vec4f,
 }
-@vertex fn copy_vertex(@location(0) corner: vec3f, @location(1) normal: vec3f,
-        @location(2) place: vec2f, copy: Copy) -> Out {
-    let at = vec4f(corner * copy.stretch.xyz, 1.0);
+fn copied(at: vec4f, normal: vec3f, place: vec2f, copy: Copy) -> Out {
     let near = vec3f(dot(copy.across, at), dot(copy.up, at), dot(copy.toward, at));
     var out: Out;
     out.position = scene.camera * vec4f(near, 1.0);
@@ -1732,6 +1750,32 @@ struct Copy {
         dot(copy.toward.xyz, normal), copy.light.y);
     out.world = vec4f(near + scene.eye.xyz, copy.light.z);
     return out;
+}
+@vertex fn copy_vertex(@location(0) corner: vec3f, @location(1) normal: vec3f,
+        @location(2) place: vec2f, copy: Copy) -> Out {
+    return copied(vec4f(corner * copy.stretch.xyz, 1.0), normal, place, copy);
+}
+// Where the joints a corner follows take it: three rows of a matrix.
+fn joined(first: f32, follows: vec4f, shares: vec4f) -> array<vec4f, 3> {
+    var rows: array<vec4f, 3>;
+    for (var each = 0; each < 4; each++) {
+        let at = u32(first + follows[each]) * 3u;
+        for (var row = 0u; row < 3u; row++) {
+            rows[row] += joints[at + row] * shares[each];
+        }
+    }
+    return rows;
+}
+@vertex fn skin_vertex(@location(0) corner: vec3f, @location(1) normal: vec3f,
+        @location(2) place: vec2f, copy: Copy, @location(10) follows: vec4f,
+        @location(11) shares: vec4f) -> Out {
+    let rows = joined(copy.light.w, follows, shares);
+    let at = vec4f(corner, 1.0);
+    let turned = vec3f(dot(cross(rows[1].xyz, rows[2].xyz), normal),
+        dot(cross(rows[2].xyz, rows[0].xyz), normal),
+        dot(cross(rows[0].xyz, rows[1].xyz), normal));
+    return copied(vec4f(dot(rows[0], at), dot(rows[1], at), dot(rows[2], at), 1.0),
+        turned / max(length(turned), 1e-12), place, copy);
 }
 // How much of the main light reaches a point: the shadow map around it,
 // nine times smoothed.
@@ -1757,31 +1801,73 @@ fn main_light(world: vec3f, normal: vec3f) -> f32 {
 fn around_light(way: vec3f) -> vec3f {
     return mix(scene.ground.rgb, scene.ambient.rgb, clamp(way.y * 0.5 + 0.5, 0.0, 1.0));
 }
-@fragment fn fragment_main(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    let filtered = textureSample(atlas, atlas_sampler, in.surface.xy);
-    let texel = vec2i(floor(in.surface.xy * 2048.0));
-    let blocky = textureLoad(atlas, clamp(texel, vec2i(0), vec2i(2047)), 0);
-    let bumped = in.surface.z > 9.5;
-    let sampled = select(filtered, blocky, in.surface.z > 2.5 && !bumped);
-    let across = dpdx(in.world.xyz);
-    let down = dpdy(in.world.xyz);
-    let across_image = dpdx(in.surface.xy);
-    let down_image = dpdy(in.surface.xy);
-    let edge = max(fwidth(filtered.a), 0.0001) * 0.75;
-    var base = in.color * mix(vec4f(1.0), sampled, min(in.surface.z, 1.0));
-    if (in.surface.z > 1.5 && in.surface.z < 2.5) {
+// The color of a pixel before any light. What it changes by to the next
+// pixels is told, as it cannot be asked for in a branch.
+fn painted(in: Out, across: vec2f, down: vec2f) -> vec4f {
+    let layer = i32(floor((in.surface.z + 0.5) / 16.0));
+    let textured = in.surface.z - f32(layer) * 16.0;
+    if (textured < 0.5) {
+        return in.color;
+    }
+    let place = in.surface.xy;
+    if (textured > 4.5 && textured < 5.5) {
+        // Round: how far the pixel is from the edge, in pixels, below 0
+        // inside.
+        let pixel = max(sqrt(abs(across.x * down.y - across.y * down.x)), 1e-12);
+        var far: f32;
+        if (in.normal.z < 0.0) {
+            let share = place / in.normal.xy;
+            let near = length(share);
+            far = near * (near - 1.0) / max(length(share / in.normal.xy), 1e-12);
+        } else {
+            let out = abs(place) - in.normal.xy + in.normal.z;
+            far = length(max(out, vec2f(0.0))) + min(max(out.x, out.y), 0.0) - in.normal.z;
+        }
+        let ring = in.normal.w * 0.5;
+        var covered = clamp(0.5 + (ring - far) / pixel, 0.0, 1.0);
+        if (ring > 0.0) {
+            covered -= clamp(0.5 - (ring + far) / pixel, 0.0, 1.0);
+        }
+        return vec4f(in.color.rgb, in.color.a * covered);
+    }
+    if (textured > 2.5 && textured < 4.5) {
+        // Each pixel of the image a block.
+        let texel = clamp(vec2i(floor(place * 2048.0)), vec2i(0), vec2i(2047));
+        let blocky = textureLoad(atlas, texel, layer, 0);
+        if (textured > 3.5 && blocky.a < 0.5) {
+            discard;
+        }
+        return in.color * blocky;
+    }
+    let sampled = textureSampleLevel(atlas, atlas_sampler, place, layer, 0.0);
+    if (textured > 1.5 && textured < 2.5) {
+        // A letter: its atlas tells how far its edge is.
+        let right = textureSampleLevel(atlas, atlas_sampler, place + across, layer, 0.0).a;
+        let below = textureSampleLevel(atlas, atlas_sampler, place + down, layer, 0.0).a;
+        let edge = max(abs(right - sampled.a) + abs(below - sampled.a), 0.0001) * 0.75;
         let coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);
         if (coverage < 0.004) {
             discard;
         }
-        base = vec4f(in.color.rgb, in.color.a * coverage);
+        return vec4f(in.color.rgb, in.color.a * coverage);
     }
-    if (in.surface.z > 3.5 && !bumped && sampled.a < 0.5) {
-        discard;
-    }
-    if (scene.eye.w < 0.5) {
-        return base;
-    }
+    return in.color * sampled;
+}
+// In 2D, that is all.
+@fragment fn flat_fragment(in: Out) -> @location(0) vec4f {
+    let across = dpdx(in.surface.xy);
+    let down = dpdy(in.surface.xy);
+    return painted(in, across, down);
+}
+@fragment fn fragment_main(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let across = dpdx(in.world.xyz);
+    let down = dpdy(in.world.xyz);
+    let across_image = dpdx(in.surface.xy);
+    let down_image = dpdy(in.surface.xy);
+    var base = painted(in, across_image, down_image);
+    let layer = i32(floor((in.surface.z + 0.5) / 16.0));
+    let textured = in.surface.z - f32(layer) * 16.0;
+    let bumped = textured > 9.5;
     let glow = in.surface.w > 3.5;
     let kind = in.surface.w - select(0.0, 4.0, glow);
     if (kind < 0.5 || kind > 1.5) {
@@ -1797,8 +1883,8 @@ fn around_light(way: vec3f) -> vec3f {
         if (bumped) {
             // Which way the image goes along the surface, from how both
             // change between pixels.
-            let below = in.surface.xy + vec2f(0.0, in.surface.z - 10.0);
-            let slope = textureSampleLevel(atlas, atlas_sampler, below, 0.0).xyz * 2.0 - 1.0;
+            let below = in.surface.xy + vec2f(0.0, textured - 10.0);
+            let slope = textureSampleLevel(atlas, atlas_sampler, below, layer, 0.0).xyz * 2.0 - 1.0;
             let one = cross(down, normal);
             let other = cross(normal, across);
             let way = sign(dot(across, one));
@@ -1909,11 +1995,20 @@ function cText(memory, pointer) {
 const GRAPHICS_ATLAS = 2048;
 const GRAPHICS_VIEW_FLOATS = 192;
 const GRAPHICS_VIEW_READ = 148;
-const GRAPHICS_SEGMENT = 16;
-// Shapes kept on the GPU: bytes for each corner, and for each copy of one
-// (GRAPHICS_CORNER_FLOATS and GRAPHICS_COPY_FLOATS in graphics.c).
+const GRAPHICS_SEGMENT = 20;
+// Bytes for each quad, each corner of a shape, each corner of one that
+// follows joints, and each copy of a shape (GRAPHICS_QUAD_FLOATS,
+// GRAPHICS_CORNER_FLOATS, GRAPHICS_SKIN_FLOATS and GRAPHICS_COPY_FLOATS in
+// graphics.c).
+const GRAPHICS_QUAD = 64;
 const GRAPHICS_CORNER = 32;
+const GRAPHICS_SKIN = 64;
 const GRAPHICS_COPY = 112;
+// Where a segment's vertices come from, by its last number (0 the frame's
+// own, 1 its quads, 2 a shape kept, 3 a shape of the frame alone, 4 a part of
+// a model that follows joints): the vertex shader, then the shape's store.
+const GRAPHICS_DRAWS = ["vertices", "quads", "copies", "copies", "skins"];
+const GRAPHICS_STORES = [null, null, "shapes", "loose", "skins"];
 // The shadow map is this many texels on each side (GRAPHICS_SHADOW_MAP in
 // graphics.c).
 const GRAPHICS_SHADOW_MAP = 2048;
@@ -1928,6 +2023,7 @@ struct View {
     camera: mat4x4f,
 }
 @group(0) @binding(0) var<uniform> scene: View;
+@group(0) @binding(5) var<storage, read> joints: array<vec4f>;
 @vertex fn shadow_vertex(@location(4) world: vec4f) -> @builtin(position) vec4f {
     return scene.shadow * vec4f(world.xyz, 1.0);
 }
@@ -1935,6 +2031,20 @@ struct View {
         @location(4) up: vec4f, @location(5) toward: vec4f,
         @location(6) stretch: vec4f) -> @builtin(position) vec4f {
     let at = vec4f(corner * stretch.xyz, 1.0);
+    let near = vec3f(dot(across, at), dot(up, at), dot(toward, at));
+    return scene.shadow * vec4f(near + scene.eye.xyz, 1.0);
+}
+@vertex fn skin_shadow_vertex(@location(0) corner: vec3f, @location(3) across: vec4f,
+        @location(4) up: vec4f, @location(5) toward: vec4f, @location(9) light: vec4f,
+        @location(10) follows: vec4f,
+        @location(11) shares: vec4f) -> @builtin(position) vec4f {
+    var at = vec4f(0.0, 0.0, 0.0, 1.0);
+    for (var each = 0; each < 4; each++) {
+        let joint = u32(light.w + follows[each]) * 3u;
+        for (var row = 0u; row < 3u; row++) {
+            at[row] += dot(joints[joint + row], vec4f(corner, 1.0)) * shares[each];
+        }
+    }
     let near = vec3f(dot(across, at), dot(up, at), dot(toward, at));
     return scene.shadow * vec4f(near + scene.eye.xyz, 1.0);
 }
@@ -1980,6 +2090,10 @@ function* graphicsSegments({ segments, segmentCount }, width, height) {
       copies: segments[at + 13],
       copyFirst: segments[at + 14],
       casts: segments[at + 15] !== 0,
+      // (2: out of view, only its shadow may show.)
+      seen: segments[at + 15] !== 2,
+      draw: GRAPHICS_DRAWS[segments[at + 16]],
+      store: GRAPHICS_STORES[segments[at + 16]],
     };
   }
 }
@@ -1994,24 +2108,47 @@ function castingCopies(parts, index) {
   return found;
 }
 
-// What of the shapes a drawer must copy to its GPU to draw `frame`, `known`
-// ({ generation, count, room }) being what it has: none of them (null), those
-// from `first` on, in a new buffer of `room` corners if it is too small, or
-// `lost` when they are gone from the program's memory (a frame kept for
-// long): the frame must be made again.
-function missingShapes(frame, known) {
-  const { generation, count, live } = frame.shapes;
-  if (frame.copies.length === 0) return null;
-  const same = known.generation === generation;
-  if (same && known.count >= count) return null;
-  const now = live();
-  if (now.generation !== generation) return { lost: true };
-  const grows = known.room < now.count;
-  let room = Math.max(known.room, 2048);
-  while (room < now.count) room *= 2;
-  const first = same && !grows ? known.count : 0;
-  Object.assign(known, { generation, count: now.count, room });
-  return { first, grows, room, corners: now.corners.subarray(first * 8) };
+// Where the passes of a frame begin: at its first segment that draws, and at
+// each 3D scene, whose depth starts empty. (A frame that starts with a scene
+// has no pass before it.)
+function passStarts(parts) {
+  const found = [];
+  const scenes = parts.some((part, index) => index > 0 && part.starts);
+  parts.forEach((part, index) => {
+    if (index > 0 ? part.starts || (found.length === 0 && part.count > 0) : part.shadows || part.count > 0 || !scenes) {
+      found.push(index);
+    }
+  });
+  return found;
+}
+
+// What of a store of shapes (`{ generation, corners, indices, live }`, the
+// counts of floats and of indices) a drawer must copy to its GPU, `known`
+// (`{ generation, corners: { count, room }, indices }`) being what it has:
+// none (null), for each what comes after what it has, in a new buffer of
+// `room` numbers when it is too small, or `lost` when they are gone from the
+// program's memory (a frame kept for long): the frame must be made again.
+function missingShapes(store, known) {
+  const same = known.generation === store.generation;
+  if (same && known.corners.count >= store.corners && known.indices.count >= store.indices) return null;
+  const now = store.live();
+  if (now.generation !== store.generation) return { lost: true };
+  const missing = {};
+  for (const part of ["corners", "indices"]) {
+    const has = known[part];
+    const { length } = now[part];
+    const grows = has.room < length;
+    while (has.room < length) has.room = Math.max(has.room * 2, 16384);
+    const first = same && !grows ? has.count : 0;
+    has.count = length;
+    missing[part] = { first, grows, room: has.room, data: now[part].subarray(first) };
+  }
+  known.generation = store.generation;
+  return missing;
+}
+
+function noShapes() {
+  return { generation: -1, corners: { count: 0, room: 0 }, indices: { count: 0, room: 0 } };
 }
 
 // Shows an app's canvas of fixed size (pixel art, `App.canvas`) in the
@@ -2059,18 +2196,40 @@ async function webGpuDrawer(canvas, art = null) {
         visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT,
         buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: GRAPHICS_VIEW_READ * 4 },
       },
-      { binding: 1, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "float" } },
+      {
+        binding: 1,
+        visibility: GPUShaderStage.FRAGMENT,
+        texture: { sampleType: "float", viewDimension: "2d-array" },
+      },
       { binding: 2, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "filtering" } },
       { binding: 3, visibility: GPUShaderStage.FRAGMENT, texture: { sampleType: "depth" } },
       { binding: 4, visibility: GPUShaderStage.FRAGMENT, sampler: { type: "comparison" } },
+      { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
     ],
   });
   const layout = device.createPipelineLayout({ bindGroupLayouts: [bindings] });
-  const atlas = device.createTexture({
-    size: [GRAPHICS_ATLAS, GRAPHICS_ATLAS],
-    format: "rgba8unorm",
-    usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
-  });
+  // The atlas, made with as many layers as the first frame's has, and again
+  // when it has more.
+  let atlas = null;
+  let atlasLayers = 0;
+  const upload = ({ layer, top, rows, pixels }) => {
+    if (layer >= atlasLayers) return;
+    device.queue.writeTexture(
+      { texture: atlas, origin: [0, top, layer] },
+      pixels,
+      { bytesPerRow: GRAPHICS_ATLAS * 4, rowsPerImage: rows },
+      [GRAPHICS_ATLAS, rows, 1],
+    );
+  };
+  const growAtlas = (layers) => {
+    atlas?.destroy();
+    atlasLayers = layers;
+    atlas = device.createTexture({
+      size: [GRAPHICS_ATLAS, GRAPHICS_ATLAS, layers],
+      format: "rgba8unorm",
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+    });
+  };
   const sampler = device.createSampler({ magFilter: "linear", minFilter: "linear" });
   const shadowSampler = device.createSampler({ magFilter: "linear", minFilter: "linear", compare: "less-equal" });
   const shadowMap = (side) =>
@@ -2079,75 +2238,85 @@ async function webGpuDrawer(canvas, art = null) {
       format: "depth32float",
       usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.TEXTURE_BINDING,
     });
-  // How the vertex shaders read copies of shapes: the corners, then a row
-  // per copy.
-  const copyBuffers = [
-    {
-      arrayStride: GRAPHICS_CORNER,
-      attributes: [
-        { shaderLocation: 0, offset: 0, format: "float32x3" },
-        { shaderLocation: 1, offset: 12, format: "float32x3" },
-        { shaderLocation: 2, offset: 24, format: "float32x2" },
-      ],
-    },
-    {
-      arrayStride: GRAPHICS_COPY,
-      stepMode: "instance",
-      attributes: [0, 1, 2, 3, 4, 5, 6].map((index) => ({
-        shaderLocation: 3 + index,
-        offset: index * 16,
-        format: "float32x4",
-      })),
-    },
+  // How the vertex shaders read what they draw: vertices, quads, and copies
+  // of shapes (the corners, then the joints they follow, then a row per
+  // copy).
+  const vectors = (count, first, stepMode, arrayStride) => ({
+    arrayStride,
+    stepMode,
+    attributes: Array.from({ length: count }, (_, index) => ({
+      shaderLocation: first + index,
+      offset: index * 16,
+      format: "float32x4",
+    })),
+  });
+  const corners = [
+    { shaderLocation: 0, offset: 0, format: "float32x3" },
+    { shaderLocation: 1, offset: 12, format: "float32x3" },
+    { shaderLocation: 2, offset: 24, format: "float32x2" },
   ];
+  const follows = [
+    { shaderLocation: 10, offset: 32, format: "float32x4" },
+    { shaderLocation: 11, offset: 48, format: "float32x4" },
+  ];
+  const rows = vectors(7, 3, "instance", GRAPHICS_COPY);
+  const draws = {
+    vertices: { entryPoint: "vertex_main", shadow: "shadow_vertex", buffers: [vectors(5, 0, "vertex", 80)] },
+    quads: { entryPoint: "quad_vertex", buffers: [vectors(4, 0, "instance", GRAPHICS_QUAD)] },
+    copies: {
+      entryPoint: "copy_vertex",
+      shadow: "copy_shadow_vertex",
+      buffers: [{ arrayStride: GRAPHICS_CORNER, attributes: corners }, rows],
+    },
+    skins: {
+      entryPoint: "skin_vertex",
+      shadow: "skin_shadow_vertex",
+      buffers: [{ arrayStride: GRAPHICS_SKIN, attributes: [...corners, ...follows] }, rows],
+    },
+  };
   // The shadow map (its real size, and what draws it, once a scene has
-  // shadows).
-  let shadows = { map: shadowMap(1), pipeline: null };
+  // shadows), and the number of what it holds.
+  let shadows = { map: shadowMap(1), pipelines: null, held: 0 };
   const startShadows = () => {
     const shadowModule = device.createShaderModule({ code: GRAPHICS_SHADOW_SHADER });
     const shadowBindings = device.createBindGroupLayout({
-      entries: [{
-        binding: 0,
-        visibility: GPUShaderStage.VERTEX,
-        buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: GRAPHICS_VIEW_READ * 4 },
-      }],
+      entries: [
+        {
+          binding: 0,
+          visibility: GPUShaderStage.VERTEX,
+          buffer: { type: "uniform", hasDynamicOffset: true, minBindingSize: GRAPHICS_VIEW_READ * 4 },
+        },
+        { binding: 5, visibility: GPUShaderStage.VERTEX, buffer: { type: "read-only-storage" } },
+      ],
     });
     shadows.map.destroy();
-    const casting = (entryPoint, buffers) =>
+    const casting = ({ shadow, buffers }) =>
       device.createRenderPipeline({
         layout: device.createPipelineLayout({ bindGroupLayouts: [shadowBindings] }),
-        vertex: { module: shadowModule, entryPoint, buffers },
+        vertex: { module: shadowModule, entryPoint: shadow, buffers },
         primitive: { topology: "triangle-list", cullMode: "none", frontFace: "ccw" },
         depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
       });
     shadows = {
       map: shadowMap(GRAPHICS_SHADOW_MAP),
       bindings: shadowBindings,
-      pipeline: casting("shadow_vertex", [
-        { arrayStride: 80, attributes: [{ shaderLocation: 4, offset: 64, format: "float32x4" }] },
-      ]),
-      copies: casting("copy_shadow_vertex", copyBuffers),
+      pipelines: {
+        vertices: casting(draws.vertices),
+        copies: casting(draws.copies),
+        skins: casting(draws.skins),
+      },
+      held: 0,
     };
   };
-  const pipeline = (kind, copies, samples) => {
+  const pipeline = (kind, draw, samples) => {
     const { depth, writes, glows, culls } = graphicsKind(kind);
+    const { entryPoint, buffers } = draws[draw];
     return device.createRenderPipeline({
       layout,
-      vertex: {
-        module,
-        entryPoint: copies ? "copy_vertex" : "vertex_main",
-        buffers: copies ? copyBuffers : [{
-          arrayStride: 80,
-          attributes: [0, 1, 2, 3, 4].map((index) => ({
-            shaderLocation: index,
-            offset: index * 16,
-            format: "float32x4",
-          })),
-        }],
-      },
+      vertex: { module, entryPoint, buffers },
       fragment: {
         module,
-        entryPoint: "fragment_main",
+        entryPoint: depth ? "fragment_main" : "flat_fragment",
         targets: [{
           format,
           blend: {
@@ -2165,9 +2334,8 @@ async function webGpuDrawer(canvas, art = null) {
       multisample: { count: samples },
     });
   };
-  // One for each kind of segment, and for copies of shapes drawn so, made
-  // when first drawn.
-  const pipelines = [];
+  // One for each kind of segment and what it draws, made when first drawn.
+  const pipelines = {};
   let shown = null;
   if (art) {
     const blitModule = device.createShaderModule({ code: GRAPHICS_BLIT_SHADER });
@@ -2230,88 +2398,123 @@ async function webGpuDrawer(canvas, art = null) {
     while (room < bytes) room *= 2;
     return device.createBuffer({ size: room, usage: usage | GPUBufferUsage.COPY_DST });
   };
-  const upload = (top, rows, pixels) => {
-    device.queue.writeTexture(
-      { texture: atlas, origin: [0, top] },
-      pixels,
-      { bytesPerRow: GRAPHICS_ATLAS * 4, rowsPerImage: rows },
-      [GRAPHICS_ATLAS, rows],
-    );
+  // The frame's own, by name, each made anew when it is too short.
+  const buffers = {};
+  const filled = (name, data, usage) => {
+    if (data.length === 0) return false;
+    const before = buffers[name];
+    buffers[name] = grown(before, data.byteLength, usage);
+    device.queue.writeBuffer(buffers[name], 0, data);
+    return buffers[name] !== before;
   };
-  let vertices = null;
-  let copies = null;
-  let shapes = null;
-  const knownShapes = { generation: 0, count: 0, room: 0 };
-  let uniforms = null;
+  // The shapes kept, those of the frame alone, and the parts of models that
+  // follow joints: their corners and their indices.
+  const stores = { shapes: { known: noShapes() }, skins: { known: noShapes() }, loose: {} };
+  const shapeUsage = {
+    corners: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
+    indices: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST,
+  };
+  const fillStore = (store, wanted) => {
+    const missing = missingShapes(wanted, store.known);
+    if (missing?.lost) return false;
+    for (const part of missing ? ["corners", "indices"] : []) {
+      const { first, grows, room, data } = missing[part];
+      if (grows) {
+        store[part]?.destroy();
+        store[part] = device.createBuffer({ size: room * 4, usage: shapeUsage[part] });
+      }
+      if (data.length > 0) device.queue.writeBuffer(store[part], first * 4, data);
+    }
+    return true;
+  };
   let group = null;
-  const drawCopies = (pass, part) => {
-    pass.setVertexBuffer(0, shapes);
-    pass.setVertexBuffer(1, copies, part.copyFirst * GRAPHICS_COPY, part.copies * GRAPHICS_COPY);
-    pass.draw(part.count, part.copies, part.first, 0);
+  // Draws a segment, its pipeline set.
+  const drawPart = (pass, part) => {
+    if (part.draw === "vertices") {
+      pass.setVertexBuffer(0, buffers.vertices);
+      pass.draw(part.count, 1, part.first, 0);
+    } else if (part.draw === "quads") {
+      pass.setVertexBuffer(0, buffers.quads, part.copyFirst * GRAPHICS_QUAD, part.copies * GRAPHICS_QUAD);
+      pass.draw(part.count, part.copies, 0, 0);
+    } else {
+      const store = stores[part.store];
+      pass.setVertexBuffer(0, store.corners);
+      pass.setVertexBuffer(1, buffers.copies, part.copyFirst * GRAPHICS_COPY, part.copies * GRAPHICS_COPY);
+      pass.setIndexBuffer(store.indices, "uint32");
+      pass.drawIndexed(part.count, part.copies, part.first, 0, 0);
+    }
   };
   // Draws `frame`; false when its shapes are gone (see `missingShapes`).
   const draw = (frame) => {
-    const { vertices: data, clear, views, atlasTop, atlasRows, atlas: atlasPixels, place } = frame;
-    if (atlasRows > 0) upload(atlasTop, atlasRows, atlasPixels);
-    const missing = missingShapes(frame, knownShapes);
-    if (missing?.lost) return false;
-    if (missing) {
-      if (missing.grows) {
-        shapes?.destroy();
-        shapes = device.createBuffer({
-          size: missing.room * GRAPHICS_CORNER,
-          usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST,
-        });
-      }
-      device.queue.writeBuffer(shapes, missing.first * GRAPHICS_CORNER, missing.corners);
-    }
+    const { clear, views, place } = frame;
     if (frame.copies.length > 0) {
-      copies = grown(copies, frame.copies.byteLength, GPUBufferUsage.VERTEX);
-      device.queue.writeBuffer(copies, 0, frame.copies);
+      if (!fillStore(stores.shapes, frame.shapes) || !fillStore(stores.skins, frame.skins)) return false;
+      for (const part of ["corners", "indices"]) {
+        filled(part, frame.loose[part], shapeUsage[part]);
+        stores.loose[part] = buffers[part];
+      }
     }
+    // (What binds the buffers and the textures is made again when one is.)
+    let unbound = group === null;
+    if (atlasLayers < Math.max(frame.atlas.layers, 1)) {
+      growAtlas(Math.max(frame.atlas.layers, 1));
+      frame.atlas.all().forEach(upload);
+      unbound = true;
+    } else {
+      frame.atlas.changed.forEach(upload);
+    }
+    filled("copies", frame.copies, GPUBufferUsage.VERTEX);
+    filled("vertices", frame.vertices, GPUBufferUsage.VERTEX);
+    filled("quads", frame.quads, GPUBufferUsage.VERTEX);
     if (shown && place[4] >= 1 && place[5] >= 1) shown.sized(place[4], place[5]);
-    if (data.length > 0) {
-      vertices = grown(vertices, data.byteLength, GPUBufferUsage.VERTEX);
-      device.queue.writeBuffer(vertices, 0, data);
-    }
     const [across, down] = shown ? shown.size : pixels;
     const parts = [...graphicsSegments(frame, across, down)];
-    let unbound = false;
-    if (!shadows.pipeline && parts.some((part) => part.shadows)) {
+    if (!shadows.pipelines && parts.some((part) => part.shadows)) {
       startShadows();
       unbound = true;
     }
+    unbound = filled("joints", frame.joints, GPUBufferUsage.STORAGE) || unbound;
     if (views.length > 0) {
-      const before = uniforms;
-      uniforms = grown(uniforms, views.byteLength, GPUBufferUsage.UNIFORM);
-      if (uniforms !== before || unbound) {
-        const lights = { binding: 0, resource: { buffer: uniforms, offset: 0, size: GRAPHICS_VIEW_READ * 4 } };
+      unbound = filled("uniforms", views, GPUBufferUsage.UNIFORM) || unbound;
+      if (unbound) {
+        buffers.joints = grown(buffers.joints, 1, GPUBufferUsage.STORAGE);
+        const lights = {
+          binding: 0,
+          resource: { buffer: buffers.uniforms, offset: 0, size: GRAPHICS_VIEW_READ * 4 },
+        };
+        const joints = { binding: 5, resource: { buffer: buffers.joints } };
         group = device.createBindGroup({
           layout: bindings,
           entries: [
             lights,
-            { binding: 1, resource: atlas.createView() },
+            { binding: 1, resource: atlas.createView({ dimension: "2d-array" }) },
             { binding: 2, resource: sampler },
             { binding: 3, resource: shadows.map.createView() },
             { binding: 4, resource: shadowSampler },
+            joints,
           ],
         });
-        if (shadows.pipeline) {
-          shadows.group = device.createBindGroup({ layout: shadows.bindings, entries: [lights] });
+        if (shadows.pipelines) {
+          shadows.group = device.createBindGroup({ layout: shadows.bindings, entries: [lights, joints] });
         }
       }
-      device.queue.writeBuffer(uniforms, 0, views);
     }
     const commands = device.createCommandEncoder();
     const view = context.getCurrentTexture().createView();
     // One pass, until a 3D scene starts: its shadow map comes first, and its
-    // depth starts empty.
+    // depth starts empty. Only the last one's pixels are smoothed, and what
+    // no pass reads again is not kept.
     let pass = null;
+    const starts = passStarts(parts);
+    const last = starts[starts.length - 1];
     parts.forEach((part, index) => {
       const offset = [part.view * GRAPHICS_VIEW_FLOATS * 4];
-      if (part.starts) {
+      if (starts.includes(index)) {
+        const first = pass === null;
         pass?.end();
-        if (part.shadows) {
+        // (The map there is stays while nothing that casts moves.)
+        if (part.shadows && (frame.shadowMap === 0 || frame.shadowMap !== shadows.held)) {
+          shadows.held = frame.shadowMap;
           const casting = commands.beginRenderPass({
             colorAttachments: [],
             depthStencilAttachment: {
@@ -2323,21 +2526,22 @@ async function webGpuDrawer(canvas, art = null) {
           });
           casting.setBindGroup(0, shadows.group, offset);
           if (part.shadowCount > 0) {
-            casting.setPipeline(shadows.pipeline);
-            casting.setVertexBuffer(0, vertices);
+            casting.setPipeline(shadows.pipelines.vertices);
+            casting.setVertexBuffer(0, buffers.vertices);
             casting.draw(part.shadowCount, 1, part.shadowFirst, 0);
           }
-          const copied = castingCopies(parts, index);
-          if (copied.length > 0) casting.setPipeline(shadows.copies);
-          for (const each of copied) drawCopies(casting, each);
+          for (const each of castingCopies(parts, index)) {
+            casting.setPipeline(shadows.pipelines[each.draw]);
+            drawPart(casting, each);
+          }
           casting.end();
         }
         pass = commands.beginRenderPass({
           colorAttachments: [{
             view: shown ? shown.color.createView() : color.createView(),
-            resolveTarget: shown ? undefined : view,
-            loadOp: index === 0 ? "clear" : "load",
-            storeOp: "store",
+            resolveTarget: shown || index !== last ? undefined : view,
+            loadOp: first ? "clear" : "load",
+            storeOp: shown || index !== last ? "store" : "discard",
             // (Colors are kept multiplied by their alpha, as blending leaves
             // them: a canvas without a background shows the page.)
             clearValue: { r: clear[0] * clear[3], g: clear[1] * clear[3], b: clear[2] * clear[3], a: clear[3] },
@@ -2345,23 +2549,18 @@ async function webGpuDrawer(canvas, art = null) {
           depthStencilAttachment: {
             view: shown ? shown.depth.createView() : depth.createView(),
             depthLoadOp: "clear",
-            depthStoreOp: "store",
+            depthStoreOp: "discard",
             depthClearValue: 1,
           },
         });
       }
-      if (part.count === 0 || !group) return;
-      const how = part.kind * 2 + (part.copies > 0 ? 1 : 0);
-      pipelines[how] ??= pipeline(part.kind, part.copies > 0, shown ? 1 : 4);
+      if (part.count === 0 || !part.seen || !group) return;
+      const how = `${part.kind} ${part.draw}`;
+      pipelines[how] ??= pipeline(part.kind, part.draw, shown ? 1 : 4);
       pass.setScissorRect(...part.box);
       pass.setPipeline(pipelines[how]);
       pass.setBindGroup(0, group, offset);
-      if (part.copies > 0) {
-        drawCopies(pass, part);
-      } else {
-        pass.setVertexBuffer(0, vertices);
-        pass.draw(part.count, 1, part.first, 0);
-      }
+      drawPart(pass, part);
     });
     pass?.end();
     if (shown) {
@@ -2405,9 +2604,34 @@ void main() {
 }
 `;
 
-// A corner of a shape the GPU keeps, in one of its copies, then the same for
-// the shadow map.
-const GRAPHICS_GL_COPY = `#version 300 es
+const GRAPHICS_GL_QUAD_VERTEX = `#version 300 es
+layout(location = 0) in vec4 sides;
+layout(location = 1) in vec4 rest;
+layout(location = 2) in vec4 color;
+layout(location = 3) in vec4 about;
+out vec4 v_color;
+out vec4 v_surface;
+out vec4 v_normal;
+out vec4 v_world;
+void main() {
+    int index = gl_VertexID;
+    vec2 corner = vec2(index == 1 || index > 3 ? 1.0 : 0.0,
+        index == 2 || index == 3 || index == 5 ? 1.0 : 0.0);
+    bool rounded = rest.z == 5.0;
+    v_color = color;
+    v_surface = vec4(rounded ? (corner * 2.0 - 1.0) * (about.xy + about.w) : mix(about.xy, about.zw, corner),
+        rest.z, 1.0);
+    v_normal = rounded ? vec4(about.xyz, rest.w) : vec4(0.0);
+    v_world = vec4(0.0);
+    gl_Position = vec4(sides.xy + sides.zw * corner.x + rest.xy * corner.y, -1.0, 1.0);
+}
+`;
+
+// A corner of a shape in one of its copies, then the same for the shadow
+// map. `SKIN` is defined for a part of a model that follows joints: where
+// they take it is in a texture, three vectors for each, 1536 on a row.
+const GRAPHICS_GL_COPY = `
+precision highp sampler2D;
 struct Light { vec4 position; vec4 color; };
 layout(std140) uniform View {
     vec4 eye; vec4 ambient; Light lights[8];
@@ -2423,8 +2647,33 @@ layout(location = 6) in vec4 stretch;
 layout(location = 7) in vec4 color;
 layout(location = 8) in vec4 image;
 layout(location = 9) in vec4 light;
-vec3 near_eye() {
+#ifdef SKIN
+layout(location = 10) in vec4 follows;
+layout(location = 11) in vec4 shares;
+uniform sampler2D joints;
+vec4 joined(int row) {
+    vec4 sum = vec4(0.0);
+    for (int each = 0; each < 4; each++) {
+        int at = int(light.w + follows[each]) * 3 + row;
+        sum += texelFetch(joints, ivec2(at % 1536, at / 1536), 0) * shares[each];
+    }
+    return sum;
+}
+#endif
+// Where the corner is from the eye; the normal there in \`turned\`.
+vec3 near_eye(out vec3 turned) {
+#ifdef SKIN
+    vec4 rows[3] = vec4[3](joined(0), joined(1), joined(2));
+    vec4 from = vec4(corner, 1.0);
+    vec4 at = vec4(dot(rows[0], from), dot(rows[1], from), dot(rows[2], from), 1.0);
+    turned = vec3(dot(cross(rows[1].xyz, rows[2].xyz), normal),
+        dot(cross(rows[2].xyz, rows[0].xyz), normal),
+        dot(cross(rows[0].xyz, rows[1].xyz), normal));
+    turned /= max(length(turned), 1e-12);
+#else
     vec4 at = vec4(corner * stretch.xyz, 1.0);
+    turned = normal;
+#endif
     return vec3(dot(across, at), dot(up, at), dot(toward, at));
 }
 `;
@@ -2435,10 +2684,11 @@ out vec4 v_surface;
 out vec4 v_normal;
 out vec4 v_world;
 void main() {
-    vec3 near = near_eye();
+    vec3 turned;
+    vec3 near = near_eye(turned);
     v_color = color;
     v_surface = vec4(image.xy + place * image.zw, stretch.w, light.x);
-    v_normal = vec4(dot(across.xyz, normal), dot(up.xyz, normal), dot(toward.xyz, normal), light.y);
+    v_normal = vec4(dot(across.xyz, turned), dot(up.xyz, turned), dot(toward.xyz, turned), light.y);
     v_world = vec4(near + scene.eye.xyz, light.z);
     vec4 position = scene.camera * vec4(near, 1.0);
     gl_Position = vec4(position.xy, position.z * 2.0 - position.w, position.w);
@@ -2447,7 +2697,8 @@ void main() {
 
 const GRAPHICS_GL_COPY_SHADOW_VERTEX = `${GRAPHICS_GL_COPY}
 void main() {
-    vec4 at = scene.shadow * vec4(near_eye() + scene.eye.xyz, 1.0);
+    vec3 turned;
+    vec4 at = scene.shadow * vec4(near_eye(turned) + scene.eye.xyz, 1.0);
     gl_Position = vec4(at.xy, at.z * 2.0 - at.w, at.w);
 }
 `;
@@ -2471,21 +2722,81 @@ const GRAPHICS_GL_SHADOW_FRAGMENT = `#version 300 es
 void main() {}
 `;
 
-const GRAPHICS_GL_FRAGMENT = `#version 300 es
+// The color of a pixel before any light (see `painted` in GRAPHICS_SHADER).
+const GRAPHICS_GL_PAINTED = `#version 300 es
 precision highp float;
+precision highp sampler2DArray;
+uniform sampler2DArray atlas;
+in vec4 v_color;
+in vec4 v_surface;
+in vec4 v_normal;
+in vec4 v_world;
+out vec4 result;
+vec4 painted(vec2 across, vec2 down) {
+    float layer = floor((v_surface.z + 0.5) / 16.0);
+    float textured = v_surface.z - layer * 16.0;
+    if (textured < 0.5) {
+        return v_color;
+    }
+    vec2 place = v_surface.xy;
+    if (textured > 4.5 && textured < 5.5) {
+        float pixel = max(sqrt(abs(across.x * down.y - across.y * down.x)), 1e-12);
+        float far;
+        if (v_normal.z < 0.0) {
+            vec2 share = place / v_normal.xy;
+            float near = length(share);
+            far = near * (near - 1.0) / max(length(share / v_normal.xy), 1e-12);
+        } else {
+            vec2 beyond = abs(place) - v_normal.xy + v_normal.z;
+            far = length(max(beyond, vec2(0.0))) + min(max(beyond.x, beyond.y), 0.0) - v_normal.z;
+        }
+        float ring = v_normal.w * 0.5;
+        float covered = clamp(0.5 + (ring - far) / pixel, 0.0, 1.0);
+        if (ring > 0.0) {
+            covered -= clamp(0.5 - (ring + far) / pixel, 0.0, 1.0);
+        }
+        return vec4(v_color.rgb, v_color.a * covered);
+    }
+    if (textured > 2.5 && textured < 4.5) {
+        ivec2 texel = clamp(ivec2(floor(place * 2048.0)), ivec2(0), ivec2(2047));
+        vec4 blocky = texelFetch(atlas, ivec3(texel, int(layer)), 0);
+        if (textured > 3.5 && blocky.a < 0.5) {
+            discard;
+        }
+        return v_color * blocky;
+    }
+    vec4 sampled = textureLod(atlas, vec3(place, layer), 0.0);
+    if (textured > 1.5 && textured < 2.5) {
+        float right = textureLod(atlas, vec3(place + across, layer), 0.0).a;
+        float below = textureLod(atlas, vec3(place + down, layer), 0.0).a;
+        float edge = max(abs(right - sampled.a) + abs(below - sampled.a), 0.0001) * 0.75;
+        float coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);
+        if (coverage < 0.004) {
+            discard;
+        }
+        return vec4(v_color.rgb, v_color.a * coverage);
+    }
+    return v_color * sampled;
+}
+`;
+
+// In 2D, that is all.
+const GRAPHICS_GL_FLAT_FRAGMENT = `${GRAPHICS_GL_PAINTED}
+void main() {
+    vec2 across = dFdx(v_surface.xy);
+    vec2 down = dFdy(v_surface.xy);
+    result = painted(across, down);
+}
+`;
+
+const GRAPHICS_GL_FRAGMENT = `${GRAPHICS_GL_PAINTED}
 precision highp sampler2DShadow;
 struct Light { vec4 position; vec4 color; };
 layout(std140) uniform View {
     vec4 eye; vec4 ambient; Light lights[8];
     vec4 ground; vec4 fog; vec4 shade; mat4 shadow; vec4 cones[8]; mat4 camera;
 } scene;
-uniform sampler2D atlas;
 uniform sampler2DShadow shadow_map;
-in vec4 v_color;
-in vec4 v_surface;
-in vec4 v_normal;
-in vec4 v_world;
-out vec4 result;
 float main_light(vec3 world, vec3 normal) {
     if (scene.shade.y < 0.5) {
         return 1.0;
@@ -2510,30 +2821,14 @@ vec3 around_light(vec3 way) {
     return mix(scene.ground.rgb, scene.ambient.rgb, clamp(way.y * 0.5 + 0.5, 0.0, 1.0));
 }
 void main() {
-    vec4 smoothed = texture(atlas, v_surface.xy);
-    ivec2 texel = clamp(ivec2(floor(v_surface.xy * 2048.0)), ivec2(0), ivec2(2047));
-    bool bumped = v_surface.z > 9.5;
     vec3 across = dFdx(v_world.xyz);
     vec3 down = dFdy(v_world.xyz);
     vec2 across_image = dFdx(v_surface.xy);
     vec2 down_image = dFdy(v_surface.xy);
-    vec4 sampled = v_surface.z > 2.5 && !bumped ? texelFetch(atlas, texel, 0) : smoothed;
-    float edge = max(fwidth(smoothed.a), 0.0001) * 0.75;
-    vec4 base = v_color * mix(vec4(1.0), sampled, min(v_surface.z, 1.0));
-    if (v_surface.z > 1.5 && v_surface.z < 2.5) {
-        float coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);
-        if (coverage < 0.004) {
-            discard;
-        }
-        base = vec4(v_color.rgb, v_color.a * coverage);
-    }
-    if (v_surface.z > 3.5 && !bumped && sampled.a < 0.5) {
-        discard;
-    }
-    if (scene.eye.w < 0.5) {
-        result = base;
-        return;
-    }
+    vec4 base = painted(across_image, down_image);
+    float layer = floor((v_surface.z + 0.5) / 16.0);
+    float textured = v_surface.z - layer * 16.0;
+    bool bumped = textured > 9.5;
     bool glow = v_surface.w > 3.5;
     float kind = v_surface.w - (glow ? 4.0 : 0.0);
     if (kind < 0.5 || kind > 1.5) {
@@ -2547,8 +2842,8 @@ void main() {
             normal = -normal;
         }
         if (bumped) {
-            vec2 below = v_surface.xy + vec2(0.0, v_surface.z - 10.0);
-            vec3 slope = textureLod(atlas, below, 0.0).xyz * 2.0 - 1.0;
+            vec2 below = v_surface.xy + vec2(0.0, textured - 10.0);
+            vec3 slope = textureLod(atlas, vec3(below, layer), 0.0).xyz * 2.0 - 1.0;
             vec3 one = cross(down, normal);
             vec3 other = cross(normal, across);
             float way = sign(dot(across, one));
@@ -2680,17 +2975,43 @@ function webGl2Drawer(canvas, art = null) {
     if (!gl.getProgramParameter(made, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(made));
     return made;
   };
-  const painting = (vertex) => {
-    const made = linked(vertex, GRAPHICS_GL_FRAGMENT);
+  const GLSL = "#version 300 es\n";
+  const SKINNED = `${GLSL}#define SKIN\n`;
+  // The vertex shaders, by what they draw, and the one of each that casts.
+  const shaders = {
+    vertices: [GRAPHICS_GL_VERTEX, GRAPHICS_GL_SHADOW_VERTEX],
+    quads: [GRAPHICS_GL_QUAD_VERTEX],
+    copies: [GLSL + GRAPHICS_GL_COPY_VERTEX, GLSL + GRAPHICS_GL_COPY_SHADOW_VERTEX],
+    skins: [SKINNED + GRAPHICS_GL_COPY_VERTEX, SKINNED + GRAPHICS_GL_COPY_SHADOW_VERTEX],
+  };
+  const units = { atlas: 0, shadow_map: 2, joints: 3 };
+  const program = (vertex, fragment) => {
+    const made = linked(vertex, fragment);
     gl.useProgram(made);
-    gl.uniformBlockBinding(made, gl.getUniformBlockIndex(made, "View"), 0);
-    gl.uniform1i(gl.getUniformLocation(made, "atlas"), 0);
-    gl.uniform1i(gl.getUniformLocation(made, "shadow_map"), 2);
+    // (Those a program does not use are not there.)
+    const block = gl.getUniformBlockIndex(made, "View");
+    if (block !== gl.INVALID_INDEX) gl.uniformBlockBinding(made, block, 0);
+    for (const [name, unit] of Object.entries(units)) {
+      const at = gl.getUniformLocation(made, name);
+      if (at !== null) gl.uniform1i(at, unit);
+    }
     return made;
   };
-  const program = painting(GRAPHICS_GL_VERTEX);
+  // Made when first drawn with: by what they draw, then "flat" (2D), "lit"
+  // (3D) or "cast" (the shadow map).
+  const programs = {};
+  const useProgram = (draw, how) => {
+    const [vertex, cast] = shaders[draw];
+    programs[`${draw} ${how}`] ??= how === "cast"
+      ? program(cast, GRAPHICS_GL_SHADOW_FRAGMENT)
+      : program(vertex, how === "flat" ? GRAPHICS_GL_FLAT_FRAGMENT : GRAPHICS_GL_FRAGMENT);
+    gl.useProgram(programs[`${draw} ${how}`]);
+  };
 
+  // The frame's own.
   const vertices = gl.createBuffer();
+  const quads = gl.createBuffer();
+  const rows = gl.createBuffer();
   const vertexArray = gl.createVertexArray();
   gl.bindVertexArray(vertexArray);
   gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
@@ -2698,60 +3019,142 @@ function webGl2Drawer(canvas, art = null) {
     gl.enableVertexAttribArray(index);
     gl.vertexAttribPointer(index, 4, gl.FLOAT, false, 80, index * 16);
   }
-  // Copies of shapes: what draws them (made with the first ones), their
-  // corners and a row per copy.
-  let solids = null;
-  const startCopies = () => {
-    solids = {
-      program: painting(GRAPHICS_GL_COPY_VERTEX),
+  // (WebGL2 always draws from the first copy: the rows are read from further
+  // on instead.)
+  const readFrom = (first, count, stride, from) => {
+    for (let index = 0; index < count; index++) {
+      gl.vertexAttribPointer(first + index, 4, gl.FLOAT, false, stride, from * stride + index * 16);
+    }
+  };
+  const quadArray = gl.createVertexArray();
+  gl.bindVertexArray(quadArray);
+  gl.bindBuffer(gl.ARRAY_BUFFER, quads);
+  for (let index = 0; index < 4; index++) {
+    gl.enableVertexAttribArray(index);
+    gl.vertexAttribDivisor(index, 1);
+  }
+  readFrom(0, 4, GRAPHICS_QUAD, 0);
+  gl.bindVertexArray(vertexArray);
+  // Shapes: the ones kept, those of the frame alone, and the parts of models
+  // that follow joints, each made with the first copies.
+  let stores = null;
+  const shapeStore = (stride, follows) => {
+    const store = {
+      known: noShapes(),
       array: gl.createVertexArray(),
-      shapes: gl.createBuffer(),
-      rows: gl.createBuffer(),
-      known: { generation: 0, count: 0, room: 0 },
+      corners: gl.createBuffer(),
+      indices: gl.createBuffer(),
     };
-    gl.useProgram(program);
-    gl.bindVertexArray(solids.array);
-    gl.bindBuffer(gl.ARRAY_BUFFER, solids.shapes);
-    [[3, 0], [3, 12], [2, 24]].forEach(([size, offset], index) => {
+    gl.bindVertexArray(store.array);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, store.indices);
+    gl.bindBuffer(gl.ARRAY_BUFFER, store.corners);
+    const attributes = [[0, 3, 0], [1, 3, 12], [2, 2, 24]];
+    if (follows) attributes.push([10, 4, 32], [11, 4, 48]);
+    for (const [index, size, offset] of attributes) {
       gl.enableVertexAttribArray(index);
-      gl.vertexAttribPointer(index, size, gl.FLOAT, false, GRAPHICS_CORNER, offset);
-    });
+      gl.vertexAttribPointer(index, size, gl.FLOAT, false, stride, offset);
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, rows);
     for (let index = 3; index < 10; index++) {
       gl.enableVertexAttribArray(index);
       gl.vertexAttribDivisor(index, 1);
     }
+    readFrom(3, 7, GRAPHICS_COPY, 0);
+    gl.bindVertexArray(vertexArray);
+    return store;
+  };
+  // (An array keeps the indices bound to it: filled with none bound.)
+  const fillStore = (store, wanted) => {
+    const missing = missingShapes(wanted, store.known);
+    if (missing?.lost) return false;
+    for (const part of missing ? ["corners", "indices"] : []) {
+      const { first, grows, room, data } = missing[part];
+      const target = part === "corners" ? gl.ARRAY_BUFFER : gl.ELEMENT_ARRAY_BUFFER;
+      if (part === "indices") gl.bindVertexArray(store.array);
+      else gl.bindBuffer(target, store.corners);
+      if (grows) gl.bufferData(target, room * 4, gl.STATIC_DRAW);
+      if (data.length > 0) gl.bufferSubData(target, first * 4, data);
+    }
+    gl.bindVertexArray(vertexArray);
+    return true;
+  };
+  const fillLoose = (store, { corners, indices }) => {
+    if (indices.length === 0) return;
+    gl.bindBuffer(gl.ARRAY_BUFFER, store.corners);
+    gl.bufferData(gl.ARRAY_BUFFER, corners, gl.DYNAMIC_DRAW);
+    gl.bindVertexArray(store.array);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.DYNAMIC_DRAW);
     gl.bindVertexArray(vertexArray);
   };
-  // Draws a segment's copies with the program in use, `rows` vectors of each
-  // copy read by it.
-  const drawCopies = (part, rows) => {
-    gl.bindVertexArray(solids.array);
-    gl.bindBuffer(gl.ARRAY_BUFFER, solids.rows);
-    // (WebGL2 always draws from the first copy: the rows are read from
-    // further on instead.)
-    for (let index = 0; index < 7; index++) {
-      // (All of them the first time: an attribute that is on needs a buffer.)
-      if (index < rows || !solids.pointed) {
-        gl.vertexAttribPointer(3 + index, 4, gl.FLOAT, false, GRAPHICS_COPY, part.copyFirst * GRAPHICS_COPY + index * 16);
-      }
+  // Where the joints are: a texture, made again when it is too short.
+  let joints = null;
+  let jointRows = 0;
+  const fillJoints = (data) => {
+    if (data.length === 0) return;
+    const across = 1536;
+    const needed = Math.ceil(data.length / 4 / across);
+    gl.activeTexture(gl.TEXTURE3);
+    if (needed > jointRows) {
+      if (joints) gl.deleteTexture(joints);
+      jointRows = Math.max(needed, 2 * jointRows);
+      joints = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, joints);
+      gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA32F, across, jointRows);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     }
-    solids.pointed = true;
-    gl.drawArraysInstanced(gl.TRIANGLES, part.first, part.count, part.copies);
-    gl.bindVertexArray(vertexArray);
+    const whole = Math.floor(data.length / 4 / across);
+    const rest = data.length / 4 - whole * across;
+    if (whole > 0) gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, across, whole, gl.RGBA, gl.FLOAT, data);
+    if (rest > 0) {
+      gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, whole, rest, 1, gl.RGBA, gl.FLOAT, data, whole * across * 4);
+    }
+    gl.activeTexture(gl.TEXTURE0);
+  };
+  // Draws a segment, its program in use.
+  const drawPart = (part) => {
+    if (part.draw === "vertices") {
+      gl.drawArrays(gl.TRIANGLES, part.first, part.count);
+    } else if (part.draw === "quads") {
+      gl.bindVertexArray(quadArray);
+      gl.bindBuffer(gl.ARRAY_BUFFER, quads);
+      readFrom(0, 4, GRAPHICS_QUAD, part.copyFirst);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, part.count, part.copies);
+      gl.bindVertexArray(vertexArray);
+    } else {
+      gl.bindVertexArray(stores[part.store].array);
+      gl.bindBuffer(gl.ARRAY_BUFFER, rows);
+      readFrom(3, 7, GRAPHICS_COPY, part.copyFirst);
+      gl.drawElementsInstanced(gl.TRIANGLES, part.count, gl.UNSIGNED_INT, part.first * 4, part.copies);
+      gl.bindVertexArray(vertexArray);
+    }
   };
   const uniforms = gl.createBuffer();
   // Each view is bound where it lies in the block of all views when the GPU
   // allows that offset (most do); otherwise it is copied alone.
   const aligned = (GRAPHICS_VIEW_FLOATS * 4) % gl.getParameter(gl.UNIFORM_BUFFER_OFFSET_ALIGNMENT) === 0;
   let views = new Float32Array(0);
-  const atlas = gl.createTexture();
+  // The atlas (on unit 0), as the WebGPU one.
+  let atlas = null;
+  let atlasLayers = 0;
+  const growAtlas = (layers) => {
+    if (atlas) gl.deleteTexture(atlas);
+    atlasLayers = layers;
+    atlas = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, atlas);
+    gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.RGBA8, GRAPHICS_ATLAS, GRAPHICS_ATLAS, layers);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  };
+  const upload = ({ layer, top, rows, pixels }) => {
+    if (layer >= atlasLayers) return;
+    gl.texSubImage3D(
+      gl.TEXTURE_2D_ARRAY, 0, 0, top, layer, GRAPHICS_ATLAS, rows, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixels,
+    );
+  };
   gl.activeTexture(gl.TEXTURE0);
-  gl.bindTexture(gl.TEXTURE_2D, atlas);
-  gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, GRAPHICS_ATLAS, GRAPHICS_ATLAS);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
   // The shadow map (on unit 2): one texel until a scene has shadows, then
   // its real size, drawn into through a framebuffer.
   const shadowMap = (side) => {
@@ -2769,20 +3172,10 @@ function webGl2Drawer(canvas, art = null) {
     gl.activeTexture(gl.TEXTURE0);
     return map;
   };
-  let shadows = { map: shadowMap(1), program: null };
+  let shadows = { map: shadowMap(1), framebuffer: null, held: 0 };
   const startShadows = () => {
-    const casting = (vertex) => {
-      const made = linked(vertex, GRAPHICS_GL_SHADOW_FRAGMENT);
-      gl.uniformBlockBinding(made, gl.getUniformBlockIndex(made, "View"), 0);
-      return made;
-    };
     gl.deleteTexture(shadows.map);
-    shadows = {
-      map: shadowMap(GRAPHICS_SHADOW_MAP),
-      program: casting(GRAPHICS_GL_SHADOW_VERTEX),
-      copies: casting(GRAPHICS_GL_COPY_SHADOW_VERTEX),
-      framebuffer: gl.createFramebuffer(),
-    };
+    shadows = { map: shadowMap(GRAPHICS_SHADOW_MAP), framebuffer: gl.createFramebuffer(), held: 0 };
     gl.bindFramebuffer(gl.FRAMEBUFFER, shadows.framebuffer);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, shadows.map, 0);
     gl.drawBuffers([gl.NONE]);
@@ -2800,7 +3193,6 @@ function webGl2Drawer(canvas, art = null) {
     const blit = linked(GRAPHICS_GL_BLIT_VERTEX, GRAPHICS_GL_BLIT_FRAGMENT);
     gl.useProgram(blit);
     gl.uniform1i(gl.getUniformLocation(blit, "art"), 1);
-    gl.useProgram(program);
     shown = {
       framebuffer,
       blit,
@@ -2836,25 +3228,30 @@ function webGl2Drawer(canvas, art = null) {
     pixels = [pixelWidth, pixelHeight];
     gl.viewport(0, 0, pixelWidth, pixelHeight);
   };
-  const upload = (top, rows, pixels) => {
-    gl.bindTexture(gl.TEXTURE_2D, atlas);
-    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, top, GRAPHICS_ATLAS, rows, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-  };
   // As the WebGPU one.
   const draw = (frame) => {
-    const { vertices: data, clear, views: blocks, atlasTop, atlasRows, atlas: atlasPixels, place } = frame;
-    if (atlasRows > 0) upload(atlasTop, atlasRows, atlasPixels);
+    const { vertices: data, clear, views: blocks, place } = frame;
     if (frame.copies.length > 0) {
-      if (!solids) startCopies();
-      const missing = missingShapes(frame, solids.known);
-      if (missing?.lost) return false;
-      if (missing) {
-        gl.bindBuffer(gl.ARRAY_BUFFER, solids.shapes);
-        if (missing.grows) gl.bufferData(gl.ARRAY_BUFFER, missing.room * GRAPHICS_CORNER, gl.STATIC_DRAW);
-        gl.bufferSubData(gl.ARRAY_BUFFER, missing.first * GRAPHICS_CORNER, missing.corners);
-      }
-      gl.bindBuffer(gl.ARRAY_BUFFER, solids.rows);
+      stores ??= {
+        shapes: shapeStore(GRAPHICS_CORNER, false),
+        loose: shapeStore(GRAPHICS_CORNER, false),
+        skins: shapeStore(GRAPHICS_SKIN, true),
+      };
+      if (!fillStore(stores.shapes, frame.shapes) || !fillStore(stores.skins, frame.skins)) return false;
+      fillLoose(stores.loose, frame.loose);
+      fillJoints(frame.joints);
+      gl.bindBuffer(gl.ARRAY_BUFFER, rows);
       gl.bufferData(gl.ARRAY_BUFFER, frame.copies, gl.DYNAMIC_DRAW);
+    }
+    if (atlasLayers < Math.max(frame.atlas.layers, 1)) {
+      growAtlas(Math.max(frame.atlas.layers, 1));
+      frame.atlas.all().forEach(upload);
+    } else {
+      frame.atlas.changed.forEach(upload);
+    }
+    if (frame.quads.length > 0) {
+      gl.bindBuffer(gl.ARRAY_BUFFER, quads);
+      gl.bufferData(gl.ARRAY_BUFFER, frame.quads, gl.DYNAMIC_DRAW);
     }
     if (shown && place[4] >= 1 && place[5] >= 1) shown.sized(place[4], place[5]);
     const [across, down] = shown ? shown.size : pixels;
@@ -2864,7 +3261,7 @@ function webGl2Drawer(canvas, art = null) {
       gl.viewport(0, 0, across, down);
     };
     const parts = [...graphicsSegments(frame, across, down)];
-    if (!shadows.program && parts.some((part) => part.shadows)) startShadows();
+    if (!shadows.framebuffer && parts.some((part) => part.shadows)) startShadows();
     target();
     gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
     if (data.length > 0) gl.bufferData(gl.ARRAY_BUFFER, data, gl.DYNAMIC_DRAW);
@@ -2886,12 +3283,15 @@ function webGl2Drawer(canvas, art = null) {
       }
       shownView = view;
     };
+    const starts = passStarts(parts);
     parts.forEach((part, index) => {
-      if (part.starts) {
+      if (starts.includes(index)) {
         gl.disable(gl.SCISSOR_TEST);
         gl.depthMask(true);
         gl.clearDepth(1);
-        if (part.shadows) {
+        // (The map there is stays while nothing that casts moves.)
+        if (part.shadows && (frame.shadowMap === 0 || frame.shadowMap !== shadows.held)) {
+          shadows.held = frame.shadowMap;
           gl.bindFramebuffer(gl.FRAMEBUFFER, shadows.framebuffer);
           gl.viewport(0, 0, GRAPHICS_SHADOW_MAP, GRAPHICS_SHADOW_MAP);
           gl.clear(gl.DEPTH_BUFFER_BIT);
@@ -2899,20 +3299,21 @@ function webGl2Drawer(canvas, art = null) {
           gl.depthFunc(gl.LESS);
           lit(part.view);
           if (part.shadowCount > 0) {
-            gl.useProgram(shadows.program);
+            useProgram("vertices", "cast");
             gl.drawArrays(gl.TRIANGLES, part.shadowFirst, part.shadowCount);
           }
-          const copied = castingCopies(parts, index);
-          if (copied.length > 0) gl.useProgram(shadows.copies);
-          for (const each of copied) drawCopies(each, 4);
-          gl.useProgram(program);
+          for (const each of castingCopies(parts, index)) {
+            useProgram(each.draw, "cast");
+            drawPart(each);
+          }
           target();
         }
-        if (index === 0) gl.clearColor(clear[0] * clear[3], clear[1] * clear[3], clear[2] * clear[3], clear[3]);
-        gl.clear(index === 0 ? gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT : gl.DEPTH_BUFFER_BIT);
+        const first = index === starts[0];
+        if (first) gl.clearColor(clear[0] * clear[3], clear[1] * clear[3], clear[2] * clear[3], clear[3]);
+        gl.clear(first ? gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT : gl.DEPTH_BUFFER_BIT);
         gl.enable(gl.SCISSOR_TEST);
       }
-      if (part.count === 0 || blocks.length === 0) return;
+      if (part.count === 0 || !part.seen || blocks.length === 0) return;
       const { depth, writes, glows, culls } = graphicsKind(part.kind);
       gl[culls ? "enable" : "disable"](gl.CULL_FACE);
       gl.depthFunc(depth ? gl.LESS : gl.ALWAYS);
@@ -2922,15 +3323,12 @@ function webGl2Drawer(canvas, art = null) {
       const [left, top, width, height] = part.box;
       gl.scissor(left, down - top - height, width, height);
       lit(part.view);
-      if (part.copies > 0) {
-        gl.useProgram(solids.program);
-        drawCopies(part, 7);
-        gl.useProgram(program);
-      } else {
-        gl.drawArrays(gl.TRIANGLES, part.first, part.count);
-      }
+      useProgram(part.draw, depth ? "lit" : "flat");
+      drawPart(part);
     });
     gl.disable(gl.SCISSOR_TEST);
+    // No later frame reads the depth: a phone's GPU need not write it down.
+    gl.invalidateFramebuffer(gl.FRAMEBUFFER, [shown ? gl.DEPTH_ATTACHMENT : gl.DEPTH]);
     if (shown) {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
       gl.viewport(0, 0, pixels[0], pixels[1]);
@@ -2945,7 +3343,6 @@ function webGl2Drawer(canvas, art = null) {
         gl.depthMask(false);
         gl.useProgram(shown.blit);
         gl.drawArrays(gl.TRIANGLES, 0, 3);
-        gl.useProgram(program);
       }
       gl.viewport(0, 0, pixels[0], pixels[1]);
     }
@@ -2955,22 +3352,55 @@ function webGl2Drawer(canvas, art = null) {
 }
 
 // What the runtime made of the frame, read from its memory (copied when
-// `copy`, to draw later): its vertices, segments, clear color, views and
-// copies of shapes, and the atlas's rows changed since the last frame read.
-// The shapes themselves are never copied: `live` gives those kept now.
+// `copy`, to draw later): its vertices, quads, segments, clear color, views,
+// copies of shapes, its own shapes and joints, and the atlas's rows changed
+// since the last frame read. The shapes kept are never copied: `live` gives
+// those there are now, as `all` gives the whole atlas.
 function readFrame(exports, memory, segmentCount, copy) {
   const buffer = memory().buffer;
   const vertexCount = exports.destrier_graphics_vertex_count();
   const viewCount = exports.destrier_graphics_view_count();
-  const changed = exports.destrier_graphics_atlas_changed();
-  const top = Math.floor(changed / 65536);
-  const rows = changed > 0 ? (changed % 65536) - top : 0;
   const view = (Kind, pointer, length) => {
     const found = new Kind(buffer, pointer, length);
     return copy ? found.slice() : found;
   };
+  // A part of the frame, by its number (see `destrier_graphics_part`).
+  const length = (part) => exports.destrier_graphics_part_length(part);
+  const live = (Kind, part) => new Kind(memory().buffer, exports.destrier_graphics_part(part), length(part));
+  const own = (Kind, part) => (copy ? live(Kind, part).slice() : live(Kind, part));
+  const store = (corners, indices, generation) => ({
+    generation: generation(),
+    corners: length(corners),
+    indices: length(indices),
+    live: () => ({
+      generation: generation(),
+      corners: live(Float32Array, corners),
+      indices: live(Uint32Array, indices),
+    }),
+  });
+  // Rows of a layer of the atlas, as they are now.
+  const rowsOf = (layer, top, rows) => ({
+    layer,
+    top,
+    rows,
+    pixels: new Uint8Array(
+      memory().buffer,
+      exports.destrier_graphics_atlas(layer) + top * GRAPHICS_ATLAS * 4,
+      rows * GRAPHICS_ATLAS * 4,
+    ),
+  });
+  const layers = exports.destrier_graphics_atlas_layers();
+  const changed = [];
+  for (let layer = 0; layer < layers; layer++) {
+    const between = exports.destrier_graphics_atlas_changed(layer);
+    if (between === 0) continue;
+    const top = Math.floor(between / 65536);
+    const found = rowsOf(layer, top, (between % 65536) - top);
+    changed.push(copy ? { ...found, pixels: found.pixels.slice() } : found);
+  }
   return {
     vertices: view(Float32Array, exports.destrier_graphics_vertices(), vertexCount * 20),
+    quads: own(Float32Array, 0),
     segments: view(Int32Array, exports.destrier_graphics_segments(), segmentCount * GRAPHICS_SEGMENT),
     segmentCount,
     copies: view(
@@ -2978,25 +3408,23 @@ function readFrame(exports, memory, segmentCount, copy) {
       exports.destrier_graphics_copies(),
       (exports.destrier_graphics_copy_count() * GRAPHICS_COPY) / 4,
     ),
-    shapes: {
-      generation: exports.destrier_graphics_shape_generation(),
-      count: exports.destrier_graphics_shape_count(),
-      live() {
-        const count = exports.destrier_graphics_shape_count();
-        return {
-          generation: exports.destrier_graphics_shape_generation(),
-          count,
-          corners: new Float32Array(memory().buffer, exports.destrier_graphics_shapes(), count * 8),
-        };
+    loose: { corners: own(Float32Array, 1), indices: own(Uint32Array, 2) },
+    joints: own(Float32Array, 3),
+    shapes: store(4, 5, () => exports.destrier_graphics_shape_generation()),
+    // (Kept for good.)
+    skins: store(6, 7, () => 0),
+    shadowMap: exports.destrier_graphics_shadow_map(),
+    atlas: {
+      layers,
+      changed,
+      all() {
+        const count = exports.destrier_graphics_atlas_layers();
+        return Array.from({ length: count }, (_, layer) => rowsOf(layer, 0, exports.destrier_graphics_atlas_rows(layer)))
+          .filter(({ rows }) => rows > 0);
       },
     },
     clear: view(Float32Array, exports.destrier_graphics_clear(), 4),
     views: view(Float32Array, exports.destrier_graphics_views(), viewCount * GRAPHICS_VIEW_FLOATS),
-    atlasTop: top,
-    atlasRows: rows,
-    atlas: rows > 0
-      ? view(Uint8Array, exports.destrier_graphics_atlas() + top * GRAPHICS_ATLAS * 4, rows * GRAPHICS_ATLAS * 4)
-      : null,
     // Where an app's canvas of fixed size goes (left, top, width, height in
     // device pixels), then its size now in art pixels (it grows with
     // `canvas_grow`).
@@ -3085,7 +3513,7 @@ function watchPixels(canvas, changed) {
 const drawings = new Set();
 
 async function startDrawing(canvas, memory, exports) {
-  const state = { drawer: null, frame: null, full: true, size: "" };
+  const state = { drawer: null, frame: null, size: "" };
   canvas.__drawing = state;
   try {
     state.drawer = (await webGpuDrawer(canvas)) || webGl2Drawer(canvas);
@@ -3119,18 +3547,7 @@ function showDrawing(canvas) {
     canvas.height = pixelHeight;
     state.drawer.resize(pixelWidth, pixelHeight);
   }
-  let frame = state.frame;
-  if (state.full) {
-    state.full = false;
-    const pointer = state.exports.destrier_graphics_atlas();
-    frame = {
-      ...frame,
-      atlasTop: 0,
-      atlasRows: pointer ? GRAPHICS_ATLAS : 0,
-      atlas: pointer ? new Uint8Array(state.memory().buffer, pointer, GRAPHICS_ATLAS * GRAPHICS_ATLAS * 4) : null,
-    };
-  }
-  if (!state.drawer.draw(frame)) {
+  if (!state.drawer.draw(state.frame)) {
     // Kept for so long that its shapes are gone: made again.
     state.frame = null;
     queueMicrotask(() => canvas.__again?.());
@@ -3198,7 +3615,7 @@ function drawOne(canvas, exports, memory, ask) {
     canvas.__room = `${width} ${height}`;
     if (width === 0) return;
   }
-  exports.destrier_graphics_known(canvas.__drawing?.frame ? canvas.__shown : 0);
+  exports.destrier_graphics_known(canvas.__drawing?.frame ? canvas.__shown : 0, window.devicePixelRatio || 1);
   const [count, tall] = ask(`draw ${id} ${width} ${height}`).split(" ").map(Number);
   if (fitted !== null) {
     canvas.__fitted = [width, tall > 0 ? tall : height];
@@ -3211,12 +3628,9 @@ function drawOne(canvas, exports, memory, ask) {
   if (!(count >= 0)) return;
   canvas.__shown = exports.destrier_graphics_drawn();
   const frame = readFrame(exports, memory, count, true);
-  if (frame.atlasRows > 0) {
-    for (const other of drawings) {
-      const state = other.__drawing;
-      if (other !== canvas && state && state.drawer && !state.full) {
-        state.drawer.upload(frame.atlasTop, frame.atlasRows, frame.atlas);
-      }
+  for (const other of frame.atlas.changed.length > 0 ? drawings : []) {
+    if (other !== canvas && other.__drawing?.drawer) {
+      frame.atlas.changed.forEach(other.__drawing.drawer.upload);
     }
   }
   if (!canvas.__drawing) startDrawing(canvas, memory, exports);
@@ -3317,7 +3731,7 @@ function watchGamepads(send, redraw) {
 async function runApp(program, memory, root, settings) {
   const { instance } = program;
   const exports = instance.exports;
-  const [title, , , frames, , artWidth, artHeight, , red, green, blue, , pads] = settings.split("\n");
+  const [title, , , frames, , artWidth, artHeight, , red, green, blue, , pads, most, timed] = settings.split("\n");
   // A canvas of fixed size (pixel art), or none.
   const art = Number(artWidth) > 0 && Number(artHeight) > 0
     ? { width: Number(artWidth), height: Number(artHeight), border: [Number(red), Number(green), Number(blue)] }
@@ -3352,7 +3766,14 @@ async function runApp(program, memory, root, settings) {
     const box = canvas.getBoundingClientRect();
     const width = box.width || canvas.clientWidth || 1;
     const height = box.height || canvas.clientHeight || 1;
-    const [pixelWidth, pixelHeight] = canvasPixels(canvas);
+    let [pixelWidth, pixelHeight] = canvasPixels(canvas);
+    // Fewer than the device has, for an app that limits them: the browser
+    // then stretches the canvas.
+    if (!art && Number(most) > 0) {
+      const share = Math.min(1, (Number(most) * width) / pixelWidth);
+      pixelWidth = Math.max(1, Math.ceil(pixelWidth * share));
+      pixelHeight = Math.max(1, Math.ceil(pixelHeight * share));
+    }
     if (pixelWidth === size.pixelWidth && pixelHeight === size.pixelHeight &&
       width === size.width && height === size.height) return false;
     size = { width, height, pixelWidth, pixelHeight };
@@ -3361,7 +3782,7 @@ async function runApp(program, memory, root, settings) {
     drawer.resize(pixelWidth, pixelHeight);
     // Before the "start" or "resize" event: an app's canvas of fixed size
     // is placed in these device pixels.
-    exports.destrier_graphics_set_pixels?.(pixelWidth, pixelHeight);
+    exports.destrier_graphics_set_pixels(pixelWidth, pixelHeight);
     return true;
   };
   const resized = () => {
@@ -3376,10 +3797,13 @@ async function runApp(program, memory, root, settings) {
 
   let stopped = false;
   let pending = false;
+  // For `App.frame_times`: how long the program worked since the last frame.
+  let worked = 0;
   // The files of the next "share" request.
   let sharing = [];
   const send = (event) => {
     if (stopped) return;
+    const began = timed === "1" ? performance.now() : 0;
     const data = encoder.encode(event);
     const pointer = exports.destrier_page_buffer(data.length);
     new Uint8Array(memory().buffer, pointer, data.length).set(data);
@@ -3393,7 +3817,9 @@ async function runApp(program, memory, root, settings) {
       stopped = true;
       return;
     }
+    if (timed === "1") worked += performance.now() - began;
     serve();
+    // (-2: the frame is the one there is already.)
     if (segmentCount < 0) return;
     const titled = cText(memory, exports.destrier_graphics_title());
     if (titled) page.title = titled;
@@ -3634,9 +4060,15 @@ async function runApp(program, memory, root, settings) {
     }
   };
   const show = () => {
+    const began = timed === "1" ? performance.now() : 0;
     if (pending !== false && !stopped) {
       draw(pending);
       pending = false;
+    }
+    if (timed === "1" && !stopped) {
+      const now = performance.now();
+      exports.destrier_graphics_timed(now, worked + now - began);
+      worked = 0;
     }
   };
 

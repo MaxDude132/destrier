@@ -189,12 +189,54 @@ enum {
 // The shadow map's side, in texels.
 #define GRAPHICS_SHADOW_MAP 2048
 
-// The atlas: one RGBA texture holding every image drawn.
+// The atlas: an RGBA texture of a few layers holding every image drawn, each
+// layer this many pixels on each side. A layer is made when the images of a
+// frame do not fit in those there are.
 #define GRAPHICS_ATLAS 2048
+#define GRAPHICS_ATLAS_LAYERS 8
+
+// A flat parallelogram (an image, a letter, a rectangle, one with round
+// corners, an ellipse, a border), which the vertex shader makes the two
+// triangles of. Its first corner and its sides are in clip space.
+typedef struct GraphicsQuad {
+    float at[2], across[2], down[2];
+    float textured;  // how it uses the atlas, as a vertex does, or GRAPHICS_ROUND
+    float ring;      // of a round one: how thick its border is, 0 when it is filled
+    float color[4];
+    // Its corners in the atlas (left top right bottom); of a round one, half
+    // its width and height, the radius of its corners (below 0 for an
+    // ellipse), and how far around it the parallelogram goes, for its edge.
+    float about[4];
+} GraphicsQuad;
+
+#define GRAPHICS_QUAD_FLOATS 16
+_Static_assert(sizeof(GraphicsQuad) == GRAPHICS_QUAD_FLOATS * 4, "a quad is 16 floats");
+
+// `textured` for a rectangle with round corners or an ellipse, whose pixels
+// tell how far they are from its edge. Their place from its center is where
+// an image's place would be; half its size and its radius where the normal
+// is, then the thickness of its border.
+#define GRAPHICS_ROUND 5.0
+
+// The layer of the atlas an image is in goes with how it is used.
+#define GRAPHICS_LAYER 16.0
+
+// Fewer quads than this one after the other go with the frame's vertices:
+// that costs less than a draw of their own.
+#define GRAPHICS_FEW_QUADS 16
+
+// Where what a segment draws is.
+enum {
+    GRAPHICS_FROM_VERTICES = 0,  // the frame's own vertices
+    GRAPHICS_FROM_QUADS = 1,     // its quads: `copies` of them from `copy_first` on
+    GRAPHICS_FROM_SHAPES = 2,    // copies of a shape the GPU keeps
+    GRAPHICS_FROM_LOOSE = 3,     // copies of a shape of this frame alone
+    GRAPHICS_FROM_SKINS = 4,     // copies of a model's part that follows its joints
+};
 
 typedef struct GraphicsSegment {
-    uint32_t first;       // first vertex, or first corner of the shapes kept when `copies`
-    uint32_t count;       // vertices, or corners of the shape
+    uint32_t first;       // first vertex, or the first index of a shape's corners
+    uint32_t count;       // vertices, or indices of the shape
     int32_t kind;         // how it is drawn: 0 for 2D, else a 3D scene's (GRAPHICS_SOLID...)
     int32_t clear_depth;  // starts a 3D scene: its depth starts empty
     int32_t view;         // its block of uniforms
@@ -206,12 +248,17 @@ typedef struct GraphicsSegment {
     int32_t shadows;      // the scene this segment starts has shadows
     uint32_t copies;      // how many copies of a shape it draws; 0 for the frame's own vertices
     uint32_t copy_first;  // the first of them among the frame's copies
-    int32_t casts;        // its copies cast shadows
+    int32_t casts;        // its copies cast shadows; 2 for those out of view, which only do that
+    int32_t source;       // GRAPHICS_FROM_...
+    int32_t unused[3];
 } GraphicsSegment;
 
 // Ints a segment takes, as destrier.js reads them.
-#define GRAPHICS_SEGMENT_INTS 16
-_Static_assert(sizeof(GraphicsSegment) == GRAPHICS_SEGMENT_INTS * 4, "a segment is 16 ints");
+#define GRAPHICS_SEGMENT_INTS 20
+_Static_assert(sizeof(GraphicsSegment) == GRAPHICS_SEGMENT_INTS * 4, "a segment is 20 ints");
+
+// Floats for each joint of a frame's models.
+#define GRAPHICS_JOINT_FLOATS 12
 
 struct GraphicsKeptShape;
 
@@ -225,6 +272,7 @@ typedef struct GraphicsItem {
     int32_t kind;
     double distance;  // from the eye
     uint32_t index;
+    uint64_t where;   // tells where a copy is, and of what shape
 } GraphicsItem;
 
 // The most corners a round clip's outline keeps (its 36, and room for
@@ -236,6 +284,11 @@ typedef struct GraphicsFrame {
     float *vertices;
     size_t vertex_count;
     size_t vertex_capacity;
+    // Those of 2D, and the first one in no segment yet.
+    GraphicsQuad *quads;
+    size_t quad_count;
+    size_t quad_capacity;
+    size_t quad_waiting;
     // The 3D scene being encoded: its solids, and room to put their
     // vertices in order.
     GraphicsItem *items;
@@ -252,6 +305,23 @@ typedef struct GraphicsFrame {
     float *copies;
     size_t copy_count;
     size_t copy_capacity;
+    // The shapes of this frame alone: GRAPHICS_CORNER_FLOATS for each corner,
+    // and three indices of corners for each triangle.
+    float *loose;
+    size_t loose_count;
+    size_t loose_capacity;
+    uint32_t *loose_indices;
+    size_t loose_index_count;
+    size_t loose_index_capacity;
+    // Where the joints of its models take what follows them:
+    // GRAPHICS_JOINT_FLOATS each, three rows of a matrix.
+    float *joints;
+    size_t joint_count;
+    size_t joint_capacity;
+    // How many of its scenes have shadows, and what tells their shadow map
+    // from another's: where the light is and what casts them.
+    int32_t shadowed;
+    uint64_t shadow_map;
     GraphicsSegment *segments;
     size_t segment_count;
     size_t segment_capacity;
@@ -285,6 +355,7 @@ typedef struct GraphicsCamera {
     double view_projection[16];  // by columns
     double from_eye[16];         // the same, for places seen from the eye
     double side[3], upward[3];   // the eye's right and up, in the world
+    double focal;                // how many logical pixels a metre takes, a metre away
 } GraphicsCamera;
 
 // An image packed into the atlas, known by its bytes (the same object, of
@@ -296,19 +367,28 @@ typedef struct GraphicsImage {
     uint64_t sample;
     uint64_t swapped;             // a hash of the colors swapped in it; 0 for none
     int32_t x, y, width, height;  // in the atlas; width 0 when it cannot be read
+    int32_t layer;                // of the atlas
     bool clear;                   // some of its pixels are see-through
     int32_t below;  // how far under it in the atlas its normal map is, as large; 0 for none
 } GraphicsImage;
 
 static struct {
-    unsigned char *pixels;  // GRAPHICS_ATLAS squared, RGBA
+    struct {
+        unsigned char *pixels;                    // GRAPHICS_ATLAS squared, RGBA
+        int32_t shelf_x, shelf_y, shelf_height;  // where the next image goes
+        int32_t dirty_top, dirty_bottom;          // rows changed since the GPU's copy
+    } layers[GRAPHICS_ATLAS_LAYERS];
+    int32_t layer_count;
     GraphicsImage *images;
     size_t count;
     size_t capacity;
-    int32_t shelf_x, shelf_y, shelf_height;  // where the next image goes
-    int32_t dirty_top, dirty_bottom;          // rows changed since the GPU's copy
-    int32_t generation;                       // bumped when the atlas starts over
-} graphics_atlas = {.dirty_top = GRAPHICS_ATLAS, .dirty_bottom = 0};
+    int32_t generation;  // bumped when the atlas starts over
+    uint32_t frame;      // counts the frames encoded
+    uint32_t cleared;    // the one it last started over in, for want of room; 0 for none
+} graphics_atlas;
+
+// Device pixels for each logical pixel of what is drawn on, as far as known.
+static double graphics_density = 1.0;
 
 // The images of the frame being encoded (a `List<Bytes>`), or NULL.
 static List *graphics_images_list = NULL;
@@ -329,6 +409,13 @@ static void graphics_frame_reset(GraphicsFrame *frame) {
     frame->pending_count = 0;
     frame->item_count = 0;
     frame->copy_count = 0;
+    frame->quad_count = 0;
+    frame->quad_waiting = 0;
+    frame->loose_count = 0;
+    frame->loose_index_count = 0;
+    frame->joint_count = 0;
+    frame->shadowed = 0;
+    frame->shadow_map = 0;
 }
 
 // A new block of uniforms, cleared; gives its index.
@@ -343,7 +430,10 @@ static int32_t graphics_view(GraphicsFrame *frame) {
     return (int32_t)frame->view_count++;
 }
 
+static void graphics_quads_done(GraphicsFrame *frame);
+
 static void graphics_segment(GraphicsFrame *frame, int32_t kind, int clear_depth, int32_t view) {
+    graphics_quads_done(frame);
     if (!clear_depth && frame->segment_count > 0) {
         GraphicsSegment *last = &frame->segments[frame->segment_count - 1];
         if (last->kind == kind && last->view == view && last->copies == 0) {
@@ -534,6 +624,9 @@ static int graphics_clip_level(const GraphicsVertex *in, int count, GraphicsVert
 // left out, the rest are cut and fanned into triangles again.
 static void graphics_vertex(GraphicsFrame *frame, const GraphicsVertex *vertex) {
     bool flat = frame->segment_count == 0 || frame->segments[frame->segment_count - 1].kind == 0;
+    if (flat && frame->quad_waiting < frame->quad_count) {
+        graphics_quads_done(frame);
+    }
     if (frame->clip_depth == 0 || !flat) {
         graphics_vertex_out(frame, vertex);
         return;
@@ -590,6 +683,118 @@ static void graphics_vertex(GraphicsFrame *frame, const GraphicsVertex *vertex) 
         graphics_vertex_out(frame, &two[corner]);
         graphics_vertex_out(frame, &two[corner + 1]);
     }
+}
+
+// The vertices of `quad`: those of its two triangles, as the vertex shader
+// makes them.
+static void graphics_quad_vertices(const GraphicsQuad *quad, GraphicsVertex out[6]) {
+    static const double corners[6][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 0}, {1, 1}, {0, 1}};
+    bool round = quad->textured == (float)GRAPHICS_ROUND;
+    for (int index = 0; index < 6; index++) {
+        double x = corners[index][0], y = corners[index][1];
+        GraphicsVertex *vertex = &out[index];
+        *vertex = (GraphicsVertex){
+            .clip = {quad->at[0] + quad->across[0] * x + quad->down[0] * y,
+                     quad->at[1] + quad->across[1] * x + quad->down[1] * y, 0.0, 1.0},
+            .color = {quad->color[0], quad->color[1], quad->color[2], quad->color[3]},
+            .u = quad->about[0] + (quad->about[2] - quad->about[0]) * x,
+            .v = quad->about[1] + (quad->about[3] - quad->about[1]) * y,
+            .textured = quad->textured,
+            .emissive = 1.0,
+        };
+        if (round) {
+            vertex->u = (2.0 * x - 1.0) * (quad->about[0] + quad->about[3]);
+            vertex->v = (2.0 * y - 1.0) * (quad->about[1] + quad->about[3]);
+            for (int axis = 0; axis < 3; axis++) {
+                vertex->normal[axis] = quad->about[axis];
+            }
+            vertex->specular = quad->ring;
+        }
+    }
+}
+
+// The quads since the last segment get theirs, or, when they are few, become
+// vertices.
+static void graphics_quads_done(GraphicsFrame *frame) {
+    size_t first = frame->quad_waiting, count = frame->quad_count - first;
+    if (count == 0) {
+        return;
+    }
+    frame->quad_waiting = frame->quad_count;
+    GraphicsSegment *last = &frame->segments[frame->segment_count - 1];
+    if (count < GRAPHICS_FEW_QUADS) {
+        for (size_t index = first; index < first + count; index++) {
+            GraphicsVertex corners[6];
+            graphics_quad_vertices(&frame->quads[index], corners);
+            for (int corner = 0; corner < 6; corner++) {
+                graphics_vertex_out(frame, &corners[corner]);
+            }
+        }
+        frame->quad_count = frame->quad_waiting = first;
+        return;
+    }
+    // After the vertices there are; what comes next goes in a segment of
+    // vertices again.
+    int32_t view = last->view;
+    if (frame->segment_count + 2 > frame->segment_capacity) {
+        frame->segment_capacity = (frame->segment_count + 2) * 2;
+        frame->segments = realloc(frame->segments, frame->segment_capacity * sizeof *frame->segments);
+    }
+    frame->segments[frame->segment_count++] = (GraphicsSegment){
+        .count = 6,
+        .kind = 0,
+        .view = view,
+        .copies = (uint32_t)count,
+        .copy_first = (uint32_t)first,
+        .source = GRAPHICS_FROM_QUADS,
+    };
+    frame->segments[frame->segment_count++] = (GraphicsSegment){
+        .first = (uint32_t)frame->vertex_count, .kind = 0, .view = view};
+}
+
+// Adds a quad to the frame's 2D, unless none of it shows. One that a clip
+// cuts goes as triangles.
+static void graphics_quad(GraphicsFrame *frame, const GraphicsQuad *quad) {
+    double low[2], high[2];
+    for (int axis = 0; axis < 2; axis++) {
+        double a = quad->at[axis], b = quad->across[axis], c = quad->down[axis];
+        low[axis] = a + fmin(b, 0.0) + fmin(c, 0.0);
+        high[axis] = a + fmax(b, 0.0) + fmax(c, 0.0);
+        if (!(high[axis] >= -1.0 && low[axis] <= 1.0)) {
+            return;
+        }
+    }
+    if (frame->clip_depth > 0) {
+        int depth = (frame->clip_depth < 32 ? frame->clip_depth : 32) - 1;
+        const double *box = frame->clips[depth];
+        bool inside = true;
+        for (int axis = 0; axis < 2; axis++) {
+            if (high[axis] < box[axis] || low[axis] > box[axis + 2]) {
+                return;
+            }
+            inside = inside && low[axis] >= box[axis] && high[axis] <= box[axis + 2];
+        }
+        int32_t sides = frame->clip_counts[depth];
+        for (int corner = 0; corner < 4 && inside && sides > 0; corner++) {
+            double x = corner & 1, y = corner >> 1;
+            double point[2] = {quad->at[0] + quad->across[0] * x + quad->down[0] * y,
+                               quad->at[1] + quad->across[1] * x + quad->down[1] * y};
+            inside = graphics_inside_shape(frame->clip_shapes[depth], sides, point);
+        }
+        if (!inside) {
+            GraphicsVertex corners[6];
+            graphics_quad_vertices(quad, corners);
+            for (int corner = 0; corner < 6; corner++) {
+                graphics_vertex(frame, &corners[corner]);
+            }
+            return;
+        }
+    }
+    if (frame->quad_count == frame->quad_capacity) {
+        frame->quad_capacity = frame->quad_capacity == 0 ? 256 : frame->quad_capacity * 2;
+        frame->quads = realloc(frame->quads, frame->quad_capacity * sizeof *frame->quads);
+    }
+    frame->quads[frame->quad_count++] = *quad;
 }
 
 static double *graphics_rounded(const double *box, double radius, int64_t *count);
@@ -718,53 +923,102 @@ static void graphics_atlas_clear(void) {
         destrier_release((void *)graphics_atlas.images[index].bytes);
     }
     graphics_atlas.count = 0;
-    graphics_atlas.shelf_x = graphics_atlas.shelf_y = graphics_atlas.shelf_height = 0;
+    for (int32_t layer = 0; layer < graphics_atlas.layer_count; layer++) {
+        graphics_atlas.layers[layer].shelf_x = 0;
+        graphics_atlas.layers[layer].shelf_y = 0;
+        graphics_atlas.layers[layer].shelf_height = 0;
+    }
     graphics_atlas.generation++;
 }
 
-// Room for an image of `width` by `height` (and a pixel around it, so that
-// smoothing never reads a neighbour), on shelves from the top.
-static bool graphics_atlas_place(int32_t width, int32_t height, int32_t *x, int32_t *y) {
-    int32_t padded_width = width + 2, padded_height = height + 2;
-    if (padded_width > GRAPHICS_ATLAS || padded_height > GRAPHICS_ATLAS) {
+// How many rows of `layer` hold images.
+static int32_t graphics_atlas_rows(int32_t layer) {
+    return graphics_atlas.layers[layer].shelf_y + graphics_atlas.layers[layer].shelf_height;
+}
+
+// Room for `width` by `height` pixels on the shelves of `layer`, from its
+// top.
+static bool graphics_atlas_shelf(int32_t layer, int32_t width, int32_t height, int32_t *x,
+                                 int32_t *y) {
+    int32_t left = graphics_atlas.layers[layer].shelf_x;
+    int32_t top = graphics_atlas.layers[layer].shelf_y;
+    int32_t tall = graphics_atlas.layers[layer].shelf_height;
+    if (left + width > GRAPHICS_ATLAS) {
+        top += tall;
+        left = 0;
+        tall = 0;
+    }
+    if (top + height > GRAPHICS_ATLAS) {
         return false;
     }
-    if (graphics_atlas.shelf_x + padded_width > GRAPHICS_ATLAS) {
-        graphics_atlas.shelf_y += graphics_atlas.shelf_height;
-        graphics_atlas.shelf_x = 0;
-        graphics_atlas.shelf_height = 0;
-    }
-    if (graphics_atlas.shelf_y + padded_height > GRAPHICS_ATLAS) {
-        return false;
-    }
-    *x = graphics_atlas.shelf_x + 1;
-    *y = graphics_atlas.shelf_y + 1;
-    graphics_atlas.shelf_x += padded_width;
-    if (padded_height > graphics_atlas.shelf_height) {
-        graphics_atlas.shelf_height = padded_height;
-    }
+    *x = left;
+    *y = top;
+    graphics_atlas.layers[layer].shelf_x = left + width;
+    graphics_atlas.layers[layer].shelf_y = top;
+    graphics_atlas.layers[layer].shelf_height = height > tall ? height : tall;
     return true;
 }
 
-// Copies decoded pixels into the atlas at (x, y), repeating the edges into
-// the pixel around them.
+// The atlas is told to start over at most once in this many frames: when it
+// is full again sooner, what is drawn now does not fit, and it gets another
+// layer.
+#define GRAPHICS_ATLAS_FRAMES 16
+
+// Room for an image of `width` by `height` (and a pixel around it, so that
+// smoothing never reads a neighbour). When there is none, the atlas starts
+// over (what the frame draws is placed again as it comes: see
+// `graphics_encode`) or gets another layer. False for one bigger than a
+// layer.
+static bool graphics_atlas_place(int32_t width, int32_t height, int32_t *x, int32_t *y,
+                                 int32_t *layer) {
+    int32_t across = width + 2, down = height + 2;
+    if (across > GRAPHICS_ATLAS || down > GRAPHICS_ATLAS) {
+        return false;
+    }
+    int32_t found = 0;
+    while (found < graphics_atlas.layer_count &&
+           !graphics_atlas_shelf(found, across, down, x, y)) {
+        found++;
+    }
+    if (found == graphics_atlas.layer_count) {
+        bool again = graphics_atlas.cleared != 0 &&
+                     graphics_atlas.frame - graphics_atlas.cleared < GRAPHICS_ATLAS_FRAMES;
+        if (found == 0 || (again && found < GRAPHICS_ATLAS_LAYERS)) {
+            graphics_atlas.layers[found].pixels =
+                calloc((size_t)GRAPHICS_ATLAS * GRAPHICS_ATLAS, 4);
+            graphics_atlas.layers[found].dirty_top = GRAPHICS_ATLAS;
+            graphics_atlas.layer_count++;
+        } else {
+            graphics_atlas_clear();
+            graphics_atlas.cleared = graphics_atlas.frame;
+            found = 0;
+        }
+        graphics_atlas_shelf(found, across, down, x, y);
+    }
+    *x += 1;
+    *y += 1;
+    *layer = found;
+    return true;
+}
+
+// Copies decoded pixels into the atlas at (x, y) of `layer`, repeating the
+// edges into the pixel around them.
 static void graphics_atlas_copy(const unsigned char *pixels, int32_t width, int32_t height,
-                                int32_t x, int32_t y) {
-    unsigned char *atlas = graphics_atlas.pixels;
+                                int32_t x, int32_t y, int32_t layer) {
+    unsigned char *atlas = graphics_atlas.layers[layer].pixels;
     for (int32_t row = -1; row <= height; row++) {
         int32_t from_row = row < 0 ? 0 : row >= height ? height - 1 : row;
-        for (int32_t column = -1; column <= width; column++) {
-            int32_t from_column = column < 0 ? 0 : column >= width ? width - 1 : column;
-            const unsigned char *from = pixels + ((size_t)from_row * width + from_column) * 4;
-            unsigned char *to = atlas + ((size_t)(y + row) * GRAPHICS_ATLAS + (x + column)) * 4;
-            memcpy(to, from, 4);
-        }
+        const unsigned char *from = pixels + (size_t)from_row * width * 4;
+        unsigned char *to = atlas + ((size_t)(y + row) * GRAPHICS_ATLAS + x) * 4;
+        memcpy(to - 4, from, 4);
+        memcpy(to, from, (size_t)width * 4);
+        memcpy(to + (size_t)width * 4, from + ((size_t)width - 1) * 4, 4);
     }
-    if (y - 1 < graphics_atlas.dirty_top) {
-        graphics_atlas.dirty_top = y - 1;
+    if (y - 1 < graphics_atlas.layers[layer].dirty_top) {
+        graphics_atlas.layers[layer].dirty_top = y - 1;
     }
-    if (y + height + 1 > graphics_atlas.dirty_bottom) {
-        graphics_atlas.dirty_bottom = y + height + 1;
+    if (y + height + 1 > graphics_atlas.layers[layer].dirty_bottom) {
+        graphics_atlas.layers[layer].dirty_bottom = y + height + 1;
     }
 }
 
@@ -817,9 +1071,6 @@ static const GraphicsImage *graphics_atlas_image_swapped(const String *bytes, co
             return image;
         }
     }
-    if (graphics_atlas.pixels == NULL) {
-        graphics_atlas.pixels = calloc((size_t)GRAPHICS_ATLAS * GRAPHICS_ATLAS, 4);
-    }
     int width = 0, height = 0, channels = 0;
     unsigned char *pixels = NULL;
     if (bytes->length > 0 && bytes->length < INT32_MAX) {
@@ -841,20 +1092,14 @@ static const GraphicsImage *graphics_atlas_image_swapped(const String *bytes, co
             }
         }
     }
-    int32_t x = 0, y = 0;
-    bool placed = pixels != NULL && graphics_atlas_place(width, height, &x, &y);
-    if (pixels != NULL && !placed) {
-        // Full: start over (the images of this frame are placed again as
-        // they come), unless the image is bigger than the atlas.
-        graphics_atlas_clear();
-        placed = graphics_atlas_place(width, height, &x, &y);
-    }
+    int32_t x = 0, y = 0, layer = 0;
+    bool placed = pixels != NULL && graphics_atlas_place(width, height, &x, &y, &layer);
     bool clear = false;
     for (size_t at = 3; placed && !clear && at < (size_t)width * height * 4; at += 4) {
         clear = pixels[at] < 255;
     }
     if (placed) {
-        graphics_atlas_copy(pixels, width, height, x, y);
+        graphics_atlas_copy(pixels, width, height, x, y, layer);
     } else if (pixels != NULL) {
         fprintf(stderr, "graphics: an image of %d by %d pixels is bigger than the atlas (%d)\n",
                 width, height, GRAPHICS_ATLAS);
@@ -878,6 +1123,7 @@ static const GraphicsImage *graphics_atlas_image_swapped(const String *bytes, co
         .y = y,
         .width = placed ? width : 0,
         .height = placed ? height : 0,
+        .layer = layer,
         .clear = clear,
     };
     return image;
@@ -972,18 +1218,12 @@ static const GraphicsImage *graphics_atlas_bumped(const String *bytes, const Str
     }
     stbi_image_free(from[0]);
     stbi_image_free(from[1]);
-    if (graphics_atlas.pixels == NULL) {
-        graphics_atlas.pixels = calloc((size_t)GRAPHICS_ATLAS * GRAPHICS_ATLAS, 4);
+    int32_t x = 0, y = 0, layer = 0;
+    if (!graphics_atlas_place(width, rows, &x, &y, &layer)) {
+        free(pixels);
+        return &nothing;
     }
-    int32_t x = 0, y = 0;
-    if (!graphics_atlas_place(width, rows, &x, &y)) {
-        graphics_atlas_clear();
-        if (!graphics_atlas_place(width, rows, &x, &y)) {
-            free(pixels);
-            return &nothing;
-        }
-    }
-    graphics_atlas_copy(pixels, width, rows, x, y);
+    graphics_atlas_copy(pixels, width, rows, x, y, layer);
     free(pixels);
     if (graphics_atlas.count == graphics_atlas.capacity) {
         graphics_atlas.capacity = graphics_atlas.capacity == 0 ? 16 : graphics_atlas.capacity * 2;
@@ -1001,6 +1241,7 @@ static const GraphicsImage *graphics_atlas_bumped(const String *bytes, const Str
         .y = y,
         .width = width,
         .height = height,
+        .layer = layer,
         .clear = clear,
         .below = below,
     };
@@ -1046,6 +1287,35 @@ static const GraphicsImage *graphics_material_image(double number) {
 
 // ----- 2D --------------------------------------------------------------------------
 
+// Room for `count` more vertices in the last segment, counted in; the first.
+static float *graphics_vertices_for(GraphicsFrame *frame, size_t count) {
+    if (frame->vertex_count + count > frame->vertex_capacity) {
+        size_t capacity = frame->vertex_capacity == 0 ? 1024 : frame->vertex_capacity;
+        while (capacity < frame->vertex_count + count) {
+            capacity *= 2;
+        }
+        frame->vertex_capacity = capacity;
+        frame->vertices =
+            realloc(frame->vertices, capacity * GRAPHICS_VERTEX_FLOATS * sizeof(float));
+    }
+    if (frame->picking) {
+        if (frame->vertex_count + count > frame->pick_capacity) {
+            frame->pick_capacity = frame->vertex_capacity;
+            frame->picks = realloc(frame->picks, frame->pick_capacity * sizeof *frame->picks);
+        }
+        for (size_t index = 0; index < count; index++) {
+            frame->picks[frame->vertex_count + index] = frame->pick;
+        }
+    }
+    float *out = frame->vertices + frame->vertex_count * GRAPHICS_VERTEX_FLOATS;
+    frame->vertex_count += count;
+    frame->segments[frame->segment_count - 1].count += (uint32_t)count;
+    return out;
+}
+
+// The app draws on a canvas of fixed size (pixel art).
+static bool graphics_canvas_on(void);
+
 // A point of a 2D item, through its transform, into clip space; with `u` and
 // `v` in the atlas when `textured`.
 static void graphics_point_2d(GraphicsFrame *frame, const double *transform, double x, double y,
@@ -1067,9 +1337,94 @@ static void graphics_point_2d(GraphicsFrame *frame, const double *transform, dou
 static void graphics_triangle_2d(GraphicsFrame *frame, const double *transform, const double *a,
                                  const double *b, const double *c, const double color[4],
                                  double width, double height) {
+    if (frame->clip_depth == 0 && frame->quad_waiting == frame->quad_count) {
+        // Nothing cuts it: straight to the frame's vertices.
+        const double *corners[3] = {a, b, c};
+        float *out = graphics_vertices_for(frame, 3);
+        memset(out, 0, 3 * GRAPHICS_VERTEX_FLOATS * sizeof *out);
+        for (int corner = 0; corner < 3; corner++, out += GRAPHICS_VERTEX_FLOATS) {
+            double x = corners[corner][0], y = corners[corner][1];
+            out[0] = (float)((transform[0] * x + transform[2] * y + transform[4]) / width * 2.0 -
+                             1.0);
+            out[1] = (float)(1.0 - (transform[1] * x + transform[3] * y + transform[5]) / height *
+                                       2.0);
+            out[3] = 1.0f;
+            for (int channel = 0; channel < 4; channel++) {
+                out[4 + channel] = (float)color[channel];
+            }
+            out[11] = 1.0f;
+        }
+        return;
+    }
     graphics_point_2d(frame, transform, a[0], a[1], color, width, height, 0, 0, 0);
     graphics_point_2d(frame, transform, b[0], b[1], color, width, height, 0, 0, 0);
     graphics_point_2d(frame, transform, c[0], c[1], color, width, height, 0, 0, 0);
+}
+
+// The box x y w h of a 2D item, through its transform, `leaning` to the right
+// (its top moved by this much of its height): `about`, `textured` and `ring`
+// as in a GraphicsQuad.
+static void graphics_box_2d(GraphicsFrame *frame, const double *transform, const double box[4],
+                            double leaning, const double color[4], double textured,
+                            const double about[4], double ring, double width, double height) {
+    double sx = 2.0 / width, sy = -2.0 / height;
+    double x = box[0] + leaning * box[3], y = box[1], lean = -leaning * box[3];
+    GraphicsQuad quad = {
+        .at = {(float)((transform[0] * x + transform[2] * y + transform[4]) * sx - 1.0),
+               (float)((transform[1] * x + transform[3] * y + transform[5]) * sy + 1.0)},
+        .across = {(float)(transform[0] * box[2] * sx), (float)(transform[1] * box[2] * sy)},
+        .down = {(float)((transform[0] * lean + transform[2] * box[3]) * sx),
+                 (float)((transform[1] * lean + transform[3] * box[3]) * sy)},
+        .textured = (float)textured,
+        .ring = (float)ring,
+        .color = {(float)color[0], (float)color[1], (float)color[2], (float)color[3]},
+        .about = {(float)about[0], (float)about[1], (float)about[2], (float)about[3]},
+    };
+    graphics_quad(frame, &quad);
+}
+
+// How many times larger a 2D item's transform draws it, or 0 when it does
+// not turn and scale every way alike.
+static double graphics_even_scale(const double *transform) {
+    double a = transform[0], b = transform[1], c = transform[2], d = transform[3];
+    double across = sqrt(a * a + b * b), down = sqrt(c * c + d * d);
+    if (across <= 0.0 || fabs(across - down) > 0.01 * across ||
+        fabs(a * c + b * d) > 0.01 * across * down) {
+        return 0.0;
+    }
+    return across;
+}
+
+// The rectangle `box` with corners of `radius` (below 0 for the ellipse in
+// it), filled or, with a `ring`, its border: its pixels tell how far they are
+// from its edge. False when it must be cut into triangles: in pixel art,
+// whose edges are not smoothed, and under a transform that is not even.
+static bool graphics_round(GraphicsFrame *frame, const double *transform, const double box[4],
+                           double radius, const double color[4], double ring, double width,
+                           double height) {
+    double scale = graphics_even_scale(transform);
+    if (graphics_canvas_on() || scale == 0.0 || !(box[2] > 0.0) || !(box[3] > 0.0)) {
+        return false;
+    }
+    double least = fmin(box[2], box[3]) / 2.0;
+    if (radius < 0.0 && box[2] != box[3]) {
+        // How far a place is from an ellipse is not exact away from it.
+        if (least * scale < 2.0 || ring > 0.15 * least) {
+            return false;
+        }
+    } else {
+        radius = radius < 0.0 ? least : fmin(radius, least);
+    }
+    if (color[3] <= 0.0) {
+        return true;
+    }
+    double around = ring / 2.0 + 1.0 / scale;
+    const double outer[4] = {box[0] - around, box[1] - around, box[2] + 2.0 * around,
+                             box[3] + 2.0 * around};
+    const double about[4] = {box[2] / 2.0, box[3] / 2.0, radius, around};
+    graphics_box_2d(frame, transform, outer, 0.0, color, GRAPHICS_ROUND, about, ring, width,
+                    height);
+    return true;
 }
 
 // Twice the signed area of the triangle a b c (its sign tells which way it
@@ -1098,6 +1453,30 @@ static void graphics_polygon_fill(GraphicsFrame *frame, const double *transform,
         area += points[2 * index] * points[2 * next + 1] - points[2 * next] * points[2 * index + 1];
     }
     double sign = area >= 0.0 ? 1.0 : -1.0;
+    // A convex one, as most are, is a fan: its corners all turn the same way,
+    // and going around it goes left once and right once.
+    bool convex = true;
+    int changes = 0;
+    double way = 0.0, first_way = 0.0;
+    for (int64_t index = 0; index < count && convex; index++) {
+        const double *a = points + 2 * index, *b = points + 2 * ((index + 1) % count);
+        const double *c = points + 2 * ((index + 2) % count);
+        convex = sign * graphics_turn(a, b, c) >= 0;
+        double across = b[0] - a[0];
+        if (across != 0.0) {
+            changes += way != 0.0 && (across > 0.0) != (way > 0.0);
+            first_way = first_way == 0.0 ? across : first_way;
+            way = across;
+        }
+    }
+    changes += way != 0.0 && (first_way > 0.0) != (way > 0.0);
+    if (convex && changes <= 2) {
+        for (int64_t index = 1; index + 1 < count; index++) {
+            graphics_triangle_2d(frame, transform, points, points + 2 * index,
+                                 points + 2 * (index + 1), color, width, height);
+        }
+        return;
+    }
     int64_t *left = malloc((size_t)count * sizeof *left);
     for (int64_t index = 0; index < count; index++) {
         left[index] = index;
@@ -1141,59 +1520,149 @@ static void graphics_polygon_fill(GraphicsFrame *frame, const double *transform,
     free(left);
 }
 
-// A disc of `radius` at (x, y), for the joins of lines.
-static void graphics_dot(GraphicsFrame *frame, const double *transform, double x, double y,
-                         double radius, const double color[4], double width, double height) {
-    enum { SIDES = 12 };
-    double center[2] = {x, y};
-    for (int side = 0; side < SIDES; side++) {
-        double first = 2.0 * 3.14159265358979323846 * side / SIDES;
-        double second = 2.0 * 3.14159265358979323846 * (side + 1) / SIDES;
-        double a[2] = {x + radius * cos(first), y + radius * sin(first)};
-        double b[2] = {x + radius * cos(second), y + radius * sin(second)};
-        graphics_triangle_2d(frame, transform, center, a, b, color, width, height);
+// A piece of a disc of `radius` at (x, y): from the way `from` (a unit
+// vector), `turn` radians around it.
+static void graphics_wedge(GraphicsFrame *frame, const double *transform, double x, double y,
+                           double radius, const double from[2], double turn,
+                           const double color[4], double width, double height) {
+    // Sides short enough to look round: at most a quarter of a pixel inside.
+    double scale = sqrt(fabs(transform[0] * transform[3] - transform[1] * transform[2]));
+    double pixels = fmax(radius * scale, 0.5);
+    double step = pixels > 0.5 ? 2.0 * acos(1.0 - 0.25 / pixels) : 1.6;
+    int sides = (int)ceil(fabs(turn) / fmin(step, 0.8));
+    sides = sides < 1 ? 1 : sides > 128 ? 128 : sides;
+    const double center[2] = {x, y};
+    double before[2] = {x + radius * from[0], y + radius * from[1]};
+    for (int side = 1; side <= sides; side++) {
+        double angle = turn * side / sides, across = cos(angle), up = sin(angle);
+        double now[2] = {x + radius * (from[0] * across - from[1] * up),
+                         y + radius * (from[0] * up + from[1] * across)};
+        graphics_triangle_2d(frame, transform, center, before, now, color, width, height);
+        memcpy(before, now, sizeof before);
     }
 }
 
+// A disc of `radius` at (x, y): a dot of a dashed line.
+static void graphics_dot(GraphicsFrame *frame, const double *transform, double x, double y,
+                         double radius, const double color[4], double width, double height) {
+    static const double right[2] = {1.0, 0.0};
+    graphics_wedge(frame, transform, x, y, radius, right, 2.0 * 3.14159265358979323846, color,
+                   width, height);
+}
+
 // A line `thickness` wide through `points`, back to the first when `closed`,
-// with round joins and ends.
+// with round joins, and round ends when it is `rounded` (an open one). Where
+// it turns little, as along a curve, the sides of its two parts meet; where
+// it turns more, a wedge fills the outside of the turn.
 static void graphics_polyline(GraphicsFrame *frame, const double *transform, const double *points,
-                              int64_t count, bool closed, double thickness, const double color[4],
-                              double width, double height) {
+                              int64_t count, bool closed, bool rounded, double thickness,
+                              const double color[4], double width, double height) {
     if (count < 2 || thickness <= 0.0 || color[3] <= 0.0) {
         return;
     }
     double half = thickness / 2.0;
-    int64_t sides = closed ? count : count - 1;
+    // Each part's start, its way (a unit vector) and its length, without
+    // those of no length.
+    typedef struct {
+        double at[2], way[2], length;
+        double left[2], right[2];  // its two corners where it starts
+    } Part;
+    Part few[64];
+    Part *parts = count + 1 > 64 ? malloc((size_t)(count + 1) * sizeof *parts) : few;
+    int64_t made = 0, sides = closed ? count : count - 1;
     for (int64_t index = 0; index < sides; index++) {
-        const double *a = points + 2 * index;
-        const double *b = points + 2 * ((index + 1) % count);
-        double dx = b[0] - a[0], dy = b[1] - a[1];
-        double length = sqrt(dx * dx + dy * dy);
-        if (length == 0.0) {
-            continue;
+        const double *a = points + 2 * index, *b = points + 2 * ((index + 1) % count);
+        double across = b[0] - a[0], down = b[1] - a[1];
+        double length = sqrt(across * across + down * down);
+        if (length > 0.0) {
+            parts[made++] = (Part){
+                .at = {a[0], a[1]}, .way = {across / length, down / length}, .length = length};
         }
-        double nx = -dy / length * half, ny = dx / length * half;
-        double corners[4][2] = {
-            {a[0] + nx, a[1] + ny},
-            {b[0] + nx, b[1] + ny},
-            {b[0] - nx, b[1] - ny},
-            {a[0] - nx, a[1] - ny},
-        };
-        graphics_triangle_2d(frame, transform, corners[0], corners[1], corners[2], color, width,
-                             height);
-        graphics_triangle_2d(frame, transform, corners[0], corners[2], corners[3], color, width,
-                             height);
     }
-    // Joins: a disc at every corner (none at the ends of an open line
-    // narrower than 2 pixels, where it would show as a blob).
-    for (int64_t index = 0; index < count; index++) {
-        bool end = !closed && (index == 0 || index == count - 1);
-        if (end && thickness < 2.0) {
-            continue;
+    if (made == 0) {
+        if (rounded || closed) {
+            graphics_dot(frame, transform, points[0], points[1], half, color, width, height);
         }
-        graphics_dot(frame, transform, points[2 * index], points[2 * index + 1], half, color,
-                     width, height);
+        goto done;
+    }
+    const double *last = closed ? points : points + 2 * (count - 1);
+    // The corners where each part ends: those the next starts with, or its
+    // own when they do not meet.
+    double ended[2][2] = {{0, 0}, {0, 0}};
+    double first_ended[2][2] = {{0, 0}, {0, 0}};
+    for (int64_t index = 0; index <= made; index++) {
+        // The turn at the start of part `index` (at the end of the last one,
+        // for `made`).
+        Part *part = index < made ? &parts[index] : NULL;
+        if (index == made && closed) {
+            // Back at the first part's start, which knows how the last ends.
+            memcpy(ended, first_ended, sizeof ended);
+        } else {
+            const Part *before = index > 0 ? &parts[index - 1] : closed ? &parts[made - 1] : NULL;
+            const double *at = part != NULL ? part->at : last;
+            const double *way = part != NULL ? part->way : before->way;
+            bool meets = false;
+            double turn = 0.0;
+            if (before != NULL && part != NULL) {
+                double along = before->way[0] * way[0] + before->way[1] * way[1];
+                double cross = before->way[0] * way[1] - before->way[1] * way[0];
+                // tan(turn / 2): how much further the outside of the turn
+                // reaches, times half the thickness.
+                double reach = along > -0.999 ? fabs(cross) / (1.0 + along) * half : 1e300;
+                meets = along > 0.85 && reach < 0.5 * fmin(before->length, part->length);
+                turn = atan2(cross, along);
+                if (meets) {
+                    double share = half / (1.0 + along);
+                    double x = -(before->way[1] + way[1]) * share;
+                    double y = (before->way[0] + way[0]) * share;
+                    part->left[0] = ended[0][0] = at[0] + x;
+                    part->left[1] = ended[0][1] = at[1] + y;
+                    part->right[0] = ended[1][0] = at[0] - x;
+                    part->right[1] = ended[1][1] = at[1] - y;
+                }
+            }
+            if (!meets) {
+                if (before != NULL) {
+                    ended[0][0] = at[0] - before->way[1] * half;
+                    ended[0][1] = at[1] + before->way[0] * half;
+                    ended[1][0] = at[0] + before->way[1] * half;
+                    ended[1][1] = at[1] - before->way[0] * half;
+                }
+                if (part != NULL) {
+                    part->left[0] = at[0] - way[1] * half;
+                    part->left[1] = at[1] + way[0] * half;
+                    part->right[0] = at[0] + way[1] * half;
+                    part->right[1] = at[1] - way[0] * half;
+                }
+                if (before != NULL && part != NULL) {
+                    // The outside is on the left when it turns right.
+                    double side = turn > 0.0 ? 1.0 : -1.0;
+                    const double from[2] = {side * before->way[1], -side * before->way[0]};
+                    graphics_wedge(frame, transform, at[0], at[1], half, from, turn, color, width,
+                                   height);
+                } else if (rounded) {
+                    // An end: half a disc behind a start, or ahead of an end.
+                    double side = part != NULL ? 1.0 : -1.0;
+                    const double from[2] = {-side * way[1], side * way[0]};
+                    graphics_wedge(frame, transform, at[0], at[1], half, from,
+                                   3.14159265358979323846, color, width, height);
+                }
+            }
+            if (index == 0) {
+                memcpy(first_ended, ended, sizeof ended);
+            }
+        }
+        if (index > 0) {
+            const Part *drawn = &parts[index - 1];
+            graphics_triangle_2d(frame, transform, drawn->left, ended[0], ended[1], color, width,
+                                 height);
+            graphics_triangle_2d(frame, transform, drawn->left, ended[1], drawn->right, color,
+                                 width, height);
+        }
+    }
+done:
+    if (parts != few) {
+        free(parts);
     }
 }
 
@@ -1210,8 +1679,10 @@ static void graphics_stroke(GraphicsFrame *frame, const double *transform, const
         total += dashes[index] > 0.0 ? dashes[index] : 0.0;
     }
     if (dash_count <= 0 || total <= 0.0) {
-        graphics_polyline(frame, transform, points, count, closed, thickness, color, width,
-                          height);
+        // (No round ends for a line narrower than 2 pixels, where they would
+        // show as blobs.)
+        graphics_polyline(frame, transform, points, count, closed, !closed && thickness >= 2.0,
+                          thickness, color, width, height);
         return;
     }
     if (count < 2 || thickness <= 0.0 || color[3] <= 0.0) {
@@ -1240,11 +1711,8 @@ static void graphics_stroke(GraphicsFrame *frame, const double *transform, const
         if (made == 1) {                                                                     \
             graphics_dot(frame, transform, run[0], run[1], half, color, width, height);      \
         } else if (made > 1) {                                                               \
-            graphics_polyline(frame, transform, run, made, false, thickness, color, width,   \
-                              height);                                                       \
-            graphics_dot(frame, transform, run[0], run[1], half, color, width, height);      \
-            graphics_dot(frame, transform, run[2 * made - 2], run[2 * made - 1], half, color, \
-                         width, height);                                                     \
+            graphics_polyline(frame, transform, run, made, false, true, thickness, color,    \
+                              width, height);                                                \
         }                                                                                    \
         made = 0;                                                                            \
     } while (0)
@@ -1591,18 +2059,10 @@ static void graphics_sprite(GraphicsFrame *frame, const double *transform, const
         v0 = v1;
         v1 = kept;
     }
-    const double corners[4][4] = {
-        {x, y, u0, v0},
-        {x + w, y, u1, v0},
-        {x + w, y + h, u1, v1},
-        {x, y + h, u0, v1},
-    };
-    static const int order[6] = {0, 1, 2, 0, 2, 3};
-    for (int index = 0; index < 6; index++) {
-        const double *corner = corners[order[index]];
-        graphics_point_2d(frame, transform, corner[0], corner[1], tint, width, height, corner[2],
-                          corner[3], smooth ? 1.0 : 3.0);
-    }
+    const double box[4] = {x, y, w, h}, places[4] = {u0, v0, u1, v1};
+    graphics_box_2d(frame, transform, box, 0.0, tint,
+                    (smooth ? 1.0 : 3.0) + GRAPHICS_LAYER * image->layer, places, 0.0, width,
+                    height);
 }
 
 // ----- 3D --------------------------------------------------------------------------
@@ -1681,6 +2141,7 @@ static void graphics_camera(GraphicsCamera *camera, const double *values, const 
     }
     const double to_eye[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, -eye[0], -eye[1], -eye[2], 1};
     graphics_multiply(matrix, to_eye, camera->view_projection);
+    camera->focal = focal * within[3] / 2.0;
     memcpy(camera->side, side, sizeof side);
     memcpy(camera->upward, upward, sizeof upward);
 }
@@ -1728,8 +2189,14 @@ typedef struct GraphicsScene3 {
     int32_t view;          // its uniforms
     bool filmic;
     uint32_t first;        // its first vertex
-    bool plain;            // every solid so far is opaque, one-sided, casts and is vertices
+    bool plain;            // no solid so far must be put in another order
+    bool shadowed;         // it wants shadows
+    // The planes around what the camera sees: a b c d, a x + b y + c z + d
+    // being how far inside a place seen from the eye is.
+    double planes[6][4];
     struct GraphicsKeptShape *shape;  // the solid being encoded is a copy of it, or NULL
+    bool hidden;           // and out of view: only its shadow may show
+    uint64_t where;
     uint64_t number;       // of the scene, told from the others
 } GraphicsScene3;
 
@@ -1767,12 +2234,15 @@ static double graphics_distance(const double a[3], const double b[3]) {
 // The shapes 3D solids are copies of, known by what they are and their
 // numbers: a scene draws the same ones frame after frame. One seen in a
 // single frame may never come back (a flag waving, a wire swinging), so its
-// corners go with the frame's vertices; from the second frame on, they are
-// kept in `corners`, which the GPU has a copy of.
-typedef struct GraphicsShape {  // corners being made
+// corners go with the frame (`GraphicsFrame.loose`); from the second frame
+// on, they are kept in `corners`, which the GPU has a copy of.
+typedef struct GraphicsShape {  // being made
     float *corners;
     size_t count;
     size_t capacity;
+    uint32_t *indices;  // three of its corners for each triangle
+    size_t index_count;
+    size_t index_capacity;
 } GraphicsShape;
 
 typedef struct GraphicsKeptShape {
@@ -1780,11 +2250,17 @@ typedef struct GraphicsKeptShape {
     int64_t count;     // of its numbers
     uint64_t hash;     // of them and its kind
     double *numbers;   // NULL until it is kept
-    GraphicsShape made;  // its corners until it is kept (NULL once their frame is over)
+    int32_t sides;     // how many a round one has
+    GraphicsShape made;  // its corners until it is kept (none once their frame is over)
     size_t first;      // its first corner among the kept ones
     size_t corners;    // how many it has
+    size_t first_index, indices;  // the same for its indices
+    double center[3], reach;  // no corner is farther than this from its center
+    bool skinned;      // a model's part that follows its joints: kept among the skins
+    uint32_t loose_frame;  // the last frame it was among the loose ones of,
+    size_t loose_index;    // and its first index there
     bool kept;
-    uint32_t born, seen;  // the first and last frames it was in
+    uint32_t seen;     // the last frame it was in
     uint64_t scene;    // the last scene it was in, and its turn there
     uint32_t turn;
     struct GraphicsKeptShape *next;  // in its slot
@@ -1798,6 +2274,9 @@ static struct {
     float *corners;  // GRAPHICS_CORNER_FLOATS each, only added to within a generation
     size_t count;
     size_t capacity;
+    uint32_t *indices;  // of those corners, only added to as well
+    size_t index_count;
+    size_t index_capacity;
     int32_t generation;  // bumped when shapes no longer drawn are taken out
     uint32_t frame;      // counts the frames encoded
     uint64_t scenes;     // counts the scenes encoded
@@ -1806,13 +2285,76 @@ static struct {
     struct {
         const double *numbers;
         uint64_t scene;
+        int32_t sides;
         GraphicsKeptShape *shape;
     } memos[GRAPHICS_SHAPE_MEMOS];
 } graphics_shapes = {.generation = 1};
 
-static const float *graphics_shape_corners(const GraphicsKeptShape *shape) {
-    return shape->kept ? graphics_shapes.corners + shape->first * GRAPHICS_CORNER_FLOATS
-                       : shape->made.corners;
+// The parts of models that follow joints, kept for good:
+// GRAPHICS_SKIN_FLOATS for each corner (those of any corner, then the four
+// joints it follows, and how much of each), and their indices.
+#define GRAPHICS_SKIN_FLOATS 16
+
+static struct {
+    float *corners;
+    size_t count;
+    size_t capacity;
+    uint32_t *indices;
+    size_t index_count;
+    size_t index_capacity;
+} graphics_skins;
+
+// Room for `more` indices after the `count` there are.
+static void graphics_index_room(uint32_t **indices, size_t *capacity, size_t count, size_t more) {
+    if (count + more > *capacity) {
+        *capacity = (count + more) * 2;
+        *indices = realloc(*indices, *capacity * sizeof **indices);
+    }
+}
+
+// The same for corners of `floats` each.
+static void graphics_corner_room(float **corners, size_t *capacity, size_t count, size_t more,
+                                 size_t floats) {
+    if (count + more > *capacity) {
+        *capacity = (count + more) * 2;
+        *corners = realloc(*corners, *capacity * floats * sizeof **corners);
+    }
+}
+
+// A kept shape's corners, or those just made, and its indices, which count
+// from `*from`.
+static const float *graphics_shape_corners(const GraphicsKeptShape *shape,
+                                           const uint32_t **indices) {
+    if (shape->kept) {
+        *indices = graphics_shapes.indices + shape->first_index;
+        return graphics_shapes.corners;
+    }
+    *indices = shape->made.indices;
+    return shape->made.corners;
+}
+
+// The first index of `shape` among the frame's loose shapes, put there the
+// first time.
+static size_t graphics_shape_loose(GraphicsFrame *frame, GraphicsKeptShape *shape) {
+    if (shape->loose_frame == graphics_shapes.frame) {
+        return shape->loose_index;
+    }
+    const GraphicsShape *made = &shape->made;
+    graphics_corner_room(&frame->loose, &frame->loose_capacity, frame->loose_count, made->count,
+                         GRAPHICS_CORNER_FLOATS);
+    graphics_index_room(&frame->loose_indices, &frame->loose_index_capacity,
+                        frame->loose_index_count, made->index_count);
+    memcpy(frame->loose + frame->loose_count * GRAPHICS_CORNER_FLOATS, made->corners,
+           made->count * GRAPHICS_CORNER_FLOATS * sizeof(float));
+    uint32_t *out = frame->loose_indices + frame->loose_index_count;
+    for (size_t index = 0; index < made->index_count; index++) {
+        out[index] = made->indices[index] + (uint32_t)frame->loose_count;
+    }
+    shape->loose_frame = graphics_shapes.frame;
+    shape->loose_index = frame->loose_index_count;
+    frame->loose_count += made->count;
+    frame->loose_index_count += made->index_count;
+    return shape->loose_index;
 }
 
 // The vertices from `first` on, or the last copy placed, are an item of the
@@ -1821,8 +2363,15 @@ static void graphics_item_done(GraphicsScene3 *scene, size_t first, int32_t kind
                                const double center[3]) {
     GraphicsFrame *frame = scene->frame;
     GraphicsKeptShape *shape = scene->shape;
+    bool hidden = scene->hidden;
     scene->shape = NULL;
+    scene->hidden = false;
     if ((shape == NULL && frame->vertex_count == first) || frame->picking) {
+        return;
+    }
+    casts = casts && kind < GRAPHICS_CLEAR_SOLID;
+    if (hidden && !casts) {
+        frame->placed_count--;
         return;
     }
     if (kind != GRAPHICS_SOLID || !casts || shape != NULL) {
@@ -1842,12 +2391,16 @@ static void graphics_item_done(GraphicsScene3 *scene, size_t first, int32_t kind
         .turn = shape != NULL ? shape->turn : index,
         .first = (uint32_t)(shape != NULL ? frame->placed_count - 1 : first),
         .count = (uint32_t)(shape != NULL ? 1 : frame->vertex_count - first),
-        // Drawn in this order: what casts shadows, the other solids, then
-        // what is see-through, the farthest first.
-        .order = kind >= GRAPHICS_CLEAR_SOLID ? 4 : (casts ? 0 : 2) + (kind == GRAPHICS_SOLID_TWO_SIDED),
+        // Drawn in this order: what is out of view and only casts a shadow,
+        // what is seen and casts one, the other solids, then what is
+        // see-through, the farthest first.
+        .order = hidden                       ? -1
+                 : kind >= GRAPHICS_CLEAR_SOLID ? 4
+                                                : (casts ? 0 : 2) + (kind == GRAPHICS_SOLID_TWO_SIDED),
         .kind = kind,
         .distance = graphics_distance(center, scene->eye),
         .index = index,
+        .where = shape != NULL ? scene->where : 0,
     };
 }
 
@@ -1877,30 +2430,9 @@ static int graphics_item_order(const void *one, const void *two) {
     return a->index < b->index ? -1 : 1;
 }
 
-// Room for `count` more vertices of a 3D scene, counted in; the first.
-static float *graphics_vertices_for(GraphicsFrame *frame, size_t count) {
-    if (frame->vertex_count + count > frame->vertex_capacity) {
-        size_t capacity = frame->vertex_capacity == 0 ? 1024 : frame->vertex_capacity;
-        while (capacity < frame->vertex_count + count) {
-            capacity *= 2;
-        }
-        frame->vertex_capacity = capacity;
-        frame->vertices =
-            realloc(frame->vertices, capacity * GRAPHICS_VERTEX_FLOATS * sizeof(float));
-    }
-    if (frame->picking) {
-        if (frame->vertex_count + count > frame->pick_capacity) {
-            frame->pick_capacity = frame->vertex_capacity;
-            frame->picks = realloc(frame->picks, frame->pick_capacity * sizeof *frame->picks);
-        }
-        for (size_t index = 0; index < count; index++) {
-            frame->picks[frame->vertex_count + index] = frame->pick;
-        }
-    }
-    float *out = frame->vertices + frame->vertex_count * GRAPHICS_VERTEX_FLOATS;
-    frame->vertex_count += count;
-    frame->segments[frame->segment_count - 1].count += (uint32_t)count;
-    return out;
+static uint64_t graphics_mix(uint64_t hash, uint64_t bits) {
+    hash = (hash ^ bits) * 0x9e3779b97f4a7c15u;
+    return hash ^ (hash >> 32);
 }
 
 // The copy of a shape at `model` (which turns, moves and scales every way
@@ -1929,6 +2461,7 @@ static void graphics_copy_of(const GraphicsScene3 *scene, const double model[16]
         out[15] = image->below > 0   ? 10.0f + (float)image->below / GRAPHICS_ATLAS
                   : material->smooth ? 1.0f
                                      : 3.0f;
+        out[15] += (float)(GRAPHICS_LAYER * image->layer);
     }
     if (scene->frame->picking && material->two_sided) {
         out[15] = GRAPHICS_PICK_TWO_SIDED;
@@ -1939,10 +2472,10 @@ static void graphics_copy_of(const GraphicsScene3 *scene, const double model[16]
     out[27] = 0;
 }
 
-// Adds `count` corners to the frame's vertices, as the copy `copy` of them:
-// what the vertex shader does for the shapes the GPU keeps.
+// Adds the `count` corners that `indices` say to the frame's vertices, as the
+// copy `copy` of them: what the vertex shader does for the others.
 static void graphics_copy_vertices(GraphicsScene3 *scene, const float copy[GRAPHICS_COPY_FLOATS],
-                                   const float *corners, size_t count) {
+                                   const float *corners, const uint32_t *indices, size_t count) {
     float *out = graphics_vertices_for(scene->frame, count);
     // The copy's matrix and the camera's as one.
     double near[16] = {0};
@@ -1967,7 +2500,7 @@ static void graphics_copy_vertices(GraphicsScene3 *scene, const float copy[GRAPH
         }
     }
     for (size_t index = 0; index < count; index++) {
-        const float *from = corners + index * GRAPHICS_CORNER_FLOATS;
+        const float *from = corners + (size_t)indices[index] * GRAPHICS_CORNER_FLOATS;
         float x = from[0], y = from[1], z = from[2];
         for (int row = 0; row < 4; row++) {
             out[row] = seen[row] * x + seen[4 + row] * y + seen[8 + row] * z + seen[12 + row];
@@ -1989,15 +2522,21 @@ static void graphics_copy_vertices(GraphicsScene3 *scene, const float copy[GRAPH
     }
 }
 
-// The segment that what comes next in the scene started by `start` goes in:
-// the last one when it draws vertices as `kind`, or is empty.
+// A segment for what comes next in the scene started by `start`, drawn as
+// `kind`: the last one when it is empty, or when it draws vertices so and
+// that is what comes (`copies` false).
 static GraphicsSegment *graphics_scene_segment(GraphicsFrame *frame, const GraphicsSegment *start,
-                                               int32_t kind) {
+                                               int32_t kind, bool copies) {
     GraphicsSegment *last = &frame->segments[frame->segment_count - 1];
-    if (last->count > 0 && (last->copies > 0 || last->kind != kind)) {
-        graphics_segment(frame, kind, 0, start->view);
-        last = &frame->segments[frame->segment_count - 1];
-        last->cut = start->cut;
+    if (last->count > 0 && (copies || last->copies > 0 || last->kind != kind)) {
+        if (frame->segment_count == frame->segment_capacity) {
+            frame->segment_capacity *= 2;
+            frame->segments =
+                realloc(frame->segments, frame->segment_capacity * sizeof *frame->segments);
+        }
+        last = &frame->segments[frame->segment_count++];
+        *last = (GraphicsSegment){
+            .first = (uint32_t)frame->vertex_count, .view = start->view, .cut = start->cut};
         memcpy(last->box, start->box, sizeof start->box);
     }
     last->kind = kind;
@@ -2014,8 +2553,17 @@ static void graphics_scene_done(GraphicsScene3 *scene, bool shadows) {
     GraphicsFrame *frame = scene->frame;
     size_t segment = frame->segment_count - 1;
     uint32_t casting = frame->segments[segment].count;
+    uint64_t cast = 0;
+    // What casts is known by its shapes: not when some of it is vertices.
+    bool known = !scene->plain || casting == 0;
     if (!scene->plain) {
-        qsort(frame->items, frame->item_count, sizeof *frame->items, graphics_item_order);
+        bool ordered = true;
+        for (size_t index = 1; index < frame->item_count && ordered; index++) {
+            ordered = graphics_item_order(&frame->items[index - 1], &frame->items[index]) < 0;
+        }
+        if (!ordered) {
+            qsort(frame->items, frame->item_count, sizeof *frame->items, graphics_item_order);
+        }
         size_t stride = GRAPHICS_VERTEX_FLOATS;
         size_t count = frame->vertex_count - scene->first;
         if (count > frame->ordered_capacity) {
@@ -2040,11 +2588,16 @@ static void graphics_scene_done(GraphicsScene3 *scene, bool shadows) {
         while (index < frame->item_count) {
             const GraphicsItem *item = &frame->items[index];
             if (item->shape == NULL) {
-                graphics_scene_segment(frame, &start, item->kind);
+                graphics_scene_segment(frame, &start, item->kind, false);
                 float *out = graphics_vertices_for(frame, item->count);
                 memcpy(out, frame->ordered + (item->first - scene->first) * stride,
                        item->count * stride * sizeof(float));
                 casting += item->order < 2 ? item->count : 0;
+                known = known && item->order >= 2;
+                index++;
+                continue;
+            }
+            if (item->order < 0 && !shadows) {
                 index++;
                 continue;
             }
@@ -2054,36 +2607,35 @@ static void graphics_scene_done(GraphicsScene3 *scene, bool shadows) {
                    frame->items[end].order == item->order && frame->items[end].kind == item->kind) {
                 end++;
             }
-            size_t corners = item->shape->corners;
-            bool few = (end - index) * corners < GRAPHICS_FEW_CORNERS;
-            GraphicsSegment *last = graphics_scene_segment(frame, &start, item->kind);
+            GraphicsKeptShape *shape = item->shape;
+            bool few = !shape->skinned && item->order >= 0 &&
+                       (end - index) * shape->indices < GRAPHICS_FEW_CORNERS;
+            // (Several shapes with few corners stay together, whatever their
+            // kinds: `last` is theirs when it draws vertices as theirs are.)
+            GraphicsSegment *last = graphics_scene_segment(frame, &start, item->kind, !few);
+            const uint32_t *indices = NULL;
+            const float *corners = few ? graphics_shape_corners(shape, &indices) : NULL;
             if (!few) {
-                if (last->count > 0) {
-                    // (Not among vertices drawn the same way.)
-                    GraphicsSegment next = *last;
-                    next.clear_depth = 0;
-                    if (frame->segment_count == frame->segment_capacity) {
-                        frame->segment_capacity *= 2;
-                        frame->segments = realloc(frame->segments, frame->segment_capacity *
-                                                                       sizeof *frame->segments);
-                    }
-                    last = &frame->segments[frame->segment_count++];
-                    *last = next;
-                }
-                last->first = (uint32_t)item->shape->first;
-                last->count = (uint32_t)corners;
+                last->first = (uint32_t)(shape->kept ? shape->first_index
+                                                     : graphics_shape_loose(frame, shape));
+                last->count = (uint32_t)shape->indices;
                 last->copies = (uint32_t)(end - index);
                 last->copy_first = (uint32_t)frame->copy_count;
-                last->casts = item->order < 2;
+                last->casts = item->order < 0 ? 2 : item->order < 2;
+                last->source = shape->skinned ? GRAPHICS_FROM_SKINS
+                               : shape->kept  ? GRAPHICS_FROM_SHAPES
+                                              : GRAPHICS_FROM_LOOSE;
             }
             for (; index < end; index++) {
-                const float *copy =
-                    frame->placed + (size_t)frame->items[index].first * GRAPHICS_COPY_FLOATS;
+                const GraphicsItem *each = &frame->items[index];
+                const float *copy = frame->placed + (size_t)each->first * GRAPHICS_COPY_FLOATS;
+                if (each->order < 2) {
+                    // (In any order: the same ones make the same map.)
+                    cast += graphics_mix(0x2545f4914f6cdd1du, each->where);
+                }
                 if (few) {
-                    casting += frame->items[index].order < 2 ? (uint32_t)corners : 0;
-                    graphics_copy_vertices(scene, copy,
-                                           graphics_shape_corners(frame->items[index].shape),
-                                           corners);
+                    casting += each->order < 2 ? (uint32_t)shape->indices : 0;
+                    graphics_copy_vertices(scene, copy, corners, indices, shape->indices);
                 } else {
                     memcpy(frame->copies + frame->copy_count++ * GRAPHICS_COPY_FLOATS, copy,
                            GRAPHICS_COPY_FLOATS * sizeof(float));
@@ -2095,32 +2647,99 @@ static void graphics_scene_done(GraphicsScene3 *scene, bool shadows) {
         frame->segments[segment].shadow_first = scene->first;
         frame->segments[segment].shadow_count = casting;
         frame->segments[segment].shadows = 1;
+        const float *view = frame->views + (size_t)scene->view * GRAPHICS_VIEW_FLOATS;
+        uint64_t map = cast;
+        for (int index = 0; index < 16; index++) {
+            uint32_t bits;
+            memcpy(&bits, view + GRAPHICS_VIEW_SHADOW + index, sizeof bits);
+            map = graphics_mix(map, bits);
+        }
+        frame->shadowed++;
+        frame->shadow_map = known ? map : 0;
     }
 }
 
-// `count` corners, their positions stretched by `stretch`, through the
-// matrix `model` (which turns, moves and scales every way alike) and the
-// camera, among the frame's vertices.
-static void graphics_corners(GraphicsScene3 *scene, const double model[16],
-                             const GraphicsMaterial *material, const float *corners, size_t count,
-                             const double stretch[3]) {
-    float copy[GRAPHICS_COPY_FLOATS];
-    graphics_copy_of(scene, model, material, stretch, copy);
-    graphics_copy_vertices(scene, copy, corners, count);
+// The planes around what the scene's camera sees.
+static void graphics_planes(GraphicsScene3 *scene) {
+    const double *m = scene->camera.from_eye;
+    for (int plane = 0; plane < 6; plane++) {
+        // Left, right, bottom, top (x and y from -w to w), near, far (z from
+        // 0 to w).
+        int row = plane / 2;
+        double sign = plane % 2 == 0 ? 1.0 : -1.0, whole = plane == 4 ? 0.0 : 1.0;
+        double *out = scene->planes[plane];
+        for (int column = 0; column < 4; column++) {
+            out[column] = whole * m[4 * column + 3] + sign * m[4 * column + row];
+        }
+        double length = sqrt(out[0] * out[0] + out[1] * out[1] + out[2] * out[2]);
+        for (int column = 0; column < 4 && length > 0.0; column++) {
+            out[column] /= length;
+        }
+    }
 }
 
-// Draws a copy of `shape`: placed for the GPU when it keeps the shape,
-// among the frame's vertices otherwise.
+// Whether nothing within `reach` of `center` can be seen.
+static bool graphics_out_of_view(const GraphicsScene3 *scene, const double center[3],
+                                 double reach) {
+    double x = center[0] - scene->eye[0], y = center[1] - scene->eye[1];
+    double z = center[2] - scene->eye[2];
+    for (int plane = 0; plane < 6; plane++) {
+        const double *p = scene->planes[plane];
+        if (p[0] * x + p[1] * y + p[2] * z + p[3] < -reach) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Where a copy at `model`, stretched by `stretch`, of what `about` tells is.
+static uint64_t graphics_where(uint64_t about, const double model[16], const double stretch[3]) {
+    uint64_t hash = about;
+    for (int column = 0; column < 4; column++) {
+        for (int row = 0; row < 3; row++) {
+            uint64_t bits;
+            memcpy(&bits, &model[4 * column + row], sizeof bits);
+            hash = graphics_mix(hash, bits);
+        }
+    }
+    for (int axis = 0; axis < 3; axis++) {
+        uint64_t bits;
+        memcpy(&bits, &stretch[axis], sizeof bits);
+        hash = graphics_mix(hash, bits);
+    }
+    return hash;
+}
+
+// Places a copy of `shape`, its corners stretched by `stretch`, then through
+// the matrix `model` (which turns, moves and scales every way alike): among
+// the scene's copies, or, for a click, among the frame's vertices. Nothing of
+// it when it cannot be seen, nor its shadow.
 static void graphics_draw_shape(GraphicsScene3 *scene, const double model[16],
                                 const GraphicsMaterial *material, GraphicsKeptShape *shape,
                                 const double stretch[3]) {
     GraphicsFrame *frame = scene->frame;
-    if (shape->corners == 0) {
+    if (shape->indices == 0) {
         return;
     }
-    if (!shape->kept || frame->picking) {
-        graphics_corners(scene, model, material, graphics_shape_corners(shape), shape->corners,
-                         stretch);
+    if (frame->picking) {
+        float copy[GRAPHICS_COPY_FLOATS];
+        graphics_copy_of(scene, model, material, stretch, copy);
+        const uint32_t *indices;
+        const float *corners = graphics_shape_corners(shape, &indices);
+        graphics_copy_vertices(scene, copy, corners, indices, shape->indices);
+        return;
+    }
+    double center[3];
+    double scale = sqrt(model[0] * model[0] + model[1] * model[1] + model[2] * model[2]);
+    double most = fmax(fabs(stretch[0]), fmax(fabs(stretch[1]), fabs(stretch[2])));
+    for (int row = 0; row < 3; row++) {
+        center[row] = model[12 + row];
+        for (int column = 0; column < 3; column++) {
+            center[row] += model[4 * column + row] * shape->center[column] * stretch[column];
+        }
+    }
+    bool hidden = graphics_out_of_view(scene, center, shape->reach * most * scale * 1.0001);
+    if (hidden && !(scene->shadowed && material->casts)) {
         return;
     }
     if (frame->placed_count == frame->placed_capacity) {
@@ -2131,6 +2750,8 @@ static void graphics_draw_shape(GraphicsScene3 *scene, const double model[16],
     graphics_copy_of(scene, model, material, stretch,
                      frame->placed + frame->placed_count++ * GRAPHICS_COPY_FLOATS);
     scene->shape = shape;
+    scene->hidden = hidden;
+    scene->where = scene->shadowed ? graphics_where(shape->hash, model, stretch) : 0;
 }
 
 // ----- Shapes ----------------------------------------------------------------------
@@ -2141,39 +2762,70 @@ typedef struct GraphicsPoint3 {
     double u, v;
 } GraphicsPoint3;
 
-static void graphics_shape_point(GraphicsShape *shape, const GraphicsPoint3 *point) {
-    if (shape->count == shape->capacity) {
-        shape->capacity = shape->capacity == 0 ? 96 : shape->capacity * 2;
-        shape->corners = realloc(shape->corners,
-                                 shape->capacity * GRAPHICS_CORNER_FLOATS * sizeof(float));
-    }
-    float *out = shape->corners + shape->count++ * GRAPHICS_CORNER_FLOATS;
+// Adds a corner; gives its index.
+static uint32_t graphics_shape_point(GraphicsShape *shape, const GraphicsPoint3 *point) {
+    graphics_corner_room(&shape->corners, &shape->capacity, shape->count, 1,
+                         GRAPHICS_CORNER_FLOATS);
+    float *out = shape->corners + shape->count * GRAPHICS_CORNER_FLOATS;
     for (int axis = 0; axis < 3; axis++) {
         out[axis] = (float)point->position[axis];
         out[3 + axis] = (float)point->normal[axis];
     }
     out[6] = (float)point->u;
     out[7] = (float)point->v;
+    return (uint32_t)shape->count++;
 }
 
-// A triangle, unless two of its corners are in the same place.
+// A triangle between three corners there are, unless two of them are in the
+// same place.
+static void graphics_shape_corner_triangle(GraphicsShape *shape, uint32_t a, uint32_t b,
+                                           uint32_t c) {
+    const uint32_t of[3] = {a, b, c};
+    for (int side = 0; side < 3; side++) {
+        const float *one = shape->corners + (size_t)of[side] * GRAPHICS_CORNER_FLOATS;
+        const float *two = shape->corners + (size_t)of[(side + 1) % 3] * GRAPHICS_CORNER_FLOATS;
+        double x = one[0] - two[0], y = one[1] - two[1], z = one[2] - two[2];
+        if (x * x + y * y + z * z < 1e-18) {
+            return;
+        }
+    }
+    graphics_index_room(&shape->indices, &shape->index_capacity, shape->index_count, 3);
+    for (int corner = 0; corner < 3; corner++) {
+        shape->indices[shape->index_count++] = of[corner];
+    }
+}
+
 static void graphics_shape_triangle(GraphicsShape *shape, const GraphicsPoint3 *a,
                                     const GraphicsPoint3 *b, const GraphicsPoint3 *c) {
-    if (graphics_distance(a->position, b->position) < 1e-9 ||
-        graphics_distance(b->position, c->position) < 1e-9 ||
-        graphics_distance(c->position, a->position) < 1e-9) {
-        return;
-    }
-    graphics_shape_point(shape, a);
+    uint32_t first = graphics_shape_point(shape, a);
     graphics_shape_point(shape, b);
     graphics_shape_point(shape, c);
+    graphics_shape_corner_triangle(shape, first, first + 1, first + 2);
 }
 
 static void graphics_shape_quad(GraphicsShape *shape, const GraphicsPoint3 *a,
                                 const GraphicsPoint3 *b, const GraphicsPoint3 *c,
                                 const GraphicsPoint3 *d) {
-    graphics_shape_triangle(shape, a, b, c);
-    graphics_shape_triangle(shape, a, c, d);
+    uint32_t first = graphics_shape_point(shape, a);
+    graphics_shape_point(shape, b);
+    graphics_shape_point(shape, c);
+    graphics_shape_point(shape, d);
+    graphics_shape_corner_triangle(shape, first, first + 1, first + 2);
+    graphics_shape_corner_triangle(shape, first, first + 2, first + 3);
+}
+
+// The patches between `rows` + 1 rows of `columns` + 1 corners there are,
+// from `first` on: they share them.
+static void graphics_shape_patches(GraphicsShape *shape, uint32_t first, int64_t rows,
+                                   int64_t columns) {
+    uint32_t across = (uint32_t)columns + 1;
+    for (int64_t row = 0; row < rows; row++) {
+        for (int64_t column = 0; column < columns; column++) {
+            uint32_t a = first + (uint32_t)row * across + (uint32_t)column, b = a + across;
+            graphics_shape_corner_triangle(shape, a, b, b + 1);
+            graphics_shape_corner_triangle(shape, a, b + 1, a + 1);
+        }
+    }
 }
 
 // A surface of `rows` by `columns` patches, each corner from `at(row,
@@ -2182,13 +2834,14 @@ typedef GraphicsPoint3 (*GraphicsPointAt)(const double *numbers, int row, int co
 
 static void graphics_shape_grid(GraphicsShape *shape, const double *numbers, int rows, int columns,
                                 GraphicsPointAt at) {
-    for (int row = 0; row < rows; row++) {
-        for (int column = 0; column < columns; column++) {
-            GraphicsPoint3 a = at(numbers, row, column), b = at(numbers, row + 1, column);
-            GraphicsPoint3 c = at(numbers, row + 1, column + 1), d = at(numbers, row, column + 1);
-            graphics_shape_quad(shape, &a, &b, &c, &d);
+    uint32_t first = (uint32_t)shape->count;
+    for (int row = 0; row <= rows; row++) {
+        for (int column = 0; column <= columns; column++) {
+            GraphicsPoint3 point = at(numbers, row, column);
+            graphics_shape_point(shape, &point);
         }
     }
+    graphics_shape_patches(shape, first, rows, columns);
 }
 
 #define GRAPHICS_PI 3.14159265358979323846
@@ -2317,33 +2970,31 @@ static void graphics_shape_round_box(GraphicsShape *shape, const double size[3],
                 lines[way][GRAPHICS_ROUND_STEPS + 1 + step] = reach + share;
             }
         }
-        for (int row = 0; row + 1 < LINES; row++) {
-            for (int column = 0; column + 1 < LINES; column++) {
-                GraphicsPoint3 corners[4];
-                for (int corner = 0; corner < 4; corner++) {
-                    double x = lines[0][column + (corner == 1 || corner == 2)];
-                    double y = lines[1][row + (corner >= 2)];
-                    double point[3];
-                    point[out] = side * half[out];
-                    point[across] = right * x;
-                    point[up] = above * y;
-                    GraphicsPoint3 *made = &corners[corner];
-                    for (int axis = 0; axis < 3; axis++) {
-                        double reach = half[axis] - radius;
-                        double inner = fmin(fmax(point[axis], -reach), reach);
-                        made->normal[axis] = point[axis] - inner;
-                        point[axis] = inner;
-                    }
-                    graphics_normalize(made->normal);
-                    for (int axis = 0; axis < 3; axis++) {
-                        made->position[axis] = point[axis] + radius * made->normal[axis];
-                    }
-                    made->u = 0.5 + x / (2 * half[across]);
-                    made->v = 0.5 - y / (2 * half[up]);
+        uint32_t first = (uint32_t)shape->count;
+        // (Rows from the top down, as `graphics_shape_patches` wants them.)
+        for (int row = LINES - 1; row >= 0; row--) {
+            for (int column = 0; column < LINES; column++) {
+                double x = lines[0][column], y = lines[1][row], point[3];
+                point[out] = side * half[out];
+                point[across] = right * x;
+                point[up] = above * y;
+                GraphicsPoint3 made;
+                for (int axis = 0; axis < 3; axis++) {
+                    double reach = half[axis] - radius;
+                    double inner = fmin(fmax(point[axis], -reach), reach);
+                    made.normal[axis] = point[axis] - inner;
+                    point[axis] = inner;
                 }
-                graphics_shape_quad(shape, &corners[0], &corners[1], &corners[2], &corners[3]);
+                graphics_normalize(made.normal);
+                for (int axis = 0; axis < 3; axis++) {
+                    made.position[axis] = point[axis] + radius * made.normal[axis];
+                }
+                made.u = 0.5 + x / (2 * half[across]);
+                made.v = 0.5 - y / (2 * half[up]);
+                graphics_shape_point(shape, &made);
             }
         }
+        graphics_shape_patches(shape, first, LINES - 1, LINES - 1);
     }
 }
 
@@ -2494,8 +3145,8 @@ static void graphics_shape_tube(GraphicsShape *shape, const double *points, int6
         return;
     }
     int64_t rings = (closed ? count : count - 1) * STEPS + 1;
-    GraphicsPoint3 *before = malloc(2 * (sides + 1) * sizeof *before);
-    GraphicsPoint3 *now = before + sides + 1;
+    GraphicsPoint3 *now = malloc((size_t)(sides + 1) * sizeof *now);
+    uint32_t before = 0;  // the first corner of the ring before
     double across[3] = {0, 0, 0};
     double start_across[3] = {0, 0, 0}, twist = 0;
     // Twice around when closed: the first time finds how much the frame
@@ -2550,10 +3201,17 @@ static void graphics_shape_tube(GraphicsShape *shape, const double *points, int6
                 now[side].u = (double)side / sides;
                 now[side].v = (double)ring / (rings - 1);
             }
-            for (int side = 0; ring > 0 && side < sides; side++) {
-                graphics_shape_quad(shape, &before[side], &before[side + 1], &now[side + 1],
-                                    &now[side]);
+            uint32_t first = (uint32_t)shape->count;
+            for (int side = 0; side <= sides; side++) {
+                graphics_shape_point(shape, &now[side]);
             }
+            for (uint32_t side = 0; ring > 0 && side < (uint32_t)sides; side++) {
+                graphics_shape_corner_triangle(shape, before + side, before + side + 1,
+                                               first + side + 1);
+                graphics_shape_corner_triangle(shape, before + side, first + side + 1,
+                                               first + side);
+            }
+            before = first;
             if (!closed && (ring == 0 || ring == rings - 1)) {
                 double way = ring == 0 ? -1 : 1;
                 GraphicsPoint3 middle = {.u = 0.5, .v = 0.5};
@@ -2569,40 +3227,35 @@ static void graphics_shape_tube(GraphicsShape *shape, const double *points, int6
                                             way > 0 ? &two : &one);
                 }
             }
-            memcpy(before, now, (sides + 1) * sizeof *before);
         }
     }
-    free(before);
+    free(now);
 }
 
-// A box of side 1, each face with its whole image.
-static const float *graphics_unit_box(void) {
-    static float corners[36 * GRAPHICS_CORNER_FLOATS];
-    static bool made = false;
-    if (!made) {
-        // Each face: which way it faces, then across and up as seen from
-        // outside.
-        static const float faces[6][9] = {
-            {0, 0, 1, 1, 0, 0, 0, 1, 0},   {0, 0, -1, -1, 0, 0, 0, 1, 0},
-            {1, 0, 0, 0, 0, -1, 0, 1, 0},  {-1, 0, 0, 0, 0, 1, 0, 1, 0},
-            {0, 1, 0, 1, 0, 0, 0, 0, -1},  {0, -1, 0, 1, 0, 0, 0, 0, 1}};
-        static const float places[6][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, -1}, {1, 1}, {-1, 1}};
-        for (int face = 0; face < 6; face++) {
-            for (int corner = 0; corner < 6; corner++) {
-                float *out = corners + (face * 6 + corner) * GRAPHICS_CORNER_FLOATS;
-                float right = places[corner][0], up = places[corner][1];
-                for (int axis = 0; axis < 3; axis++) {
-                    out[axis] = (faces[face][axis] + right * faces[face][3 + axis] +
-                                 up * faces[face][6 + axis]) / 2;
-                    out[3 + axis] = faces[face][axis];
-                }
-                out[6] = (right + 1) / 2;
-                out[7] = (1 - up) / 2;
+// The faces of a box of side 1 from `first` to `last`, each with its whole
+// image: front, back, right, left, top, bottom.
+static void graphics_shape_box(GraphicsShape *shape, int first, int last) {
+    // Each face: which way it faces, then across and up as seen from outside.
+    static const double faces[6][9] = {
+        {0, 0, 1, 1, 0, 0, 0, 1, 0},   {0, 0, -1, -1, 0, 0, 0, 1, 0},
+        {1, 0, 0, 0, 0, -1, 0, 1, 0},  {-1, 0, 0, 0, 0, 1, 0, 1, 0},
+        {0, 1, 0, 1, 0, 0, 0, 0, -1},  {0, -1, 0, 1, 0, 0, 0, 0, 1}};
+    static const double places[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}};
+    for (int face = first; face <= last; face++) {
+        GraphicsPoint3 corners[4];
+        for (int corner = 0; corner < 4; corner++) {
+            double right = places[corner][0], up = places[corner][1];
+            for (int axis = 0; axis < 3; axis++) {
+                corners[corner].position[axis] =
+                    (faces[face][axis] + right * faces[face][3 + axis] +
+                     up * faces[face][6 + axis]) / 2;
+                corners[corner].normal[axis] = faces[face][axis];
             }
+            corners[corner].u = (right + 1) / 2;
+            corners[corner].v = (1 - up) / 2;
         }
-        made = true;
+        graphics_shape_quad(shape, &corners[0], &corners[1], &corners[2], &corners[3]);
     }
-    return corners;
 }
 
 // A mesh: `count` points and `triangles` triangles of indices into them,
@@ -2610,20 +3263,37 @@ static const float *graphics_unit_box(void) {
 // there is a normal for each point (`normals`), or `smooth` averages those
 // of the triangles that share it. `places` are the points' places on the
 // image, x and y from 0 to 1 (NULL: each triangle's corners at its top left,
-// top right and bottom left).
+// top right and bottom left, when it is `pictured`).
 static void graphics_shape_mesh(GraphicsShape *shape, const double *points, int64_t count,
                                 const double *indices, int64_t triangles, bool smooth,
-                                const double *normals, const double *places) {
+                                const double *normals, const double *places, bool pictured) {
     double *averaged = NULL;
     if (smooth && normals == NULL) {
         averaged = calloc((size_t)count * 3 + 1, sizeof *averaged);
         normals = averaged;
     }
-    shape->capacity = (size_t)(3 * triangles + 1);
-    shape->corners = realloc(shape->corners,
-                             shape->capacity * GRAPHICS_CORNER_FLOATS * sizeof *shape->corners);
+    // Its triangles share its points when each has all it needs: a normal,
+    // and a place on the image.
+    bool shared = normals != NULL && (places != NULL || !pictured);
+    graphics_corner_room(&shape->corners, &shape->capacity, 0,
+                         (size_t)(shared ? count : 3 * triangles) + 1, GRAPHICS_CORNER_FLOATS);
+    graphics_index_room(&shape->indices, &shape->index_capacity, 0, (size_t)(3 * triangles) + 1);
     // When averaging, the first time adds up the normals.
     for (int pass = averaged != NULL ? 0 : 1; pass < 2; pass++) {
+        if (pass == 1 && shared) {
+            for (int64_t point = 0; point < count; point++) {
+                float *out = shape->corners + shape->count++ * GRAPHICS_CORNER_FLOATS;
+                double own[3];
+                memcpy(own, normals + 3 * point, sizeof own);
+                graphics_normalize(own);
+                for (int axis = 0; axis < 3; axis++) {
+                    out[axis] = (float)points[3 * point + axis];
+                    out[3 + axis] = (float)own[axis];
+                }
+                out[6] = places != NULL ? (float)places[2 * point] : 0;
+                out[7] = places != NULL ? (float)places[2 * point + 1] : 0;
+            }
+        }
         for (int64_t triangle = 0; triangle < triangles; triangle++) {
             const double *of[3];
             int64_t at[3];
@@ -2635,6 +3305,12 @@ static void graphics_shape_mesh(GraphicsShape *shape, const double *points, int6
                 of[corner] = points + 3 * at[corner];
             }
             if (!valid) {
+                continue;
+            }
+            if (pass == 1 && shared) {
+                for (int corner = 0; corner < 3; corner++) {
+                    shape->indices[shape->index_count++] = (uint32_t)at[corner];
+                }
                 continue;
             }
             double first[3], second[3], normal[3];
@@ -2653,6 +3329,7 @@ static void graphics_shape_mesh(GraphicsShape *shape, const double *points, int6
             }
             graphics_normalize(normal);
             for (int corner = 0; corner < 3; corner++) {
+                shape->indices[shape->index_count++] = (uint32_t)shape->count;
                 float *out = shape->corners + shape->count++ * GRAPHICS_CORNER_FLOATS;
                 double own[3];
                 memcpy(own, normals != NULL ? normals + 3 * at[corner] : normal, sizeof own);
@@ -2683,57 +3360,60 @@ enum {
     GRAPHICS_SHAPE_MESH = 8,      // a mesh item's, from `smooth` on
     GRAPHICS_SHAPE_BOX = 9,       // (side 1)
     GRAPHICS_SHAPE_PLANE = 10,    // (side 1)
-    GRAPHICS_SHAPE_MODEL = 11,    // the address of a GraphicsModelPart, and its count of corners
+    // A mesh without places on an image, for a material without one.
+    GRAPHICS_SHAPE_PLAIN_MESH = 11,
+    // A model's part: its address; 1 as in its file, 0 as posed; then the
+    // animation and the moment it is posed at.
+    GRAPHICS_SHAPE_MODEL = 12,
 };
-
-static void graphics_shape_copied(GraphicsShape *shape, const float *corners, size_t count) {
-    shape->corners = realloc(shape->corners, (count + 1) * GRAPHICS_CORNER_FLOATS * sizeof(float));
-    shape->capacity = count + 1;
-    shape->count = count;
-    memcpy(shape->corners, corners, count * GRAPHICS_CORNER_FLOATS * sizeof(float));
-}
 
 static void graphics_shape_model(GraphicsShape *shape, const double *numbers);
 
-static void graphics_shape_make(GraphicsShape *shape, int32_t kind, const double *numbers) {
+// Makes the corners of the shape of `kind` with these numbers, `sides` around
+// when it is round.
+static void graphics_shape_make(GraphicsShape *shape, int32_t kind, const double *numbers,
+                                int32_t sides) {
     shape->count = 0;
-    int sides = 0;
+    shape->index_count = 0;
+    // The first ones' numbers with the sides they get.
+    double own[4] = {0, 0, 0, sides};
+    if (kind == GRAPHICS_SHAPE_SPHERE) {
+        own[0] = sides;
+    } else if (kind >= GRAPHICS_SHAPE_CYLINDER && kind <= GRAPHICS_SHAPE_RING) {
+        memcpy(own, numbers, 3 * sizeof *own);
+    }
     switch (kind) {
     case GRAPHICS_SHAPE_SPHERE:
-        sides = graphics_sides(numbers[0]);
-        graphics_shape_grid(shape, numbers, graphics_at_least(sides / 2, 2), sides,
+        graphics_shape_grid(shape, own, graphics_at_least(sides / 2, 2), sides,
                             graphics_sphere_at);
         break;
     case GRAPHICS_SHAPE_ROUND_BOX:
         graphics_shape_round_box(shape, numbers, numbers[3]);
         break;
     case GRAPHICS_SHAPE_CYLINDER:
-        sides = graphics_sides(numbers[3]);
-        graphics_shape_grid(shape, numbers, 1, sides, graphics_cylinder_at);
+        graphics_shape_grid(shape, own, 1, sides, graphics_cylinder_at);
         graphics_shape_disc(shape, 0, numbers[0], numbers[2] / 2, 1, sides);
         graphics_shape_disc(shape, 0, numbers[1], -numbers[2] / 2, -1, sides);
         break;
     case GRAPHICS_SHAPE_TORUS:
-        sides = graphics_sides(numbers[3]);
-        graphics_shape_grid(shape, numbers, graphics_torus_rows(sides), sides, graphics_torus_at);
+        graphics_shape_grid(shape, own, graphics_torus_rows(sides), sides, graphics_torus_at);
         break;
     case GRAPHICS_SHAPE_CAPSULE:
-        sides = graphics_sides(numbers[3]);
-        graphics_shape_grid(shape, numbers, 2 * graphics_capsule_rows(sides) + 1, sides,
+        graphics_shape_grid(shape, own, 2 * graphics_capsule_rows(sides) + 1, sides,
                             graphics_capsule_at);
         break;
     case GRAPHICS_SHAPE_RING:
-        graphics_shape_disc(shape, fmin(numbers[0], numbers[1]), numbers[1], 0, 1,
-                            graphics_sides(numbers[3]));
+        graphics_shape_disc(shape, fmin(numbers[0], numbers[1]), numbers[1], 0, 1, sides);
         break;
     case GRAPHICS_SHAPE_REGULAR:
         graphics_shape_regular(shape, (int)numbers[0], numbers[1]);
         break;
     case GRAPHICS_SHAPE_TUBE:
         graphics_shape_tube(shape, numbers + 4, (int64_t)numbers[3], numbers[0], numbers[1] != 0.0,
-                            graphics_sides(numbers[2]));
+                            sides);
         break;
-    case GRAPHICS_SHAPE_MESH: {
+    case GRAPHICS_SHAPE_MESH:
+    case GRAPHICS_SHAPE_PLAIN_MESH: {
         // smooth count points triangles indices count normals count places
         int64_t count = (int64_t)numbers[1];
         const double *points = numbers + 2;
@@ -2745,15 +3425,16 @@ static void graphics_shape_make(GraphicsShape *shape, int32_t kind, const double
         const double *places = normals + 3 * turned + 1;
         graphics_shape_mesh(shape, points, count, indices, triangles, numbers[0] != 0.0,
                             turned >= count && count > 0 ? normals : NULL,
-                            located >= count && count > 0 ? places : NULL);
+                            located >= count && count > 0 ? places : NULL,
+                            kind == GRAPHICS_SHAPE_MESH);
         break;
     }
     case GRAPHICS_SHAPE_BOX:
-        graphics_shape_copied(shape, graphics_unit_box(), 36);
+        graphics_shape_box(shape, 0, 5);
         break;
     case GRAPHICS_SHAPE_PLANE:
         // The top of the unit box: stretched by 0 along y, down to the middle.
-        graphics_shape_copied(shape, graphics_unit_box() + 4 * 6 * GRAPHICS_CORNER_FLOATS, 6);
+        graphics_shape_box(shape, 4, 4);
         break;
     case GRAPHICS_SHAPE_MODEL:
         graphics_shape_model(shape, numbers);
@@ -2763,74 +3444,141 @@ static void graphics_shape_make(GraphicsShape *shape, int32_t kind, const double
     }
 }
 
+// The middle of the box around `count` corners of `floats` each, and how far
+// from it they go.
+static void graphics_reach(const float *corners, size_t count, size_t floats, double center[3],
+                           double *reach) {
+    float low[3] = {0, 0, 0}, high[3] = {0, 0, 0};
+    for (size_t index = 0; index < count; index++) {
+        const float *corner = corners + index * floats;
+        for (int axis = 0; axis < 3; axis++) {
+            low[axis] = index == 0 || corner[axis] < low[axis] ? corner[axis] : low[axis];
+            high[axis] = index == 0 || corner[axis] > high[axis] ? corner[axis] : high[axis];
+        }
+    }
+    double farthest = 0;
+    for (int axis = 0; axis < 3; axis++) {
+        center[axis] = ((double)low[axis] + high[axis]) / 2;
+    }
+    for (size_t index = 0; index < count; index++) {
+        const float *corner = corners + index * floats;
+        double x = corner[0] - center[0], y = corner[1] - center[1], z = corner[2] - center[2];
+        farthest = fmax(farthest, x * x + y * y + z * z);
+    }
+    *reach = sqrt(farthest);
+}
+
 // Puts `shape`'s corners among the kept ones.
 static void graphics_shape_keep(GraphicsKeptShape *shape, const double *numbers) {
-    size_t stride = GRAPHICS_CORNER_FLOATS * sizeof(float);
-    if (graphics_shapes.count + shape->corners > graphics_shapes.capacity) {
-        graphics_shapes.capacity = (graphics_shapes.count + shape->corners) * 2;
-        graphics_shapes.corners =
-            realloc(graphics_shapes.corners, graphics_shapes.capacity * stride);
-    }
-    if (shape->corners > 0) {
+    GraphicsShape *made = &shape->made;
+    graphics_corner_room(&graphics_shapes.corners, &graphics_shapes.capacity,
+                         graphics_shapes.count, made->count, GRAPHICS_CORNER_FLOATS);
+    graphics_index_room(&graphics_shapes.indices, &graphics_shapes.index_capacity,
+                        graphics_shapes.index_count, made->index_count);
+    if (made->index_count > 0) {
         memcpy(graphics_shapes.corners + graphics_shapes.count * GRAPHICS_CORNER_FLOATS,
-               shape->made.corners, shape->corners * stride);
+               made->corners, made->count * GRAPHICS_CORNER_FLOATS * sizeof(float));
+    }
+    for (size_t index = 0; index < made->index_count; index++) {
+        graphics_shapes.indices[graphics_shapes.index_count + index] =
+            made->indices[index] + (uint32_t)graphics_shapes.count;
     }
     shape->first = graphics_shapes.count;
-    graphics_shapes.count += shape->corners;
-    free(shape->made.corners);
-    shape->made = (GraphicsShape){0};
+    shape->first_index = graphics_shapes.index_count;
+    graphics_shapes.count += made->count;
+    graphics_shapes.index_count += made->index_count;
+    free(made->corners);
+    free(made->indices);
+    *made = (GraphicsShape){0};
     shape->numbers = malloc((size_t)(shape->count + 1) * sizeof *numbers);
     memcpy(shape->numbers, numbers, (size_t)shape->count * sizeof *numbers);
     shape->kept = true;
 }
 
-// The shape of `kind` with these numbers, its corners made or kept.
+// A hash of `count` numbers, from `seed`: four at a time.
+static uint64_t graphics_numbers_hash(const double *numbers, int64_t count, uint64_t seed) {
+    static const uint64_t odd = 0x9e3779b97f4a7c15u;
+    uint64_t lanes[4] = {seed ^ odd, seed + odd, seed ^ (odd << 7), seed - odd};
+    int64_t at = 0;
+    for (; at + 4 <= count; at += 4) {
+        uint64_t bits[4];
+        memcpy(bits, numbers + at, sizeof bits);
+        for (int lane = 0; lane < 4; lane++) {
+            uint64_t mixed = (lanes[lane] ^ bits[lane]) * odd;
+            lanes[lane] = mixed ^ (mixed >> 29);
+        }
+    }
+    uint64_t hash = graphics_mix(seed, (uint64_t)count);
+    for (; at < count; at++) {
+        uint64_t bits;
+        memcpy(&bits, &numbers[at], sizeof bits);
+        hash = graphics_mix(hash, bits);
+    }
+    for (int lane = 0; lane < 4; lane++) {
+        hash = graphics_mix(hash, lanes[lane]);
+    }
+    return hash;
+}
+
+// How long ago a shape may have been in a frame to be kept when it comes
+// again; the pose of a model must have been in the one before.
+#define GRAPHICS_SHAPE_AGAIN 16
+
+// The shape of `kind` with these numbers and `sides` (0 for one without),
+// its corners made or kept.
 static GraphicsKeptShape *graphics_shape(const GraphicsScene3 *scene, int32_t kind,
-                                         const double *numbers, int64_t count) {
+                                         const double *numbers, int64_t count, int32_t sides) {
     // (A model's are not in the list.)
     bool listed = kind != GRAPHICS_SHAPE_MODEL;
     size_t memo = ((uintptr_t)numbers / sizeof *numbers) % GRAPHICS_SHAPE_MEMOS;
     if (listed && graphics_shapes.memos[memo].numbers == numbers &&
-        graphics_shapes.memos[memo].scene == scene->number) {
+        graphics_shapes.memos[memo].scene == scene->number &&
+        graphics_shapes.memos[memo].sides == sides) {
         return graphics_shapes.memos[memo].shape;
     }
-    uint64_t hash = 1469598103934665603ull ^ (uint64_t)kind;
-    for (int64_t index = 0; index < count; index++) {
-        uint64_t bits;
-        memcpy(&bits, &numbers[index], sizeof bits);
-        hash = (hash ^ bits) * 1099511628211ull;
-        hash ^= hash >> 29;
-    }
+    uint64_t hash = graphics_numbers_hash(numbers, count,
+                                          (uint64_t)kind * 1024 + (uint64_t)(uint32_t)sides);
     GraphicsKeptShape **slot = &graphics_shapes.slots[(hash ^ (hash >> 32)) % GRAPHICS_SHAPE_SLOTS];
     GraphicsKeptShape *shape = *slot;
     while (shape != NULL &&
            !(shape->hash == hash && shape->kind == kind && shape->count == count &&
+             shape->sides == sides &&
              (shape->numbers == NULL ||
               memcmp(shape->numbers, numbers, (size_t)count * sizeof *numbers) == 0))) {
         shape = shape->next;
     }
-    if (shape == NULL) {
+    bool again = shape != NULL;
+    if (!again) {
         shape = calloc(1, sizeof *shape);
         shape->kind = kind;
         shape->count = count;
+        shape->sides = sides;
         shape->hash = hash;
-        shape->born = graphics_shapes.frame;
         shape->next = *slot;
         *slot = shape;
     }
     if (!shape->kept) {
         if (shape->made.corners == NULL) {
-            graphics_shape_make(&shape->made, kind, numbers);
+            graphics_shape_make(&shape->made, kind, numbers, sides);
             shape->corners = shape->made.count;
+            shape->indices = shape->made.index_count;
+            graphics_reach(shape->made.corners, shape->made.count, GRAPHICS_CORNER_FLOATS,
+                           shape->center, &shape->reach);
         }
-        if (shape->born != graphics_shapes.frame && !scene->frame->picking) {
+        uint32_t ago = graphics_shapes.frame - shape->seen;
+        bool posed = kind == GRAPHICS_SHAPE_MODEL && numbers[1] == 0.0;
+        if (again && ago > 0 && ago <= (posed ? 1 : GRAPHICS_SHAPE_AGAIN) &&
+            !scene->frame->picking) {
             graphics_shape_keep(shape, numbers);
         }
     }
-    shape->seen = graphics_shapes.frame;
+    if (!scene->frame->picking) {
+        shape->seen = graphics_shapes.frame;
+    }
     if (listed) {
         graphics_shapes.memos[memo].numbers = numbers;
         graphics_shapes.memos[memo].scene = scene->number;
+        graphics_shapes.memos[memo].sides = sides;
         graphics_shapes.memos[memo].shape = shape;
     }
     return shape;
@@ -2839,7 +3587,35 @@ static GraphicsKeptShape *graphics_shape(const GraphicsScene3 *scene, int32_t ki
 static void graphics_shape_free(GraphicsKeptShape *shape) {
     free(shape->numbers);
     free(shape->made.corners);
+    free(shape->made.indices);
     free(shape);
+}
+
+// How many sides a round solid gets when the app does not say: `most` when
+// it is near, fewer when it is small or far, as many as it takes for its
+// outline to be less than a quarter of a pixel from round. `radius` is that
+// of what is round, and `around` how far the solid goes from `center`.
+static int32_t graphics_fitting_sides(const GraphicsScene3 *scene, double wanted,
+                                      const double center[3], double radius, double around,
+                                      int32_t most) {
+    if (wanted > 0.0) {
+        return graphics_sides(wanted);
+    }
+    static const int32_t steps[] = {12, 16, 24, 32};
+    double distance = graphics_distance(center, scene->eye) - around;
+    if (distance <= 0.0) {
+        return most;
+    }
+    double pixels = scene->camera.focal * graphics_density * radius / distance;
+    // A side is 2 sin(pi / n) of the radius wide, and its middle
+    // 1 - cos(pi / n) of it inside.
+    double needed = 4.44 * sqrt(pixels);
+    for (size_t index = 0; index < sizeof steps / sizeof *steps; index++) {
+        if (needed <= steps[index] && steps[index] < most) {
+            return steps[index];
+        }
+    }
+    return most;
 }
 
 // Shapes in none of this many frames are forgotten: at once when they were
@@ -2865,6 +3641,7 @@ static void graphics_shapes_frame(void) {
                 continue;
             } else {
                 free(shape->made.corners);
+                free(shape->made.indices);
                 shape->made = (GraphicsShape){0};
             }
             at = &shape->next;
@@ -2875,7 +3652,9 @@ static void graphics_shapes_frame(void) {
     }
     size_t stride = GRAPHICS_CORNER_FLOATS * sizeof(float);
     size_t capacity = graphics_shapes.count - stale + 1, count = 0;
+    size_t index_capacity = graphics_shapes.index_count + 1, index_count = 0;
     float *corners = malloc(capacity * stride);
+    uint32_t *indices = malloc(index_capacity * sizeof *indices);
     for (size_t slot = 0; slot < GRAPHICS_SHAPE_SLOTS; slot++) {
         GraphicsKeptShape **at = &graphics_shapes.slots[slot];
         while (*at != NULL) {
@@ -2886,18 +3665,30 @@ static void graphics_shapes_frame(void) {
                 continue;
             }
             if (shape->kept) {
-                memcpy(corners + count * GRAPHICS_CORNER_FLOATS, graphics_shape_corners(shape),
+                memcpy(corners + count * GRAPHICS_CORNER_FLOATS,
+                       graphics_shapes.corners + shape->first * GRAPHICS_CORNER_FLOATS,
                        shape->corners * stride);
+                const uint32_t *from = graphics_shapes.indices + shape->first_index;
+                for (size_t index = 0; index < shape->indices; index++) {
+                    indices[index_count + index] =
+                        (uint32_t)(from[index] - shape->first + count);
+                }
                 shape->first = count;
+                shape->first_index = index_count;
                 count += shape->corners;
+                index_count += shape->indices;
             }
             at = &shape->next;
         }
     }
     free(graphics_shapes.corners);
+    free(graphics_shapes.indices);
     graphics_shapes.corners = corners;
     graphics_shapes.count = count;
     graphics_shapes.capacity = capacity;
+    graphics_shapes.indices = indices;
+    graphics_shapes.index_count = index_count;
+    graphics_shapes.index_capacity = index_capacity;
     graphics_shapes.generation++;
 }
 
@@ -3020,32 +3811,45 @@ static void graphics_sprite_3d(GraphicsScene3 *scene, const double center[3], do
             v = (image->y + (1 - places[corner][1]) / 2 * image->height) / GRAPHICS_ATLAS;
         }
         graphics_unlit(scene->frame, clip, color, world, u, v,
-                       image == NULL ? 0.0 : smooth ? 1.0 : 3.0, glow);
+                       image == NULL ? 0.0
+                                     : (smooth ? 1.0 : 3.0) + GRAPHICS_LAYER * image->layer,
+                       glow);
     }
 }
 
 // ----- Models (glTF) ---------------------------------------------------------------
 
-// A part of a model: triangles with one material, in the model's own space
-// (its nodes' transforms applied), 8 floats a corner: position, normal, u v.
+// A part of a model: triangles with one material. One that does not move, or
+// whose node alone does, is a shape as any other (`GRAPHICS_SHAPE_MODEL`);
+// the GPU moves the corners of one that follows joints; those of the few
+// others (which take other shapes, or have a mirroring node) are computed
+// here.
 typedef struct GraphicsModelPart {
-    float *corners;
-    size_t count;  // corners, three a triangle
     double color[4];
     double specular, shininess, emissive;
     String *texture;  // the base color image's bytes, or NULL
     String *bumps;    // the normal map's, or NULL
     double bumps_scale;
-    // What the corners are made of, kept when the model moves: its vertices
-    // as they are in the file (as corners), the one each corner is, how far
-    // each shape it can take moves them (a position and a normal, 6
-    // floats), and the four joints each follows, and how much.
+    // As they are in the file: its vertices (as corners), the one each of its
+    // triangles' corners is, how far each shape it can take moves them (a
+    // position and a normal, 6 floats), and the four joints each follows, and
+    // how much.
     const cgltf_node *node;
     float *vertices, *shapes, *weights;
     uint32_t *taken;
     uint16_t *joints;
     size_t vertex_count, taken_count, shape_count;
     bool two_sided, flat;
+    // Of one that follows joints: where each was bound (16 floats), the
+    // corners that follow it (a center and how far from it they go, 4
+    // numbers), and its corners among the skins.
+    float *bound;
+    double *reaches;
+    GraphicsKeptShape skin;
+    // Where its joints are in the frame `joints_frame`.
+    uint32_t joints_frame;
+    int64_t joints_pose;
+    size_t first_joint;
 } GraphicsModelPart;
 
 // A model read from a glTF file (binary .glb, or .gltf with its buffers in
@@ -3063,6 +3867,8 @@ typedef struct GraphicsModel {
     cgltf_float **rest_weights;
     int64_t animation;
     double moment;
+    float *places;  // where each node is then, 16 floats
+    int64_t pose;   // counts the moments it was moved to
 } GraphicsModel;
 
 static struct {
@@ -3229,7 +4035,6 @@ static void graphics_model_node(GraphicsModel *model, const cgltf_node *node) {
                 }
             }
         }
-        part.corners = malloc((count * (part.two_sided ? 2 : 1) + 1) * 8 * sizeof(float));
         model->parts = realloc(model->parts, (model->part_count + 1) * sizeof *model->parts);
         model->parts[model->part_count++] = part;
     }
@@ -3256,34 +4061,72 @@ static double graphics_model_cofactor(const float *m, double cofactor[9]) {
 #undef GRAPHICS_AT
 }
 
-// Makes a part's corners from its vertices, with its node (or the joints
-// they follow) and its shapes as they are now.
-static void graphics_model_pose(GraphicsModelPart *part) {
+// Where each node of a model is, its parents' places before its own.
+static void graphics_model_place(const cgltf_data *data, const cgltf_node *node, float *places,
+                                 const float *parent) {
+    float *out = places + 16 * (node - data->nodes), own[16];
+    cgltf_node_transform_local(node, own);
+    for (int column = 0; column < 4; column++) {
+        for (int row = 0; row < 4; row++) {
+            float sum = parent == NULL ? own[4 * column + row] : 0.0f;
+            for (int at = 0; parent != NULL && at < 4; at++) {
+                sum += parent[4 * at + row] * own[4 * column + at];
+            }
+            out[4 * column + row] = sum;
+        }
+    }
+    for (cgltf_size child = 0; child < node->children_count; child++) {
+        graphics_model_place(data, node->children[child], places, out);
+    }
+}
+
+static void graphics_model_places(GraphicsModel *model, const cgltf_data *data) {
+    if (model->places == NULL) {
+        model->places = calloc(data->nodes_count + 1, 16 * sizeof *model->places);
+    }
+    for (cgltf_size at = 0; at < data->nodes_count; at++) {
+        if (data->nodes[at].parent == NULL) {
+            graphics_model_place(data, &data->nodes[at], model->places, NULL);
+        }
+    }
+    model->pose++;
+}
+
+// Where joint `joint` of a part takes what follows it, from where it was
+// bound: a matrix by columns.
+static void graphics_joint_place(const GraphicsModel *model, const cgltf_data *data,
+                                 const GraphicsModelPart *part, size_t joint, float out[16]) {
+    const float *place = model->places + 16 * (part->node->skin->joints[joint] - data->nodes);
+    const float *bound = part->bound + 16 * joint;
+    for (int column = 0; column < 4; column++) {
+        for (int row = 0; row < 4; row++) {
+            float sum = 0;
+            for (int at = 0; at < 4; at++) {
+                sum += place[4 * at + row] * bound[4 * column + at];
+            }
+            out[4 * column + row] = sum;
+        }
+    }
+}
+
+// Makes a part's triangles in `made` from its vertices, with its node (or the
+// joints they follow) and its shapes as they are now, in the model's own
+// space; or in the node's own when `own`.
+static void graphics_model_pose(const GraphicsModel *model, const cgltf_data *data,
+                                const GraphicsModelPart *part, bool own, GraphicsShape *made) {
     const cgltf_node *node = part->node;
-    cgltf_float whole[16];
-    cgltf_node_transform_world(node, whole);
+    cgltf_float whole[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
+    if (!own) {
+        memcpy(whole, model->places + 16 * (node - data->nodes), sizeof whole);
+    }
     double cofactor[9];
     bool mirrored = graphics_model_cofactor(whole, cofactor) < 0;
     float *joints = NULL;
-    if (part->joints != NULL) {
-        // Where each joint takes what follows it, from where it was bound.
+    if (part->joints != NULL && !own) {
         const cgltf_skin *skin = node->skin;
         joints = malloc((skin->joints_count + 1) * 16 * sizeof *joints);
         for (cgltf_size joint = 0; joint < skin->joints_count; joint++) {
-            cgltf_float place[16], bound[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-            cgltf_node_transform_world(skin->joints[joint], place);
-            if (skin->inverse_bind_matrices != NULL) {
-                cgltf_accessor_read_float(skin->inverse_bind_matrices, joint, bound, 16);
-            }
-            for (int column = 0; column < 4; column++) {
-                for (int row = 0; row < 4; row++) {
-                    float sum = 0;
-                    for (int at = 0; at < 4; at++) {
-                        sum += place[4 * at + row] * bound[4 * column + at];
-                    }
-                    joints[joint * 16 + 4 * column + row] = sum;
-                }
-            }
+            graphics_joint_place(model, data, part, joint, joints + 16 * joint);
         }
         mirrored = false;
     }
@@ -3331,20 +4174,34 @@ static void graphics_model_pose(GraphicsModelPart *part) {
         out[6] = from[6];
         out[7] = from[7];
     }
-    // A mirroring matrix turns the triangles over: corners 1 and 2 of each
-    // swap places.
-    for (size_t corner = 0; corner < part->taken_count; corner++) {
+    free(joints);
+    size_t triangles = part->taken_count / 3;
+    size_t count = part->flat ? 3 * triangles : part->vertex_count;
+    size_t sides = part->two_sided ? 2 : 1;
+    made->count = made->index_count = 0;
+    graphics_corner_room(&made->corners, &made->capacity, 0, sides * count + 1,
+                         GRAPHICS_CORNER_FLOATS);
+    graphics_index_room(&made->indices, &made->index_capacity, 0, sides * 3 * triangles + 1);
+    for (size_t corner = 0; corner < 3 * triangles; corner++) {
+        // A mirroring matrix turns the triangles over: corners 1 and 2 of
+        // each swap places.
         size_t within = corner % 3;
         size_t taken = mirrored && within > 0 ? corner - within + (3 - within) : corner;
-        memcpy(part->corners + corner * 8, placed + (size_t)part->taken[taken] * 8,
-               8 * sizeof(float));
+        made->indices[corner] = part->flat ? (uint32_t)corner : part->taken[taken];
+        if (part->flat) {
+            memcpy(made->corners + corner * 8, placed + (size_t)part->taken[taken] * 8,
+                   8 * sizeof(float));
+        }
     }
-    part->count = part->taken_count;
+    if (!part->flat) {
+        memcpy(made->corners, placed, count * 8 * sizeof(float));
+    }
     free(placed);
-    free(joints);
+    made->count = count;
+    made->index_count = 3 * triangles;
     // Without normals: each triangle's own.
-    for (size_t first = 0; part->flat && first + 2 < part->count; first += 3) {
-        float *a = part->corners + first * 8, *b = a + 8, *c = b + 8;
+    for (size_t first = 0; part->flat && first + 2 < made->count; first += 3) {
+        float *a = made->corners + first * 8, *b = a + 8, *c = b + 8;
         double one[3], two[3], normal_of[3];
         for (int axis = 0; axis < 3; axis++) {
             one[axis] = b[axis] - a[axis];
@@ -3360,18 +4217,134 @@ static void graphics_model_pose(GraphicsModelPart *part) {
     }
     // Seen from both sides: each triangle again, turned over.
     if (part->two_sided) {
-        for (size_t first = 0; first + 2 < part->count; first += 3) {
-            for (int corner = 0; corner < 3; corner++) {
-                const float *from = part->corners + (first + (3 - corner) % 3) * 8;
-                float *to = part->corners + (part->count + first + corner) * 8;
-                memcpy(to, from, 8 * sizeof(float));
-                for (int axis = 3; axis < 6; axis++) {
-                    to[axis] = -to[axis];
-                }
+        for (size_t corner = 0; corner < count; corner++) {
+            float *to = made->corners + (count + corner) * 8;
+            memcpy(to, made->corners + corner * 8, 8 * sizeof(float));
+            for (int axis = 3; axis < 6; axis++) {
+                to[axis] = -to[axis];
             }
         }
-        part->count *= 2;
+        for (size_t corner = 0; corner < 3 * triangles; corner++) {
+            size_t within = corner % 3;
+            made->indices[3 * triangles + corner] =
+                (uint32_t)count + made->indices[corner - within + (3 - within) % 3];
+        }
+        made->count *= 2;
+        made->index_count *= 2;
     }
+}
+
+// Puts a part that follows joints among the skins, once.
+static void graphics_model_skin(GraphicsModelPart *part) {
+    GraphicsShape made = {0};
+    graphics_model_pose(NULL, NULL, part, true, &made);
+    size_t first = graphics_skins.count;
+    graphics_corner_room(&graphics_skins.corners, &graphics_skins.capacity, first, made.count,
+                         GRAPHICS_SKIN_FLOATS);
+    graphics_index_room(&graphics_skins.indices, &graphics_skins.index_capacity,
+                        graphics_skins.index_count, made.index_count);
+    for (size_t corner = 0; corner < made.count; corner++) {
+        float *out = graphics_skins.corners + (first + corner) * GRAPHICS_SKIN_FLOATS;
+        memcpy(out, made.corners + corner * GRAPHICS_CORNER_FLOATS,
+               GRAPHICS_CORNER_FLOATS * sizeof *out);
+        size_t vertex = corner % part->vertex_count;
+        for (int each = 0; each < 4; each++) {
+            out[8 + each] = part->joints[vertex * 4 + each];
+            out[12 + each] = part->weights[vertex * 4 + each];
+        }
+    }
+    for (size_t index = 0; index < made.index_count; index++) {
+        graphics_skins.indices[graphics_skins.index_count + index] =
+            made.indices[index] + (uint32_t)first;
+    }
+    part->skin = (GraphicsKeptShape){
+        .kind = GRAPHICS_SHAPE_MODEL,
+        .kept = true,
+        .skinned = true,
+        .first = first,
+        .corners = made.count,
+        .first_index = graphics_skins.index_count,
+        .indices = made.index_count,
+    };
+    graphics_skins.count += made.count;
+    graphics_skins.index_count += made.index_count;
+    free(made.corners);
+    free(made.indices);
+    // How far what follows each joint goes.
+    size_t joints = part->node->skin->joints_count;
+    part->reaches = calloc(joints + 1, 4 * sizeof *part->reaches);
+    float *followers = malloc((part->vertex_count + 1) * 3 * sizeof *followers);
+    for (size_t joint = 0; joint < joints; joint++) {
+        size_t count = 0;
+        for (size_t at = 0; at < 4 * part->vertex_count; at++) {
+            if (part->joints[at] == joint && part->weights[at] > 0) {
+                memcpy(followers + 3 * count, part->vertices + (at / 4) * 8, 3 * sizeof *followers);
+                count += count < part->vertex_count;
+            }
+        }
+        double *reach = part->reaches + 4 * joint;
+        reach[3] = -1;  // nothing follows it
+        if (count > 0) {
+            graphics_reach(followers, count, 3, reach, &reach[3]);
+        }
+    }
+    free(followers);
+}
+
+// Puts where the part's joints are now among the frame's, once a frame for
+// each moment, and how far its corners go then in its `skin`.
+static void graphics_model_joints(GraphicsFrame *frame, const GraphicsModel *model,
+                                  GraphicsModelPart *part) {
+    if (part->joints_frame == graphics_shapes.frame && part->joints_pose == model->pose) {
+        return;
+    }
+    size_t count = part->node->skin->joints_count;
+    graphics_corner_room(&frame->joints, &frame->joint_capacity, frame->joint_count, count,
+                         GRAPHICS_JOINT_FLOATS);
+    double low[3] = {0, 0, 0}, high[3] = {0, 0, 0};
+    bool any = false;
+    uint64_t hash = graphics_mix(0x51ab, (uint64_t)part->skin.first + 1);
+    for (size_t joint = 0; joint < count; joint++) {
+        float place[16];
+        graphics_joint_place(model, model->data, part, joint, place);
+        float *out = frame->joints + (frame->joint_count + joint) * GRAPHICS_JOINT_FLOATS;
+        double most = 0;
+        for (int column = 0; column < 4; column++) {
+            double length = 0;
+            for (int row = 0; row < 3; row++) {
+                out[4 * row + column] = place[4 * column + row];
+                length += (double)place[4 * column + row] * place[4 * column + row];
+                uint32_t bits;
+                memcpy(&bits, &place[4 * column + row], sizeof bits);
+                hash = graphics_mix(hash, bits);
+            }
+            // (No less than how much it stretches any way.)
+            most += column < 3 ? length : 0;
+        }
+        const double *reach = part->reaches + 4 * joint;
+        if (reach[3] < 0) {
+            continue;
+        }
+        double around = reach[3] * sqrt(most);
+        for (int row = 0; row < 3; row++) {
+            double at = place[row] * reach[0] + place[4 + row] * reach[1] +
+                        place[8 + row] * reach[2] + place[12 + row];
+            low[row] = !any || at - around < low[row] ? at - around : low[row];
+            high[row] = !any || at + around > high[row] ? at + around : high[row];
+        }
+        any = true;
+    }
+    double reach = 0;
+    for (int axis = 0; axis < 3; axis++) {
+        part->skin.center[axis] = (low[axis] + high[axis]) / 2;
+        reach += (high[axis] - low[axis]) * (high[axis] - low[axis]) / 4;
+    }
+    part->skin.reach = sqrt(reach);
+    part->skin.hash = hash;
+    part->first_joint = frame->joint_count;
+    part->joints_frame = graphics_shapes.frame;
+    part->joints_pose = model->pose;
+    frame->joint_count += count;
 }
 
 // Reads `size` numbers of a sampler at its key `key` (0 the value, -1 and 1
@@ -3533,9 +4506,7 @@ static void graphics_model_move(GraphicsModel *model, const char *name, double s
             break;
         }
     }
-    for (size_t at = 0; at < model->part_count; at++) {
-        graphics_model_pose(&model->parts[at]);
-    }
+    graphics_model_places(model, data);
 }
 
 // Reads a glTF file into `model`'s parts; false (with why on standard
@@ -3605,24 +4576,49 @@ static bool graphics_model_read(GraphicsModel *model, const String *bytes) {
             }
         }
     }
+    if (problem == NULL) {
+        graphics_model_places(model, data);
+    }
     for (size_t at = 0; problem == NULL && at < model->part_count; at++) {
         GraphicsModelPart *part = &model->parts[at];
-        graphics_model_pose(part);
-        if (!moves) {
-            // It stays as it is: what it is made of is not needed again.
-            free(part->vertices);
-            free(part->shapes);
-            free(part->weights);
-            free(part->taken);
-            free(part->joints);
-            part->vertices = part->shapes = part->weights = NULL;
-            part->taken = NULL;
-            part->joints = NULL;
-            part->node = NULL;
+        const cgltf_skin *skin = part->joints != NULL ? part->node->skin : NULL;
+        if (skin != NULL) {
+            part->bound = calloc(skin->joints_count + 1, 16 * sizeof *part->bound);
+            for (cgltf_size joint = 0; joint < skin->joints_count; joint++) {
+                float *bound = part->bound + 16 * joint;
+                bound[0] = bound[5] = bound[10] = bound[15] = 1;
+                if (skin->inverse_bind_matrices != NULL) {
+                    cgltf_accessor_read_float(skin->inverse_bind_matrices, joint, bound, 16);
+                }
+            }
         }
+        if (moves) {
+            if (skin != NULL && part->shape_count == 0 && !part->flat) {
+                graphics_model_skin(part);
+            }
+            continue;
+        }
+        // It stays as it is: its corners as they stand are all it needs.
+        GraphicsShape made = {0};
+        graphics_model_pose(model, data, part, false, &made);
+        free(part->vertices);
+        free(part->shapes);
+        free(part->weights);
+        free(part->taken);
+        free(part->joints);
+        free(part->bound);
+        part->vertices = made.corners;
+        part->vertex_count = made.count;
+        part->taken = made.indices;
+        part->taken_count = made.index_count;
+        part->shapes = part->weights = part->bound = NULL;
+        part->joints = NULL;
+        part->node = NULL;
     }
     if (data != NULL && !moves) {
         cgltf_free(data);
+        free(model->places);
+        model->places = NULL;
     }
     if (problem != NULL) {
         fprintf(stderr, "graphics: a model is %s\n", problem);
@@ -3664,19 +4660,88 @@ static GraphicsModel *graphics_frame_model(double index) {
     return model;
 }
 
+// The model whose part `graphics_shape_model` makes.
+static const GraphicsModel *graphics_posed_model;
+
 static void graphics_shape_model(GraphicsShape *shape, const double *numbers) {
     const GraphicsModelPart *part;
     memcpy(&part, numbers, sizeof part);
-    graphics_shape_copied(shape, part->corners, (size_t)numbers[1]);
+    if (part->node != NULL) {
+        const GraphicsModel *model = graphics_posed_model;
+        graphics_model_pose(model, model->data, part, numbers[1] != 0.0, shape);
+        return;
+    }
+    // Made when it was read.
+    graphics_corner_room(&shape->corners, &shape->capacity, 0, part->vertex_count + 1,
+                         GRAPHICS_CORNER_FLOATS);
+    graphics_index_room(&shape->indices, &shape->index_capacity, 0, part->taken_count + 1);
+    memcpy(shape->corners, part->vertices,
+           part->vertex_count * GRAPHICS_CORNER_FLOATS * sizeof(float));
+    memcpy(shape->indices, part->taken, part->taken_count * sizeof *part->taken);
+    shape->count = part->vertex_count;
+    shape->index_count = part->taken_count;
+}
+
+// Draws a part of a model as it is now, at `matrix`.
+static void graphics_model_part(GraphicsScene3 *scene, const double matrix[16],
+                                const GraphicsMaterial *material, const GraphicsModel *model,
+                                GraphicsModelPart *part) {
+    static const double whole[3] = {1, 1, 1};
+    double numbers[4] = {0, 1, 0, 0};
+    memcpy(numbers, &part, sizeof part);
+    if (part->node == NULL) {
+        graphics_draw_shape(scene, matrix, material,
+                            graphics_shape(scene, GRAPHICS_SHAPE_MODEL, numbers, 2, 0), whole);
+        return;
+    }
+    graphics_posed_model = model;
+    if (part->skin.kept && !scene->frame->picking) {
+        graphics_model_joints(scene->frame, model, part);
+        size_t before = scene->frame->placed_count;
+        graphics_draw_shape(scene, matrix, material, &part->skin, whole);
+        if (scene->frame->placed_count > before) {
+            scene->frame->placed[before * GRAPHICS_COPY_FLOATS + 27] = (float)part->first_joint;
+        }
+        return;
+    }
+    if (part->joints == NULL && part->shape_count == 0) {
+        // Moved as a whole by its node, when that turns, moves and scales it
+        // every way alike.
+        const float *place = model->places + 16 * (part->node - model->data->nodes);
+        double cofactor[9], node[16], lengths[3];
+        bool even = graphics_model_cofactor(place, cofactor) > 0;
+        for (int at = 0; at < 16; at++) {
+            node[at] = place[at];
+        }
+        for (int column = 0; column < 3; column++) {
+            const double *one = node + 4 * column, *two = node + 4 * ((column + 1) % 3);
+            lengths[column] = sqrt(one[0] * one[0] + one[1] * one[1] + one[2] * one[2]);
+            double lean = one[0] * two[0] + one[1] * two[1] + one[2] * two[2];
+            even = even && lengths[column] > 0 &&
+                   fabs(lengths[column] - lengths[0]) <= 1e-4 * lengths[0] &&
+                   fabs(lean) <= 1e-4 * lengths[0] * lengths[0];
+        }
+        if (even) {
+            double both[16];
+            graphics_multiply(matrix, node, both);
+            graphics_draw_shape(scene, both, material,
+                                graphics_shape(scene, GRAPHICS_SHAPE_MODEL, numbers, 2, 0), whole);
+            return;
+        }
+    }
+    numbers[1] = 0;
+    numbers[2] = (double)model->animation;
+    numbers[3] = model->moment;
+    graphics_draw_shape(scene, matrix, material,
+                        graphics_shape(scene, GRAPHICS_SHAPE_MODEL, numbers, 4, 0), whole);
 }
 
 // A model's triangles, through `matrix` and the camera, their colors
 // multiplied by `tint`.
 static void graphics_model(GraphicsScene3 *scene, const double matrix[16], const double tint[4],
                            const GraphicsModel *model) {
-    static const double whole[3] = {1, 1, 1};
     for (size_t index = 0; index < model->part_count; index++) {
-        const GraphicsModelPart *part = &model->parts[index];
+        GraphicsModelPart *part = &model->parts[index];
         GraphicsMaterial material = {
             .specular = part->specular,
             .shininess = part->shininess,
@@ -3695,15 +4760,7 @@ static void graphics_model(GraphicsScene3 *scene, const double matrix[16], const
             material.image = image->width > 0 ? image : NULL;
         }
         size_t first = scene->frame->vertex_count;
-        if (model->data == NULL) {
-            double numbers[2] = {0, (double)(part->count / 3 * 3)};
-            memcpy(numbers, &part, sizeof part);
-            graphics_draw_shape(scene, matrix, &material,
-                                graphics_shape(scene, GRAPHICS_SHAPE_MODEL, numbers, 2), whole);
-        } else {
-            // It moves: its corners change.
-            graphics_corners(scene, matrix, &material, part->corners, part->count / 3 * 3, whole);
-        }
+        graphics_model_part(scene, matrix, &material, model, part);
         graphics_solid_done(scene, first, &material, matrix + 12);
     }
 }
@@ -3822,7 +4879,7 @@ static GraphicsFont *graphics_frame_font(double index, int32_t *number) {
 typedef struct GraphicsGlyph {
     int32_t font, glyph;  // font -1: an empty slot
     int32_t generation;
-    int32_t x, y, width, height;
+    int32_t x, y, width, height, layer;
     double left, top;
     // An image, not a distance field: 1 to be colored as the text, 2 in its
     // own colors.
@@ -3882,28 +4939,24 @@ static const GraphicsGlyph *graphics_glyph(GraphicsFont *font, int32_t number, i
         stbtt_FreeSDF(field, NULL);
         return NULL;
     }
-    if (graphics_atlas.pixels == NULL) {
-        graphics_atlas.pixels = calloc((size_t)GRAPHICS_ATLAS * GRAPHICS_ATLAS, 4);
+    int32_t x = 0, y = 0, layer = 0;
+    if (!graphics_atlas_place(width, height, &x, &y, &layer)) {
+        stbtt_FreeSDF(field, NULL);
+        return NULL;
     }
-    int32_t x = 0, y = 0;
-    if (!graphics_atlas_place(width, height, &x, &y)) {
-        graphics_atlas_clear();
-        slot->generation = graphics_atlas.generation;
-        if (!graphics_atlas_place(width, height, &x, &y)) {
-            stbtt_FreeSDF(field, NULL);
-            return NULL;
-        }
-    }
+    // (It may have started over.)
+    slot->generation = graphics_atlas.generation;
     unsigned char *pixels = malloc((size_t)width * height * 4);
     for (int at = 0; at < width * height; at++) {
         pixels[at * 4] = pixels[at * 4 + 1] = pixels[at * 4 + 2] = 255;
         pixels[at * 4 + 3] = field[at];
     }
-    graphics_atlas_copy(pixels, width, height, x, y);
+    graphics_atlas_copy(pixels, width, height, x, y, layer);
     free(pixels);
     stbtt_FreeSDF(field, NULL);
     slot->x = x;
     slot->y = y;
+    slot->layer = layer;
     slot->width = width;
     slot->height = height;
     slot->left = left;
@@ -3943,28 +4996,24 @@ static const GraphicsGlyph *graphics_crisp_glyph(GraphicsFont *font, int32_t num
     }
     unsigned char *coverage = malloc((size_t)width * height);
     stbtt_MakeGlyphBitmap(&font->info, coverage, width, height, width, scale, scale, glyph);
-    if (graphics_atlas.pixels == NULL) {
-        graphics_atlas.pixels = calloc((size_t)GRAPHICS_ATLAS * GRAPHICS_ATLAS, 4);
+    int32_t x = 0, y = 0, layer = 0;
+    if (!graphics_atlas_place(width, height, &x, &y, &layer)) {
+        free(coverage);
+        return NULL;
     }
-    int32_t x = 0, y = 0;
-    if (!graphics_atlas_place(width, height, &x, &y)) {
-        graphics_atlas_clear();
-        slot->generation = graphics_atlas.generation;
-        if (!graphics_atlas_place(width, height, &x, &y)) {
-            free(coverage);
-            return NULL;
-        }
-    }
+    // (It may have started over.)
+    slot->generation = graphics_atlas.generation;
     unsigned char *pixels = malloc((size_t)width * height * 4);
     for (int at = 0; at < width * height; at++) {
         pixels[at * 4] = pixels[at * 4 + 1] = pixels[at * 4 + 2] = 255;
         pixels[at * 4 + 3] = coverage[at] >= GRAPHICS_CRISP_CUT ? 255 : 0;
     }
-    graphics_atlas_copy(pixels, width, height, x, y);
+    graphics_atlas_copy(pixels, width, height, x, y, layer);
     free(pixels);
     free(coverage);
     slot->x = x;
     slot->y = y;
+    slot->layer = layer;
     slot->width = width;
     slot->height = height;
     slot->left = left;
@@ -4273,17 +5322,17 @@ static void graphics_glyph_2d(void *context, const GraphicsGlyph *glyph, const d
     if (at->crisp) {
         graphics_snap(at->transform, &placed[0], &placed[1], &placed[2], &placed[3]);
     }
-    double corners[4][4];
-    graphics_glyph_corners(glyph, placed, corners);
+    const double about[4] = {(double)glyph->x / GRAPHICS_ATLAS, (double)glyph->y / GRAPHICS_ATLAS,
+                             (double)(glyph->x + glyph->width) / GRAPHICS_ATLAS,
+                             (double)(glyph->y + glyph->height) / GRAPHICS_ATLAS};
     const double own[4] = {1.0, 1.0, 1.0, at->color[3]};
-    static const int order[6] = {0, 1, 2, 0, 2, 3};
-    for (int index = 0; index < 6; index++) {
-        const double *corner = corners[order[index]];
-        double leaned = at->slant * (placed[4] - corner[1]);
-        graphics_point_2d(at->frame, at->transform, corner[0] + leaned, corner[1],
-                          glyph->image == 2 ? own : at->color, at->width, at->height, corner[2],
-                          corner[3], at->crisp ? 3.0 : glyph->image != 0 ? 1.0 : 2.0);
-    }
+    // It leans from its baseline.
+    placed[0] += at->slant * (placed[4] - placed[1] - placed[3]);
+    graphics_box_2d(at->frame, at->transform, placed, at->slant,
+                    glyph->image == 2 ? own : at->color,
+                    (at->crisp ? 3.0 : glyph->image != 0 ? 1.0 : 2.0) +
+                        GRAPHICS_LAYER * glyph->layer,
+                    about, 0.0, at->width, at->height);
 }
 
 typedef struct GraphicsText3D {
@@ -4315,7 +5364,7 @@ static void graphics_glyph_3d(void *context, const GraphicsGlyph *glyph, const d
                       glyph->image == 2 ? 1.0 : at->color[2], at->color[3]},
             .u = corner[2],
             .v = corner[3],
-            .textured = glyph->image != 0 ? 1.0 : 2.0,
+            .textured = (glyph->image != 0 ? 1.0 : 2.0) + GRAPHICS_LAYER * glyph->layer,
             .emissive = 1.0,
             .shininess = 1.0,
         };
@@ -4383,7 +5432,7 @@ static void graphics_glyph_crisp_3d(void *context, const GraphicsGlyph *glyph,
                       glyph->image == 2 ? 1.0 : at->color[2], at->color[3]},
             .u = corner[2],
             .v = corner[3],
-            .textured = 4.0,
+            .textured = 4.0 + GRAPHICS_LAYER * glyph->layer,
             .emissive = 1.0,
             .shininess = 1.0,
         };
@@ -4409,11 +5458,6 @@ typedef struct GraphicsMeasured {
 #define GRAPHICS_MEASURED 4096
 
 static GraphicsMeasured graphics_measured[GRAPHICS_MEASURED];
-
-static uint64_t graphics_mix(uint64_t hash, uint64_t bits) {
-    hash = (hash ^ bits) * 0x9e3779b97f4a7c15u;
-    return hash ^ (hash >> 32);
-}
 
 // The size of text (`graphics_measure` in Destrier): its width (`part` 0,
 // a small Int) or height (1), in the units of `size`, with `font` (empty for the
@@ -4483,7 +5527,7 @@ double destrier_graphics_measure(String *text, String *font_bytes, double size, 
 typedef struct GraphicsShadowMask {
     uint64_t key;
     int32_t generation;
-    int32_t x, y, width, height;  // in the atlas
+    int32_t x, y, width, height, layer;  // in the atlas
     double left, top, across, down;  // the mask's box, in the shape's space
 } GraphicsShadowMask;
 
@@ -4613,7 +5657,8 @@ typedef struct GraphicsShadowText {
 // A glyph's coverage, read from its distance field in the atlas.
 static void graphics_shadow_glyph(void *context, const GraphicsGlyph *glyph, const double box[5]) {
     GraphicsShadowText *at = context;
-    if (glyph->width <= 0 || glyph->height <= 0 || graphics_atlas.pixels == NULL) {
+    if (glyph->width <= 0 || glyph->height <= 0 ||
+        glyph->layer >= graphics_atlas.layer_count) {
         return;
     }
     double reach = at->slant * box[3];
@@ -4643,7 +5688,7 @@ static void graphics_shadow_glyph(void *context, const GraphicsGlyph *glyph, con
             }
             int32_t px = glyph->x + (int32_t)gx, py = glyph->y + (int32_t)gy;
             double distance =
-                graphics_atlas.pixels[((size_t)py * GRAPHICS_ATLAS + px) * 4 + 3] -
+                graphics_atlas.layers[glyph->layer].pixels[((size_t)py * GRAPHICS_ATLAS + px) * 4 + 3] -
                 (glyph->image != 0 ? 0.0 : 128.0);
             double covered = fmin(fmax(distance * per_pixel + edge, 0.0), 1.0);
             float *cell = at->coverage + (size_t)row * at->width + column;
@@ -4676,20 +5721,13 @@ static const GraphicsShadowMask *graphics_shadow_pack(uint64_t key, float *cover
         pixels[4 * index + 3] =
             (unsigned char)lrint(fmin(fmax(value, 0.0f), 1.0f) * 255.0);
     }
-    if (graphics_atlas.pixels == NULL) {
-        graphics_atlas.pixels = calloc((size_t)GRAPHICS_ATLAS * GRAPHICS_ATLAS, 4);
-    }
-    int32_t x = 0, y = 0;
-    bool placed = graphics_atlas_place(width, height, &x, &y);
-    if (!placed) {
-        graphics_atlas_clear();
-        placed = graphics_atlas_place(width, height, &x, &y);
-    }
+    int32_t x = 0, y = 0, layer = 0;
+    bool placed = graphics_atlas_place(width, height, &x, &y, &layer);
     GraphicsShadowMask *mask = &graphics_shadow_masks[graphics_shadow_next];
     graphics_shadow_next = (graphics_shadow_next + 1) % GRAPHICS_SHADOW_MASKS;
     *mask = (GraphicsShadowMask){0};
     if (placed) {
-        graphics_atlas_copy(pixels, width, height, x, y);
+        graphics_atlas_copy(pixels, width, height, x, y, layer);
         *mask = (GraphicsShadowMask){
             .key = key,
             .generation = graphics_atlas.generation,
@@ -4697,6 +5735,7 @@ static const GraphicsShadowMask *graphics_shadow_pack(uint64_t key, float *cover
             .y = y,
             .width = width,
             .height = height,
+            .layer = layer,
             .left = box[0],
             .top = box[1],
             .across = box[2],
@@ -4731,7 +5770,8 @@ static void graphics_shadow_draw(GraphicsFrame *frame, const double *transform,
                                  const GraphicsShadowMask *mask, const double *shadow,
                                  double width, double height) {
     GraphicsImage image = {
-        .x = mask->x, .y = mask->y, .width = mask->width, .height = mask->height};
+        .x = mask->x, .y = mask->y, .width = mask->width, .height = mask->height,
+        .layer = mask->layer};
     double place[4] = {mask->left + shadow[4], mask->top + shadow[5], mask->across, mask->down};
     static const double whole[4] = {0, 0, -1, -1};
     graphics_sprite(frame, transform, shadow, &image, place, whole, true, false, false, width,
@@ -4865,10 +5905,29 @@ static void graphics_light(GraphicsScene3 *scene, const double position[4], cons
     block[7] = (float)(count + 1);
 }
 
+// How much a matrix that scales every way alike does.
+static double graphics_scale_of(const double matrix[16]) {
+    return sqrt(matrix[0] * matrix[0] + matrix[1] * matrix[1] + matrix[2] * matrix[2]);
+}
+
 // Where a pose (at(3), rotate(3), scale) puts a solid, in the space `around`:
 // scaled, turned around x, y, then z, then moved.
 static void graphics_pose(const double around[16], const double *pose, double out[16]) {
     double s = pose[6];
+    if (pose[3] == 0.0 && pose[4] == 0.0 && pose[5] == 0.0) {
+        // Not turned, as most are.
+        double moved[3];
+        graphics_point_through(around, pose, moved);
+        for (int column = 0; column < 3; column++) {
+            for (int row = 0; row < 3; row++) {
+                out[4 * column + row] = around[4 * column + row] * s;
+            }
+            out[4 * column + 3] = 0.0;
+        }
+        memcpy(out + 12, moved, sizeof moved);
+        out[15] = 1.0;
+        return;
+    }
     double cx = cos(pose[3]), sx = sin(pose[3]);
     double cy = cos(pose[4]), sy = sin(pose[4]);
     double cz = cos(pose[5]), sz = sin(pose[5]);
@@ -4934,10 +5993,14 @@ static void graphics_label_3d(GraphicsScene3 *scene, const double *values, int64
     } else {
         // Measured first: glyphs are placed around the box's center.
         graphics_text_walk(&text, NULL, NULL, &drawn.box_width, &drawn.box_height);
+        // (Letters go a little out of their box.)
+        shown = frame->picking ||
+                !graphics_out_of_view(scene, center,
+                                      hypot(drawn.box_width, drawn.box_height) / 2 + text.size);
     }
     size_t first = frame->vertex_count;
     if (!shown) {
-        // Behind the eye: nothing to draw.
+        // Out of view: nothing to draw.
     } else if (frame->picking) {
         // A click anywhere on the label's box finds it.
         static const GraphicsGlyph whole = {.width = 1, .height = 1};
@@ -4994,10 +6057,11 @@ static int64_t graphics_solids(GraphicsScene3 *scene, const double *list, int64_
             GRAPHICS_NEED(20);
             if (own[3] > 0.0) {
                 graphics_draw_shape(scene, placed, &material,
-                                    graphics_shape(scene, GRAPHICS_SHAPE_ROUND_BOX, own, 4), whole);
+                                    graphics_shape(scene, GRAPHICS_SHAPE_ROUND_BOX, own, 4, 0),
+                                    whole);
             } else {
                 graphics_draw_shape(scene, placed, &material,
-                                    graphics_shape(scene, GRAPHICS_SHAPE_BOX, own, 0), own);
+                                    graphics_shape(scene, GRAPHICS_SHAPE_BOX, own, 0, 0), own);
             }
             at += 20;
             break;
@@ -5005,8 +6069,11 @@ static int64_t graphics_solids(GraphicsScene3 *scene, const double *list, int64_
         case GRAPHICS_SPHERE: {
             GRAPHICS_NEED(18);
             const double radius[3] = {own[0], own[0], own[0]};
+            double real = fabs(own[0]) * graphics_scale_of(placed);
+            int32_t sides = graphics_fitting_sides(scene, own[1], placed + 12, real, real, 48);
             graphics_draw_shape(scene, placed, &material,
-                                graphics_shape(scene, GRAPHICS_SHAPE_SPHERE, own + 1, 1), radius);
+                                graphics_shape(scene, GRAPHICS_SHAPE_SPHERE, own + 1, 0, sides),
+                                radius);
             at += 18;
             break;
         }
@@ -5014,23 +6081,63 @@ static int64_t graphics_solids(GraphicsScene3 *scene, const double *list, int64_
             GRAPHICS_NEED(18);
             const double size[3] = {own[0], 0.0, own[1]};
             graphics_draw_shape(scene, placed, &material,
-                                graphics_shape(scene, GRAPHICS_SHAPE_PLANE, own, 0), size);
+                                graphics_shape(scene, GRAPHICS_SHAPE_PLANE, own, 0, 0), size);
             at += 18;
             break;
         }
-        case GRAPHICS_SHAPE:
+        case GRAPHICS_SHAPE: {
             GRAPHICS_NEED(21);
+            int32_t kind = (int32_t)own[0], sides = 0;
+            // The radius of what is round, and how far the solid goes.
+            double radius = 0, around = 0;
+            switch (kind) {
+            case GRAPHICS_SHAPE_CYLINDER:
+                radius = fmax(own[1], own[2]);
+                around = hypot(radius, own[3] / 2);
+                break;
+            case GRAPHICS_SHAPE_TORUS:
+                radius = around = own[1] + own[2];
+                break;
+            case GRAPHICS_SHAPE_CAPSULE:
+                radius = own[1];
+                around = fmax(radius, own[2] / 2);
+                break;
+            case GRAPHICS_SHAPE_RING:
+                radius = around = own[2];
+                break;
+            default:
+                break;
+            }
+            if (kind != GRAPHICS_SHAPE_REGULAR) {
+                double scale = graphics_scale_of(placed);
+                sides = graphics_fitting_sides(scene, own[4], placed + 12, radius * scale,
+                                               around * scale, 48);
+            }
             graphics_draw_shape(scene, placed, &material,
-                                graphics_shape(scene, (int32_t)own[0], own + 1, 4), whole);
+                                graphics_shape(scene, kind, own + 1, 3, sides), whole);
             at += 21;
             break;
+        }
         case GRAPHICS_TUBE: {
             GRAPHICS_NEED(20);
             int64_t count = (int64_t)own[3];
             GRAPHICS_NEED(20 + 3 * count);
-            graphics_draw_shape(scene, placed, &material,
-                                graphics_shape(scene, GRAPHICS_SHAPE_TUBE, own, 4 + 3 * count),
-                                whole);
+            // As near as the nearest place it goes through.
+            int32_t sides = own[2] > 0.0 || count == 0 ? graphics_sides(own[2]) : 0;
+            if (sides == 0) {
+                double scale = graphics_scale_of(placed), nearest = 1e300;
+                for (int64_t point = 0; point < count; point++) {
+                    double place[3];
+                    graphics_point_through(placed, own + 4 + 3 * point, place);
+                    nearest = fmin(nearest, graphics_distance(place, scene->eye));
+                }
+                const double there[3] = {scene->eye[0] + nearest, scene->eye[1], scene->eye[2]};
+                sides = graphics_fitting_sides(scene, 0.0, there, own[0] * scale, own[0] * scale,
+                                               16);
+            }
+            graphics_draw_shape(
+                scene, placed, &material,
+                graphics_shape(scene, GRAPHICS_SHAPE_TUBE, own, 4 + 3 * count, sides), whole);
             at += 20 + 3 * count;
             break;
         }
@@ -5046,7 +6153,11 @@ static int64_t graphics_solids(GraphicsScene3 *scene, const double *list, int64_
             int64_t numbers = 5 + 3 * count + 3 * triangles + 3 * turned + 2 * located;
             GRAPHICS_NEED(16 + numbers);
             graphics_draw_shape(scene, placed, &material,
-                                graphics_shape(scene, GRAPHICS_SHAPE_MESH, own, numbers), whole);
+                                graphics_shape(scene,
+                                               material.image != NULL ? GRAPHICS_SHAPE_MESH
+                                                                      : GRAPHICS_SHAPE_PLAIN_MESH,
+                                               own, numbers, 0),
+                                whole);
             at += 16 + numbers;
             break;
         }
@@ -5097,7 +6208,9 @@ static int64_t graphics_solids(GraphicsScene3 *scene, const double *list, int64_
             frame->pick = (int32_t)values[13];
             const GraphicsImage *image = graphics_frame_image(values[7]);
             double length = sqrt(model[0] * model[0] + model[1] * model[1] + model[2] * model[2]);
-            if (image != NULL || frame->picking) {
+            if (frame->picking ||
+                (image != NULL &&
+                 !graphics_out_of_view(scene, center, hypot(values[8], values[9]) / 2 * length))) {
                 graphics_sprite_3d(scene, center, values[8] * length, values[9] * length,
                                    values[10], color, image, values[11] != 0.0, values[12] != 0.0);
             }
@@ -5243,6 +6356,8 @@ static int64_t graphics_scene(GraphicsFrame *frame, const double *list, int64_t 
     scene.first = (uint32_t)frame->vertex_count;
     static const double identity[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
     double size = values[24];
+    scene.shadowed = size > 0.0;
+    graphics_planes(&scene);
     at = graphics_solids(&scene, list, at + 25, length, identity, NULL);
     if (at < 0 || frame->picking) {
         return at;
@@ -5261,16 +6376,9 @@ static int64_t graphics_scene(GraphicsFrame *frame, const double *list, int64_t 
     return at;
 }
 
-// Turns a draw list into the frame's triangles, for a surface of `width` by
-// `height` logical pixels.
-static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t length, double width,
-                            double height) {
-    graphics_frame_reset(frame);
-    if (!frame->picking) {
-        graphics_shapes_frame();
-    }
-    int32_t flat = graphics_view(frame);  // 2D: no lights
-    graphics_segment(frame, 0, 0, flat);
+// Adds what a draw list holds to the frame; `flat` is the view of its 2D.
+static void graphics_encode_list(GraphicsFrame *frame, const double *list, int64_t length,
+                                 double width, double height, int32_t flat) {
     int64_t at = 0;
 #define GRAPHICS_NEED(count)                       \
     if ((count) < 0 || at + (count) > length) {    \
@@ -5339,16 +6447,30 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             GRAPHICS_NEED(21);
             int64_t dashes = (int64_t)list[at + 20];
             GRAPHICS_NEED(21 + dashes);
+            const double *box = list + at + 15, *fill = list + at + 6, *line = list + at + 10;
+            double radius = fmax(list[at + 19], 0.0), thick = list[at + 14];
+            // Its outline, for what must be cut into triangles.
             int64_t count = 0;
-            double *points = graphics_rounded(list + at + 15, list[at + 19], &count);
+            double *points = NULL;
             if (shadow != NULL) {
-                graphics_shadow_polygon(frame, list + at, points, count, shadow, width,
-                                        height);
+                points = graphics_rounded(box, radius, &count);
+                graphics_shadow_polygon(frame, list + at, points, count, shadow, width, height);
             }
-            graphics_polygon_fill(frame, list + at, points, count, list + at + 6, width,
-                                  height);
-            graphics_stroke(frame, list + at, points, count, true, list[at + 14],
-                            list + at + 10, list + at + 21, dashes, width, height);
+            if (fill[3] > 0.0 && radius <= 0.0) {
+                static const double none[4] = {0, 0, 0, 0};
+                graphics_box_2d(frame, list + at, box, 0.0, fill, 0.0, none, 0.0, width, height);
+            } else if (fill[3] > 0.0 &&
+                       !graphics_round(frame, list + at, box, radius, fill, 0.0, width, height)) {
+                points = points != NULL ? points : graphics_rounded(box, radius, &count);
+                graphics_polygon_fill(frame, list + at, points, count, fill, width, height);
+            }
+            if (thick > 0.0 && line[3] > 0.0 &&
+                !(dashes == 0 &&
+                  graphics_round(frame, list + at, box, radius, line, thick, width, height))) {
+                points = points != NULL ? points : graphics_rounded(box, radius, &count);
+                graphics_stroke(frame, list + at, points, count, true, thick, line,
+                                list + at + 21, dashes, width, height);
+            }
             free(points);
             at += 21 + dashes;
             break;
@@ -5357,22 +6479,38 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
             GRAPHICS_NEED(20);
             int64_t dashes = (int64_t)list[at + 19];
             GRAPHICS_NEED(20 + dashes);
-            const double *shape = list + at + 15;
+            const double *shape = list + at + 15, *fill = list + at + 6, *line = list + at + 10;
+            const double box[4] = {shape[0] - shape[2], shape[1] - shape[3], 2.0 * shape[2],
+                                   2.0 * shape[3]};
+            double thick = list[at + 14];
             enum { SIDES = 64 };
-            double points[2 * SIDES];
-            for (int side = 0; side < SIDES; side++) {
-                double angle = 2.0 * 3.14159265358979323846 * side / SIDES;
-                points[2 * side] = shape[0] + shape[2] * cos(angle);
-                points[2 * side + 1] = shape[1] + shape[3] * sin(angle);
-            }
+            double points[2 * SIDES];  // for what must be cut into triangles
+            bool made = false;
+#define GRAPHICS_ELLIPSE_POINTS()                                                  \
+    for (int side = 0; !made && side < SIDES; side++) {                            \
+        double angle = 2.0 * 3.14159265358979323846 * side / SIDES;                \
+        points[2 * side] = shape[0] + shape[2] * cos(angle);                       \
+        points[2 * side + 1] = shape[1] + shape[3] * sin(angle);                   \
+    }                                                                              \
+    made = true
             if (shadow != NULL) {
+                GRAPHICS_ELLIPSE_POINTS();
                 graphics_shadow_polygon(frame, list + at, points, SIDES, shadow, width,
                                         height);
             }
-            graphics_polygon_fill(frame, list + at, points, SIDES, list + at + 6, width,
-                                  height);
-            graphics_stroke(frame, list + at, points, SIDES, true, list[at + 14],
-                            list + at + 10, list + at + 20, dashes, width, height);
+            if (fill[3] > 0.0 &&
+                !graphics_round(frame, list + at, box, -1.0, fill, 0.0, width, height)) {
+                GRAPHICS_ELLIPSE_POINTS();
+                graphics_polygon_fill(frame, list + at, points, SIDES, fill, width, height);
+            }
+            if (thick > 0.0 && line[3] > 0.0 &&
+                !(dashes == 0 &&
+                  graphics_round(frame, list + at, box, -1.0, line, thick, width, height))) {
+                GRAPHICS_ELLIPSE_POINTS();
+                graphics_stroke(frame, list + at, points, SIDES, true, thick, line,
+                                list + at + 20, dashes, width, height);
+            }
+#undef GRAPHICS_ELLIPSE_POINTS
             at += 20 + dashes;
             break;
         }
@@ -5483,6 +6621,93 @@ static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t le
     }
 #undef GRAPHICS_NEED
 }
+
+// ----- How long frames take (`App.frame_times`) ---------------------------------
+
+static struct {
+    bool on;       // the app shows them
+    double since;  // when those being counted began, in milliseconds; below 0 before any
+    int frames;
+    double work;   // how long the program took for them, in milliseconds
+    char text[64];
+    double left, top;  // where they are shown: in the safe area's corner
+} graphics_times = {.since = -1};
+
+// A frame was made at `now` (milliseconds), the program having worked `work`
+// milliseconds on it; the text shown changes twice a second.
+static void graphics_timed(double now, double work) {
+    if (graphics_times.since < 0) {
+        graphics_times.since = now;
+        return;
+    }
+    graphics_times.frames++;
+    graphics_times.work += work;
+    double passed = now - graphics_times.since;
+    if (passed >= 500.0) {
+        snprintf(graphics_times.text, sizeof graphics_times.text, "%.0f fps, %.1f ms",
+                 graphics_times.frames * 1000.0 / passed,
+                 graphics_times.work / graphics_times.frames);
+        graphics_times.since = now;
+        graphics_times.frames = 0;
+        graphics_times.work = 0;
+    }
+}
+
+// Draws them over the frame, as a list of their own: a dark box, and the text
+// in it.
+static void graphics_times_show(GraphicsFrame *frame, double width, double height, int32_t flat) {
+    double size = graphics_canvas_on() ? 8 : 14, edge = size / 2;
+    size_t count = strlen(graphics_times.text);
+    double list[64 + sizeof graphics_times.text] = {
+        GRAPHICS_RECTANGLE, 1, 0, 0, 1, graphics_times.left, graphics_times.top,
+        0, 0, 0, 0.7, 0, 0, 0, 0, 0,
+        edge, edge, (double)count * size * 0.62 + size, 2 * size, edge, 0,
+        GRAPHICS_TEXT, 1, 0, 0, 1, graphics_times.left, graphics_times.top,
+        1, 1, 1, 1, -1, size, 0, 0, 1.25, 0, 0, 1, 2 * edge, edge + size * 0.375,
+        (double)count,
+    };
+    int64_t length = 44;
+    for (size_t index = 0; index < count; index++) {
+        list[length++] = graphics_times.text[index];
+    }
+    frame->clip_depth = 0;
+    graphics_encode_list(frame, list, length, width, height, flat);
+}
+
+static void graphics_encode_once(GraphicsFrame *frame, const double *list, int64_t length,
+                                 double width, double height) {
+    graphics_frame_reset(frame);
+    if (!frame->picking) {
+        graphics_shapes_frame();
+    }
+    int32_t flat = graphics_view(frame);  // 2D: no lights
+    graphics_segment(frame, 0, 0, flat);
+    graphics_encode_list(frame, list, length, width, height, flat);
+    if (graphics_times.on && !frame->picking && frame->problem == NULL) {
+        graphics_times_show(frame, width, height, flat);
+    }
+    graphics_quads_done(frame);
+}
+
+// Turns a draw list into the frame's triangles, for a surface of `width` by
+// `height` logical pixels. Again when the atlas started over meanwhile: what
+// came before then is elsewhere in it now.
+static void graphics_encode(GraphicsFrame *frame, const double *list, int64_t length,
+                            double width, double height) {
+    if (frame->picking) {
+        graphics_encode_once(frame, list, length, width, height);
+        return;
+    }
+    // (0 stands for none.)
+    graphics_atlas.frame += graphics_atlas.frame == UINT32_MAX ? 2 : 1;
+    int32_t generation;
+    int tries = 0;
+    do {
+        generation = graphics_atlas.generation;
+        graphics_encode_once(frame, list, length, width, height);
+    } while (generation != graphics_atlas.generation && ++tries < 3);
+}
+
 
 // ----- Events --------------------------------------------------------------------
 
@@ -5600,26 +6825,15 @@ static double graphics_drawn = 0;
 // their places are in.
 static uint64_t graphics_frame_hash(const List *list, const List *files, double width,
                                     double height) {
-    uint64_t hash = 1469598103934665603u ^ (uint64_t)(uint32_t)graphics_atlas.generation;
-    const uint64_t *numbers = (const uint64_t *)list->data;
-    for (int64_t index = 0; index < list->length; index++) {
-        hash = (hash ^ numbers[index]) * 1099511628211u;
-        hash ^= hash >> 29;
-    }
-    for (int64_t index = 0; index < files->length; index++) {
+    uint64_t hash = graphics_numbers_hash((const double *)list->data, list->length,
+                                          (uint64_t)(uint32_t)graphics_atlas.generation);
+    for (int64_t index = 0; files != NULL && index < files->length; index++) {
         const String *file = ((String **)files->data)[index];
-        hash = (hash ^ (uint64_t)(uintptr_t)file) * 1099511628211u;
-        hash = (hash ^ (uint64_t)file->length) * 1099511628211u;
-        hash ^= hash >> 29;
+        hash = graphics_mix(hash, (uint64_t)(uintptr_t)file);
+        hash = graphics_mix(hash, (uint64_t)file->length);
     }
-    uint64_t sides[2];
-    memcpy(&sides[0], &width, sizeof width);
-    memcpy(&sides[1], &height, sizeof height);
-    for (int side = 0; side < 2; side++) {
-        hash = (hash ^ sides[side]) * 1099511628211u;
-        hash ^= hash >> 29;
-    }
-    return hash;
+    const double about[3] = {width, height, graphics_density};
+    return graphics_numbers_hash(about, 3, hash);
 }
 
 // `hash` as a whole number JavaScript holds exactly, never 0.
@@ -5733,7 +6947,8 @@ static void graphics_clear(void) {
     for (size_t index = 0; index < graphics_models.count; index++) {
         GraphicsModel *model = &graphics_models.models[index];
         for (size_t part = 0; part < model->part_count; part++) {
-            free(model->parts[part].corners);
+            free(model->parts[part].vertices);
+            free(model->parts[part].taken);
             if (model->parts[part].texture != NULL) {
                 destrier_release(model->parts[part].texture);
             }
@@ -5750,8 +6965,11 @@ static void graphics_clear(void) {
         }
     }
     free(graphics_shapes.corners);
+    free(graphics_shapes.indices);
     graphics_shapes.corners = NULL;
+    graphics_shapes.indices = NULL;
     graphics_shapes.count = graphics_shapes.capacity = 0;
+    graphics_shapes.index_count = graphics_shapes.index_capacity = 0;
     graphics_shapes.generation++;
     for (size_t index = 0; index < graphics_fonts.count; index++) {
         if (graphics_fonts.fonts[index]->bytes != NULL) {
@@ -5821,6 +7039,10 @@ static struct {
     double place[4];
     double density;
 } graphics_canvas = {.density = 1.0};
+
+static bool graphics_canvas_on(void) {
+    return graphics_canvas.on;
+}
 
 // Places the canvas in a window of `width` by `height` logical pixels,
 // `graphics_canvas.pixel_width` by `pixel_height` device pixels.
@@ -5962,6 +7184,21 @@ static void graphics_send(const char *given) {
     }
     char rewritten[256];
     const char *event = graphics_canvas_event(given, rewritten, sizeof rewritten);
+    if (graphics_times.on) {
+        // "start" and "resize": the size, then the safe area's top, right,
+        // bottom and left.
+        const char *line = strchr(event, '\n');
+        double sizes[6] = {0};
+        bool sized = strncmp(event, "start\n", 6) == 0 || strncmp(event, "resize\n", 7) == 0;
+        for (int index = 0; sized && index < 6 && line != NULL; index++) {
+            sizes[index] = strtod(line + 1, NULL);
+            line = strchr(line + 1, '\n');
+        }
+        if (sized) {
+            graphics_times.top = sizes[2];
+            graphics_times.left = sizes[5];
+        }
+    }
     // A drop ("drop x y" then its files): its place in art pixels.
     char *dropped = NULL;
     if (graphics_canvas.on && strncmp(given, "drop\n", 5) == 0) {
@@ -6001,7 +7238,30 @@ static void graphics_send(const char *given) {
     free(dropped);
 }
 
-static void graphics_encode_last(double width, double height) {
+// What the frame encoded last is made of, and shows on.
+static uint64_t graphics_last = 0;
+
+static uint64_t graphics_last_hash(double width, double height) {
+    uint64_t hash = graphics_frame_hash(graphics_list, graphics_images_list, width, height);
+    const double about[6] = {graphics_canvas.pixel_width, graphics_canvas.pixel_height,
+                             graphics_canvas.place[0],    graphics_canvas.place[1],
+                             graphics_canvas.place[2],    graphics_canvas.place[3]};
+    hash = graphics_numbers_hash(about, 6, hash);
+    for (const char *at = graphics_times.text; graphics_times.on && *at != '\0'; at++) {
+        hash = graphics_mix(hash, (uint64_t)(unsigned char)*at);
+    }
+    return hash;
+}
+
+// Encodes the app's last frame, unless it is the one encoded before and
+// `again` is false: then it gives false, and there is nothing to draw.
+static bool graphics_encode_last(double width, double height, bool again) {
+    // Pixels for each logical one (an app with a canvas has one of its own
+    // pixels for each).
+    graphics_density = graphics_canvas.on                                   ? 1.0
+                       : graphics_canvas.pixel_width > 0.0 && width > 0.0
+                           ? graphics_canvas.pixel_width / width
+                           : 1.0;
     if (graphics_canvas.on) {
         width = graphics_canvas.width;
         height = graphics_canvas.height;
@@ -6009,13 +7269,22 @@ static void graphics_encode_last(double width, double height) {
     if (graphics_list == NULL) {
         graphics_frame_reset(&graphics_frame);
         graphics_segment(&graphics_frame, 0, 0, graphics_view(&graphics_frame));
-        return;
+        return true;
+    }
+    int32_t generation = graphics_atlas.generation;
+    uint64_t asked = graphics_last_hash(width, height);
+    if (!again && graphics_last == asked) {
+        return false;
     }
     graphics_encode(&graphics_frame, (const double *)graphics_list->data, graphics_list->length,
                     width, height);
     if (graphics_frame.problem != NULL) {
         fprintf(stderr, "graphics: %s\n", graphics_frame.problem);
     }
+    // (Again when the atlas started over meanwhile.)
+    graphics_last =
+        generation == graphics_atlas.generation ? asked : graphics_last_hash(width, height);
+    return true;
 }
 
 // What `App.start()` gives: the window's title, its size in logical pixels,
@@ -6023,7 +7292,8 @@ static void graphics_encode_last(double width, double height) {
 // button (`on_back`), its canvas (width and height in art pixels, 0 for
 // none; whole scales only, 1 or 0; the border's color, r g b; grown or
 // not), whether it wants gamepads, and changes of the device's preferences,
-// one per line.
+// the most pixels it draws for each logical one (0 for all there are), and
+// whether it shows how long its frames take, one per line.
 typedef struct GraphicsSettings {
     char title[256];
     int width;
@@ -6032,10 +7302,11 @@ typedef struct GraphicsSettings {
     int back;
     int gamepads;  // the app has `on_gamepad`
     int preferences;  // the app has `on_preferences`
+    double ratio;     // `max_pixel_ratio`, 0 for none
 } GraphicsSettings;
 
 static GraphicsSettings graphics_settings_read(String *text) {
-    GraphicsSettings settings = {"Destrier", 800, 600, 0, 0, 0, 0};
+    GraphicsSettings settings = {"Destrier", 800, 600, 0, 0, 0, 0, 0};
     const char *line = text->bytes;
     const char *end = text->bytes + text->length;
     int index = 0;
@@ -6073,6 +7344,10 @@ static GraphicsSettings graphics_settings_read(String *text) {
             settings.gamepads = atoi(line);
         } else if (index == 13) {
             settings.preferences = atoi(line);
+        } else if (index == 14) {
+            settings.ratio = fmax(strtod(line, NULL), 0.0);
+        } else if (index == 15) {
+            graphics_times.on = atoi(line) != 0;
         }
         index++;
         line = stop + 1;
@@ -6118,18 +7393,20 @@ destrier_graphics_settings(void) {
     if (!graphics_started) {
         return "";
     }
-    snprintf(text, sizeof text, "%s\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%.9g\n%.9g\n%.9g\n%d\n%d",
+    snprintf(text, sizeof text,
+             "%s\n%d\n%d\n%d\n%d\n%d\n%d\n%d\n%.9g\n%.9g\n%.9g\n%d\n%d\n%.9g\n%d",
              graphics_web_settings.title, graphics_web_settings.width,
              graphics_web_settings.height, graphics_web_settings.frames,
              graphics_web_settings.back, graphics_canvas.on ? graphics_canvas.width : 0,
              graphics_canvas.on ? graphics_canvas.height : 0, graphics_canvas.whole ? 1 : 0,
              graphics_canvas.border[0], graphics_canvas.border[1], graphics_canvas.border[2],
-             graphics_canvas.grow ? 1 : 0, graphics_web_settings.gamepads ? 1 : 0);
+             graphics_canvas.grow ? 1 : 0, graphics_web_settings.gamepads ? 1 : 0,
+             graphics_web_settings.ratio, graphics_times.on ? 1 : 0);
     return text;
 }
 
 // The page's canvas is `width` by `height` device pixels (told before each
-// "start" or "resize" event, for an app with a canvas of fixed size).
+// "start" or "resize" event).
 __attribute__((export_name("destrier_graphics_set_pixels"))) void
 destrier_graphics_set_pixels(double width, double height) {
     graphics_canvas.pixel_width = width;
@@ -6149,7 +7426,8 @@ destrier_graphics_canvas_place(void) {
 
 // Answers the event in `bytes` (from `destrier_page_buffer`, freed here), and
 // encodes the frame for a canvas of `width` by `height` logical pixels. Gives
-// the number of segments (or -1 for a malformed frame).
+// the number of segments (or -1 for a malformed frame, -2 when the frame is
+// the one encoded before).
 __attribute__((export_name("destrier_graphics_event"))) int32_t
 destrier_graphics_event(char *bytes, int32_t length, double width, double height) {
     char *event = malloc((size_t)length + 1);
@@ -6159,8 +7437,17 @@ destrier_graphics_event(char *bytes, int32_t length, double width, double height
     graphics_send(event);
     free(event);
     fflush(stderr);
-    graphics_encode_last(width, height);
+    if (!graphics_encode_last(width, height, false)) {
+        return -2;
+    }
     return graphics_frame.problem != NULL ? -1 : (int32_t)graphics_frame.segment_count;
+}
+
+// For `App.frame_times`: a frame was shown at `now`, after `work`
+// milliseconds of the program and the drawing.
+__attribute__((export_name("destrier_graphics_timed"))) void
+destrier_graphics_timed(double now, double work) {
+    graphics_timed(now, work);
 }
 
 __attribute__((export_name("destrier_graphics_vertices"))) float *destrier_graphics_vertices(void) {
@@ -6182,20 +7469,46 @@ destrier_graphics_copy_count(void) {
     return (int32_t)graphics_frame.copy_count;
 }
 
-// The corners of the shapes kept (GRAPHICS_CORNER_FLOATS floats each), how
-// many, and their generation: the ones already there change only with it.
-__attribute__((export_name("destrier_graphics_shapes"))) float *destrier_graphics_shapes(void) {
-    return graphics_shapes.corners;
+// The rest of what the frame draws, by number (0 its quads, 1 the corners and
+// 2 the indices of its own shapes, 3 where its joints are, 4 the corners and
+// 5 the indices of the shapes kept, 6 and 7 the same of the parts that
+// follow joints): where it is, and how many numbers it has.
+__attribute__((export_name("destrier_graphics_part"))) const void *
+destrier_graphics_part(int32_t part) {
+    const void *parts[] = {graphics_frame.quads,    graphics_frame.loose,
+                           graphics_frame.loose_indices, graphics_frame.joints,
+                           graphics_shapes.corners, graphics_shapes.indices,
+                           graphics_skins.corners,  graphics_skins.indices};
+    return parts[part];
 }
 
-__attribute__((export_name("destrier_graphics_shape_count"))) int32_t
-destrier_graphics_shape_count(void) {
-    return (int32_t)graphics_shapes.count;
+__attribute__((export_name("destrier_graphics_part_length"))) int32_t
+destrier_graphics_part_length(int32_t part) {
+    const size_t lengths[] = {graphics_frame.quad_count * GRAPHICS_QUAD_FLOATS,
+                              graphics_frame.loose_count * GRAPHICS_CORNER_FLOATS,
+                              graphics_frame.loose_index_count,
+                              graphics_frame.joint_count * GRAPHICS_JOINT_FLOATS,
+                              graphics_shapes.count * GRAPHICS_CORNER_FLOATS,
+                              graphics_shapes.index_count,
+                              graphics_skins.count * GRAPHICS_SKIN_FLOATS,
+                              graphics_skins.index_count};
+    return (int32_t)lengths[part];
 }
 
+// The generation of the shapes kept: the ones already there change only with
+// it.
 __attribute__((export_name("destrier_graphics_shape_generation"))) int32_t
 destrier_graphics_shape_generation(void) {
     return graphics_shapes.generation;
+}
+
+// What the frame's shadow map holds, as a number telling maps apart, or 0
+// when it must be drawn whatever it is.
+__attribute__((export_name("destrier_graphics_shadow_map"))) double
+destrier_graphics_shadow_map(void) {
+    return graphics_frame.shadowed == 1 && graphics_frame.shadow_map != 0
+               ? graphics_hash_number(graphics_frame.shadow_map)
+               : 0;
 }
 
 __attribute__((export_name("destrier_graphics_segments"))) GraphicsSegment *
@@ -6217,35 +7530,46 @@ destrier_graphics_view_count(void) {
     return (int32_t)graphics_frame.view_count;
 }
 
-// The atlas's pixels (GRAPHICS_ATLAS squared, RGBA), or 0 before any image.
-__attribute__((export_name("destrier_graphics_atlas"))) unsigned char *
-destrier_graphics_atlas(void) {
-    return graphics_atlas.pixels;
+// The atlas's layers, and the pixels of one (GRAPHICS_ATLAS squared, RGBA).
+__attribute__((export_name("destrier_graphics_atlas_layers"))) int32_t
+destrier_graphics_atlas_layers(void) {
+    return graphics_atlas.layer_count;
 }
 
-// The rows of the atlas changed since the last call, as top * 65536 +
-// bottom (bottom excluded), or 0 when none did; the page copies them to its
-// texture.
+__attribute__((export_name("destrier_graphics_atlas"))) unsigned char *
+destrier_graphics_atlas(int32_t layer) {
+    return graphics_atlas.layers[layer].pixels;
+}
+
+// The rows of a layer of the atlas that hold something.
+__attribute__((export_name("destrier_graphics_atlas_rows"))) int32_t
+destrier_graphics_atlas_rows(int32_t layer) {
+    return graphics_atlas_rows(layer);
+}
+
 // The page says which frame the drawing it asks for next shows (the number
-// `destrier_graphics_drawn` gave for it, 0 for none).
+// `destrier_graphics_drawn` gave for it, 0 for none), and how many device
+// pixels it has for each logical one.
 __attribute__((export_name("destrier_graphics_known"))) void
-destrier_graphics_known(double frame) {
+destrier_graphics_known(double frame, double density) {
     graphics_known = frame;
+    graphics_density = density > 0.0 ? density : 1.0;
 }
 
 __attribute__((export_name("destrier_graphics_drawn"))) double destrier_graphics_drawn(void) {
     return graphics_drawn;
 }
 
+// The rows of a layer of the atlas changed since the last call, as top *
+// 65536 + bottom (bottom excluded), or 0 when none did; the page copies them
+// to its texture.
 __attribute__((export_name("destrier_graphics_atlas_changed"))) int32_t
-destrier_graphics_atlas_changed(void) {
-    if (graphics_atlas.dirty_bottom <= graphics_atlas.dirty_top) {
-        return 0;
-    }
-    int32_t changed = graphics_atlas.dirty_top * 65536 + graphics_atlas.dirty_bottom;
-    graphics_atlas.dirty_top = GRAPHICS_ATLAS;
-    graphics_atlas.dirty_bottom = 0;
-    return changed;
+destrier_graphics_atlas_changed(int32_t layer) {
+    int32_t top = graphics_atlas.layers[layer].dirty_top;
+    int32_t bottom = graphics_atlas.layers[layer].dirty_bottom;
+    graphics_atlas.layers[layer].dirty_top = GRAPHICS_ATLAS;
+    graphics_atlas.layers[layer].dirty_bottom = 0;
+    return bottom > top ? top * 65536 + bottom : 0;
 }
 
 // The title the last frame gave, or "" when it gave none.
@@ -6437,6 +7761,7 @@ static struct {
     const char *(*GetKeyName)(uint32_t key);
     bool (*SetWindowTitle)(SDLWindow *window, const char *title);
     uint64_t (*GetTicksNS)(void);
+    void (*DelayNS)(uint64_t nanoseconds);
     bool (*StartTextInput)(SDLWindow *window);
     bool (*SetClipboardText)(const char *text);
     char *(*GetClipboardText)(void);
@@ -6523,6 +7848,8 @@ static SDLWindow *graphics_window = NULL;
     X(RenderPassEncoderSetPipeline)           \
     X(RenderPassEncoderSetVertexBuffer)       \
     X(RenderPassEncoderDraw)                  \
+    X(RenderPassEncoderSetIndexBuffer)        \
+    X(RenderPassEncoderDrawIndexed)           \
     X(RenderPassEncoderEnd)                   \
     X(RenderPassEncoderRelease)               \
     X(BufferMapAsync)                         \
@@ -6639,6 +7966,7 @@ static void graphics_load_sdl(void) {
         dlsym(library, "SDL_SetWindowRelativeMouseMode");
     *(void **)&sdl.GetWindowSafeArea = dlsym(library, "SDL_GetWindowSafeArea");
     *(void **)&sdl.AddEventWatch = dlsym(library, "SDL_AddEventWatch");
+    *(void **)&sdl.DelayNS = dlsym(library, "SDL_DelayNS");
     *(void **)&sdl.PushEvent = dlsym(library, "SDL_PushEvent");
     *(void **)&sdl.GetAndroidJNIEnv = dlsym(library, "SDL_GetAndroidJNIEnv");
     *(void **)&sdl.GetAndroidActivity = dlsym(library, "SDL_GetAndroidActivity");
@@ -6682,6 +8010,36 @@ static _Noreturn void graphics_fail(const char *message) {
     exit(1);
 }
 
+// A buffer of the GPU's, and how many bytes it has room for.
+typedef struct GraphicsBuffer {
+    WGPUBuffer buffer;
+    uint64_t size;
+} GraphicsBuffer;
+
+// Shapes in the GPU's memory: their corners and their indices, as far as it
+// has them of a generation.
+typedef struct GraphicsStore {
+    GraphicsBuffer corners, indices;
+    size_t corner_count, index_count;
+    int32_t generation;
+} GraphicsStore;
+
+// The vertex shaders, by where what is drawn is.
+enum {
+    GRAPHICS_DRAW_VERTICES,
+    GRAPHICS_DRAW_QUADS,
+    GRAPHICS_DRAW_COPIES,
+    GRAPHICS_DRAW_SKINS,
+    GRAPHICS_DRAWS,
+};
+
+static int graphics_draw_of(const GraphicsSegment *segment) {
+    return segment->copies == 0                        ? GRAPHICS_DRAW_VERTICES
+           : segment->source == GRAPHICS_FROM_QUADS ? GRAPHICS_DRAW_QUADS
+           : segment->source == GRAPHICS_FROM_SKINS ? GRAPHICS_DRAW_SKINS
+                                                    : GRAPHICS_DRAW_COPIES;
+}
+
 // The GPU's state: one device, a pipeline for each way of drawing (made when
 // first needed), the vertex buffer, the scenes' uniforms, the atlas, and the
 // textures drawn into (4x multisampled, with depth).
@@ -6695,21 +8053,15 @@ static struct {
     WGPUBindGroupLayout bindings;
     WGPUShaderModule shader;
     WGPUPipelineLayout layout;
-    // How each kind of segment is drawn, then the same for copies of shapes.
-    WGPURenderPipeline kinds[2][GRAPHICS_KINDS];
-    WGPUBuffer vertices;
-    uint64_t vertex_size;
-    WGPUBuffer copies;
-    uint64_t copy_size;
-    // The shapes kept, as far as it has them of a generation.
-    WGPUBuffer shapes;
-    uint64_t shape_size;
-    size_t shape_count;
-    int32_t shape_generation;
-    WGPUBuffer uniforms;
-    uint64_t uniform_size;
+    WGPURenderPipeline kinds[GRAPHICS_DRAWS][GRAPHICS_KINDS];
+    // The frame's own.
+    GraphicsBuffer vertices, quads, copies, uniforms, joints;
+    // The shapes kept, those of the frame alone, and the parts of models that
+    // follow joints.
+    GraphicsStore shapes, loose, skins;
     WGPUTexture atlas;
     WGPUTextureView atlas_view;
+    int32_t atlas_layers;
     WGPUSampler sampler;
     WGPUBindGroup group;     // the uniforms, the atlas, the shadow map and their samplers
     // The shadow map (one texel until a scene wants shadows), and what draws
@@ -6718,23 +8070,30 @@ static struct {
     WGPUTextureView shadow_view;
     WGPUSampler shadow_sampler;
     WGPUBindGroupLayout shadow_bindings;
-    WGPURenderPipeline shadow_pipeline;
-    WGPURenderPipeline copy_shadow_pipeline;
-    WGPUBindGroup shadow_group;  // the uniforms alone
+    WGPURenderPipeline shadow_pipelines[GRAPHICS_DRAWS];
+    WGPUBindGroup shadow_group;  // the uniforms and the joints
+    uint64_t shadow_held;        // what the map holds (`GraphicsFrame.shadow_map`), or 0
     uint32_t width, height;  // in pixels
     WGPUTexture color;       // multisampled
     WGPUTexture depth;
     WGPUTexture target;      // off screen only
+    // An app that limits its resolution (`max_pixel_ratio`) is drawn on
+    // `small`, this share of the size (0 or 1: all of it), then shown in the
+    // window, smoothed.
+    double share;
+    uint32_t small_width, small_height;
+    WGPUTexture small;
+    WGPURenderPipeline smooth_blit;
     // An app with a canvas of fixed size: its pipelines (one sample), the
     // canvas and its depth, and what shows it scaled in the window.
-    WGPURenderPipeline art_kinds[2][GRAPHICS_KINDS];
+    WGPURenderPipeline art_kinds[GRAPHICS_DRAWS][GRAPHICS_KINDS];
     WGPUTexture art;
     WGPUTextureView art_view;
     WGPUTexture art_depth;
     uint32_t art_width, art_height;  // the size the canvas's textures have
     WGPURenderPipeline blit;
     WGPUBindGroupLayout blit_bindings;
-    WGPUBindGroup blit_group;
+    WGPUBindGroup blit_group;   // shows `art`, or `small`
 } gpu;
 
 #define GRAPHICS_SAMPLES 4
@@ -6751,10 +8110,11 @@ static const char graphics_shader[] =
     "    camera: mat4x4f,\n"
     "}\n"
     "@group(0) @binding(0) var<uniform> scene: View;\n"
-    "@group(0) @binding(1) var atlas: texture_2d<f32>;\n"
+    "@group(0) @binding(1) var atlas: texture_2d_array<f32>;\n"
     "@group(0) @binding(2) var atlas_sampler: sampler;\n"
     "@group(0) @binding(3) var shadow_map: texture_depth_2d;\n"
     "@group(0) @binding(4) var shadow_sampler: sampler_comparison;\n"
+    "@group(0) @binding(5) var<storage, read> joints: array<vec4f>;\n"
     "struct Out {\n"
     "    @builtin(position) position: vec4f,\n"
     "    @location(0) color: vec4f,\n"
@@ -6773,14 +8133,31 @@ static const char graphics_shader[] =
     "    out.world = world;\n"
     "    return out;\n"
     "}\n"
+    "// The corner of a quad: left top, right top, left bottom, and the other half.\n"
+    "fn quad_corner(index: u32) -> vec2f {\n"
+    "    return vec2f(f32(index == 1u || index > 3u), f32(index == 2u || index == 3u || index == 5u));\n"
+    "}\n"
+    "@vertex fn quad_vertex(@builtin(vertex_index) index: u32, @location(0) sides: vec4f,\n"
+    "        @location(1) rest: vec4f, @location(2) color: vec4f,\n"
+    "        @location(3) about: vec4f) -> Out {\n"
+    "    let corner = quad_corner(index);\n"
+    "    var out: Out;\n"
+    "    out.position = vec4f(sides.xy + sides.zw * corner.x + rest.xy * corner.y, 0.0, 1.0);\n"
+    "    out.color = color;\n"
+    "    if (rest.z == 5.0) {\n"
+    "        out.surface = vec4f((corner * 2.0 - 1.0) * (about.xy + about.w), rest.z, 1.0);\n"
+    "        out.normal = vec4f(about.xyz, rest.w);\n"
+    "    } else {\n"
+    "        out.surface = vec4f(mix(about.xy, about.zw, corner), rest.z, 1.0);\n"
+    "    }\n"
+    "    return out;\n"
+    "}\n"
     "struct Copy {\n"
     "    @location(3) across: vec4f, @location(4) up: vec4f, @location(5) toward: vec4f,\n"
     "    @location(6) stretch: vec4f, @location(7) color: vec4f, @location(8) image: vec4f,\n"
     "    @location(9) light: vec4f,\n"
     "}\n"
-    "@vertex fn copy_vertex(@location(0) corner: vec3f, @location(1) normal: vec3f,\n"
-    "        @location(2) place: vec2f, copy: Copy) -> Out {\n"
-    "    let at = vec4f(corner * copy.stretch.xyz, 1.0);\n"
+    "fn copied(at: vec4f, normal: vec3f, place: vec2f, copy: Copy) -> Out {\n"
     "    let near = vec3f(dot(copy.across, at), dot(copy.up, at), dot(copy.toward, at));\n"
     "    var out: Out;\n"
     "    out.position = scene.camera * vec4f(near, 1.0);\n"
@@ -6790,6 +8167,32 @@ static const char graphics_shader[] =
     "        dot(copy.toward.xyz, normal), copy.light.y);\n"
     "    out.world = vec4f(near + scene.eye.xyz, copy.light.z);\n"
     "    return out;\n"
+    "}\n"
+    "@vertex fn copy_vertex(@location(0) corner: vec3f, @location(1) normal: vec3f,\n"
+    "        @location(2) place: vec2f, copy: Copy) -> Out {\n"
+    "    return copied(vec4f(corner * copy.stretch.xyz, 1.0), normal, place, copy);\n"
+    "}\n"
+    "// Where the joints a corner follows take it: three rows of a matrix.\n"
+    "fn joined(first: f32, follows: vec4f, shares: vec4f) -> array<vec4f, 3> {\n"
+    "    var rows: array<vec4f, 3>;\n"
+    "    for (var each = 0; each < 4; each++) {\n"
+    "        let at = u32(first + follows[each]) * 3u;\n"
+    "        for (var row = 0u; row < 3u; row++) {\n"
+    "            rows[row] += joints[at + row] * shares[each];\n"
+    "        }\n"
+    "    }\n"
+    "    return rows;\n"
+    "}\n"
+    "@vertex fn skin_vertex(@location(0) corner: vec3f, @location(1) normal: vec3f,\n"
+    "        @location(2) place: vec2f, copy: Copy, @location(10) follows: vec4f,\n"
+    "        @location(11) shares: vec4f) -> Out {\n"
+    "    let rows = joined(copy.light.w, follows, shares);\n"
+    "    let at = vec4f(corner, 1.0);\n"
+    "    let turned = vec3f(dot(cross(rows[1].xyz, rows[2].xyz), normal),\n"
+    "        dot(cross(rows[2].xyz, rows[0].xyz), normal),\n"
+    "        dot(cross(rows[0].xyz, rows[1].xyz), normal));\n"
+    "    return copied(vec4f(dot(rows[0], at), dot(rows[1], at), dot(rows[2], at), 1.0),\n"
+    "        turned / max(length(turned), 1e-12), place, copy);\n"
     "}\n"
     "// How much of the main light reaches a point: the shadow map around it,\n"
     "// nine times smoothed.\n"
@@ -6815,31 +8218,73 @@ static const char graphics_shader[] =
     "fn around_light(way: vec3f) -> vec3f {\n"
     "    return mix(scene.ground.rgb, scene.ambient.rgb, clamp(way.y * 0.5 + 0.5, 0.0, 1.0));\n"
     "}\n"
-    "@fragment fn fragment_main(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4f {\n"
-    "    let filtered = textureSample(atlas, atlas_sampler, in.surface.xy);\n"
-    "    let texel = vec2i(floor(in.surface.xy * 2048.0));\n"
-    "    let blocky = textureLoad(atlas, clamp(texel, vec2i(0), vec2i(2047)), 0);\n"
-    "    let bumped = in.surface.z > 9.5;\n"
-    "    let sampled = select(filtered, blocky, in.surface.z > 2.5 && !bumped);\n"
-    "    let across = dpdx(in.world.xyz);\n"
-    "    let down = dpdy(in.world.xyz);\n"
-    "    let across_image = dpdx(in.surface.xy);\n"
-    "    let down_image = dpdy(in.surface.xy);\n"
-    "    let edge = max(fwidth(filtered.a), 0.0001) * 0.75;\n"
-    "    var base = in.color * mix(vec4f(1.0), sampled, min(in.surface.z, 1.0));\n"
-    "    if (in.surface.z > 1.5 && in.surface.z < 2.5) {\n"
+    "// The color of a pixel before any light. What it changes by to the next\n"
+    "// pixels is told, as it cannot be asked for in a branch.\n"
+    "fn painted(in: Out, across: vec2f, down: vec2f) -> vec4f {\n"
+    "    let layer = i32(floor((in.surface.z + 0.5) / 16.0));\n"
+    "    let textured = in.surface.z - f32(layer) * 16.0;\n"
+    "    if (textured < 0.5) {\n"
+    "        return in.color;\n"
+    "    }\n"
+    "    let place = in.surface.xy;\n"
+    "    if (textured > 4.5 && textured < 5.5) {\n"
+    "        // Round: how far the pixel is from the edge, in pixels, below 0\n"
+    "        // inside.\n"
+    "        let pixel = max(sqrt(abs(across.x * down.y - across.y * down.x)), 1e-12);\n"
+    "        var far: f32;\n"
+    "        if (in.normal.z < 0.0) {\n"
+    "            let share = place / in.normal.xy;\n"
+    "            let near = length(share);\n"
+    "            far = near * (near - 1.0) / max(length(share / in.normal.xy), 1e-12);\n"
+    "        } else {\n"
+    "            let out = abs(place) - in.normal.xy + in.normal.z;\n"
+    "            far = length(max(out, vec2f(0.0))) + min(max(out.x, out.y), 0.0) - in.normal.z;\n"
+    "        }\n"
+    "        let ring = in.normal.w * 0.5;\n"
+    "        var covered = clamp(0.5 + (ring - far) / pixel, 0.0, 1.0);\n"
+    "        if (ring > 0.0) {\n"
+    "            covered -= clamp(0.5 - (ring + far) / pixel, 0.0, 1.0);\n"
+    "        }\n"
+    "        return vec4f(in.color.rgb, in.color.a * covered);\n"
+    "    }\n"
+    "    if (textured > 2.5 && textured < 4.5) {\n"
+    "        // Each pixel of the image a block.\n"
+    "        let texel = clamp(vec2i(floor(place * 2048.0)), vec2i(0), vec2i(2047));\n"
+    "        let blocky = textureLoad(atlas, texel, layer, 0);\n"
+    "        if (textured > 3.5 && blocky.a < 0.5) {\n"
+    "            discard;\n"
+    "        }\n"
+    "        return in.color * blocky;\n"
+    "    }\n"
+    "    let sampled = textureSampleLevel(atlas, atlas_sampler, place, layer, 0.0);\n"
+    "    if (textured > 1.5 && textured < 2.5) {\n"
+    "        // A letter: its atlas tells how far its edge is.\n"
+    "        let right = textureSampleLevel(atlas, atlas_sampler, place + across, layer, 0.0).a;\n"
+    "        let below = textureSampleLevel(atlas, atlas_sampler, place + down, layer, 0.0).a;\n"
+    "        let edge = max(abs(right - sampled.a) + abs(below - sampled.a), 0.0001) * 0.75;\n"
     "        let coverage = smoothstep(0.5 - edge, 0.5 + edge, sampled.a);\n"
     "        if (coverage < 0.004) {\n"
     "            discard;\n"
     "        }\n"
-    "        base = vec4f(in.color.rgb, in.color.a * coverage);\n"
+    "        return vec4f(in.color.rgb, in.color.a * coverage);\n"
     "    }\n"
-    "    if (in.surface.z > 3.5 && !bumped && sampled.a < 0.5) {\n"
-    "        discard;\n"
-    "    }\n"
-    "    if (scene.eye.w < 0.5) {\n"
-    "        return base;\n"
-    "    }\n"
+    "    return in.color * sampled;\n"
+    "}\n"
+    "// In 2D, that is all.\n"
+    "@fragment fn flat_fragment(in: Out) -> @location(0) vec4f {\n"
+    "    let across = dpdx(in.surface.xy);\n"
+    "    let down = dpdy(in.surface.xy);\n"
+    "    return painted(in, across, down);\n"
+    "}\n"
+    "@fragment fn fragment_main(in: Out, @builtin(front_facing) front: bool) -> @location(0) vec4f {\n"
+    "    let across = dpdx(in.world.xyz);\n"
+    "    let down = dpdy(in.world.xyz);\n"
+    "    let across_image = dpdx(in.surface.xy);\n"
+    "    let down_image = dpdy(in.surface.xy);\n"
+    "    var base = painted(in, across_image, down_image);\n"
+    "    let layer = i32(floor((in.surface.z + 0.5) / 16.0));\n"
+    "    let textured = in.surface.z - f32(layer) * 16.0;\n"
+    "    let bumped = textured > 9.5;\n"
     "    let glow = in.surface.w > 3.5;\n"
     "    let kind = in.surface.w - select(0.0, 4.0, glow);\n"
     "    if (kind < 0.5 || kind > 1.5) {\n"
@@ -6855,8 +8300,8 @@ static const char graphics_shader[] =
     "        if (bumped) {\n"
     "            // Which way the image goes along the surface, from how both\n"
     "            // change between pixels.\n"
-    "            let below = in.surface.xy + vec2f(0.0, in.surface.z - 10.0);\n"
-    "            let slope = textureSampleLevel(atlas, atlas_sampler, below, 0.0).xyz * 2.0 - 1.0;\n"
+    "            let below = in.surface.xy + vec2f(0.0, textured - 10.0);\n"
+    "            let slope = textureSampleLevel(atlas, atlas_sampler, below, layer, 0.0).xyz * 2.0 - 1.0;\n"
     "            let one = cross(down, normal);\n"
     "            let other = cross(normal, across);\n"
     "            let way = sign(dot(across, one));\n"
@@ -6951,6 +8396,7 @@ static const char graphics_shadow_shader[] =
     "    camera: mat4x4f,\n"
     "}\n"
     "@group(0) @binding(0) var<uniform> scene: View;\n"
+    "@group(0) @binding(5) var<storage, read> joints: array<vec4f>;\n"
     "@vertex fn shadow_vertex(@location(4) world: vec4f) -> @builtin(position) vec4f {\n"
     "    return scene.shadow * vec4f(world.xyz, 1.0);\n"
     "}\n"
@@ -6960,12 +8406,28 @@ static const char graphics_shadow_shader[] =
     "    let at = vec4f(corner * stretch.xyz, 1.0);\n"
     "    let near = vec3f(dot(across, at), dot(up, at), dot(toward, at));\n"
     "    return scene.shadow * vec4f(near + scene.eye.xyz, 1.0);\n"
+    "}\n"
+    "@vertex fn skin_shadow_vertex(@location(0) corner: vec3f, @location(3) across: vec4f,\n"
+    "        @location(4) up: vec4f, @location(5) toward: vec4f, @location(9) light: vec4f,\n"
+    "        @location(10) follows: vec4f,\n"
+    "        @location(11) shares: vec4f) -> @builtin(position) vec4f {\n"
+    "    var at = vec4f(0.0, 0.0, 0.0, 1.0);\n"
+    "    for (var each = 0; each < 4; each++) {\n"
+    "        let joint = u32(light.w + follows[each]) * 3u;\n"
+    "        for (var row = 0u; row < 3u; row++) {\n"
+    "            at[row] += dot(joints[joint + row], vec4f(corner, 1.0)) * shares[each];\n"
+    "        }\n"
+    "    }\n"
+    "    let near = vec3f(dot(across, at), dot(up, at), dot(toward, at));\n"
+    "    return scene.shadow * vec4f(near + scene.eye.xyz, 1.0);\n"
     "}\n";
 
 // Shows a canvas of fixed size in the viewport (the place of the canvas in
 // the window), each of its pixels a block: one triangle over the viewport.
 static const char graphics_blit_shader[] =
+    "// Shows what was drawn off screen in the viewport: one triangle over it.\n"
     "@group(0) @binding(0) var art: texture_2d<f32>;\n"
+    "@group(0) @binding(1) var art_sampler: sampler;\n"
     "struct Out { @builtin(position) position: vec4f, @location(0) place: vec2f }\n"
     "@vertex fn blit_vertex(@builtin(vertex_index) index: u32) -> Out {\n"
     "    let corner = vec2f(f32((index << 1u) & 2u), f32(index & 2u));\n"
@@ -6974,10 +8436,15 @@ static const char graphics_blit_shader[] =
     "    out.place = corner;\n"
     "    return out;\n"
     "}\n"
+    "// A canvas of fixed size, each of its pixels a block.\n"
     "@fragment fn blit_fragment(in: Out) -> @location(0) vec4f {\n"
     "    let size = vec2f(textureDimensions(art));\n"
     "    let texel = clamp(floor(in.place * size), vec2f(0.0), size - 1.0);\n"
     "    return vec4f(textureLoad(art, vec2i(texel), 0).rgb, 1.0);\n"
+    "}\n"
+    "// A frame drawn with fewer pixels than the window has, smoothed.\n"
+    "@fragment fn smooth_fragment(in: Out) -> @location(0) vec4f {\n"
+    "    return textureSampleLevel(art, art_sampler, in.place, 0.0);\n"
     "}\n";
 
 static void graphics_adapter_found(WGPURequestAdapterStatus status, WGPUAdapter adapter,
@@ -7020,12 +8487,14 @@ static void graphics_uncaptured(WGPUDevice const *device, WGPUErrorType type,
             message.data != NULL ? message.data : "");
 }
 
-// How the vertex shaders read copies of shapes: the corners, then a row per
-// copy.
-static const WGPUVertexAttribute graphics_corner_attributes[3] = {
+// How the vertex shaders read copies of shapes: the corners (then the joints
+// they follow), then a row per copy.
+static const WGPUVertexAttribute graphics_corner_attributes[5] = {
     {.format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0},
     {.format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1},
     {.format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2},
+    {.format = WGPUVertexFormat_Float32x4, .offset = 32, .shaderLocation = 10},
+    {.format = WGPUVertexFormat_Float32x4, .offset = 48, .shaderLocation = 11},
 };
 static const WGPUVertexAttribute graphics_copy_attributes[7] = {
     {.format = WGPUVertexFormat_Float32x4, .offset = 0, .shaderLocation = 3},
@@ -7036,39 +8505,54 @@ static const WGPUVertexAttribute graphics_copy_attributes[7] = {
     {.format = WGPUVertexFormat_Float32x4, .offset = 80, .shaderLocation = 8},
     {.format = WGPUVertexFormat_Float32x4, .offset = 96, .shaderLocation = 9},
 };
-// (The shadow map's reads the first corner attribute and the first four of
-// a copy.)
-static const WGPUVertexBufferLayout graphics_copy_buffers[2] = {
-    {.stepMode = WGPUVertexStepMode_Vertex,
-     .arrayStride = GRAPHICS_CORNER_FLOATS * sizeof(float),
-     .attributeCount = 3,
-     .attributes = graphics_corner_attributes},
-    {.stepMode = WGPUVertexStepMode_Instance,
-     .arrayStride = GRAPHICS_COPY_FLOATS * sizeof(float),
-     .attributeCount = 7,
-     .attributes = graphics_copy_attributes},
+// Those of vertices, and of quads.
+static const WGPUVertexAttribute graphics_plain_attributes[5] = {
+    {.format = WGPUVertexFormat_Float32x4, .offset = 0, .shaderLocation = 0},
+    {.format = WGPUVertexFormat_Float32x4, .offset = 16, .shaderLocation = 1},
+    {.format = WGPUVertexFormat_Float32x4, .offset = 32, .shaderLocation = 2},
+    {.format = WGPUVertexFormat_Float32x4, .offset = 48, .shaderLocation = 3},
+    {.format = WGPUVertexFormat_Float32x4, .offset = 64, .shaderLocation = 4},
 };
 
-// The pipeline drawing segments of `kind`: vertices, or copies of shapes.
-static WGPURenderPipeline graphics_pipeline(int32_t kind, bool copies, uint32_t samples) {
+// The buffers each vertex shader reads (GRAPHICS_DRAW_...). (Those of the
+// shadow map read some of the attributes.)
+static const WGPUVertexBufferLayout graphics_draw_buffers[GRAPHICS_DRAWS][2] = {
+    [GRAPHICS_DRAW_VERTICES] = {{.stepMode = WGPUVertexStepMode_Vertex,
+                                 .arrayStride = GRAPHICS_VERTEX_FLOATS * sizeof(float),
+                                 .attributeCount = 5,
+                                 .attributes = graphics_plain_attributes}},
+    [GRAPHICS_DRAW_QUADS] = {{.stepMode = WGPUVertexStepMode_Instance,
+                              .arrayStride = GRAPHICS_QUAD_FLOATS * sizeof(float),
+                              .attributeCount = 4,
+                              .attributes = graphics_plain_attributes}},
+    [GRAPHICS_DRAW_COPIES] = {{.stepMode = WGPUVertexStepMode_Vertex,
+                               .arrayStride = GRAPHICS_CORNER_FLOATS * sizeof(float),
+                               .attributeCount = 3,
+                               .attributes = graphics_corner_attributes},
+                              {.stepMode = WGPUVertexStepMode_Instance,
+                               .arrayStride = GRAPHICS_COPY_FLOATS * sizeof(float),
+                               .attributeCount = 7,
+                               .attributes = graphics_copy_attributes}},
+    [GRAPHICS_DRAW_SKINS] = {{.stepMode = WGPUVertexStepMode_Vertex,
+                              .arrayStride = GRAPHICS_SKIN_FLOATS * sizeof(float),
+                              .attributeCount = 5,
+                              .attributes = graphics_corner_attributes},
+                             {.stepMode = WGPUVertexStepMode_Instance,
+                              .arrayStride = GRAPHICS_COPY_FLOATS * sizeof(float),
+                              .attributeCount = 7,
+                              .attributes = graphics_copy_attributes}},
+};
+static const size_t graphics_draw_buffer_counts[GRAPHICS_DRAWS] = {1, 1, 2, 2};
+
+// The pipeline drawing segments of `kind` whose vertices the shader `draw`
+// gives (GRAPHICS_DRAW_...).
+static WGPURenderPipeline graphics_pipeline(int32_t kind, int draw, uint32_t samples) {
+    static const char *const vertex_shaders[GRAPHICS_DRAWS] = {"vertex_main", "quad_vertex",
+                                                               "copy_vertex", "skin_vertex"};
     bool depth = kind != GRAPHICS_FLAT;
     bool writes = kind == GRAPHICS_SOLID || kind == GRAPHICS_SOLID_TWO_SIDED;
     bool glows = kind == GRAPHICS_GLOWING || kind == GRAPHICS_GLOWING_TWO_SIDED;
     bool culls = kind == GRAPHICS_SOLID || kind == GRAPHICS_CLEAR_SOLID || kind == GRAPHICS_GLOWING;
-    WGPUVertexAttribute attributes[5];
-    for (uint32_t index = 0; index < 5; index++) {
-        attributes[index] = (WGPUVertexAttribute){
-            .format = WGPUVertexFormat_Float32x4,
-            .offset = 16 * index,
-            .shaderLocation = index,
-        };
-    }
-    WGPUVertexBufferLayout buffer = {
-        .stepMode = WGPUVertexStepMode_Vertex,
-        .arrayStride = GRAPHICS_VERTEX_FLOATS * sizeof(float),
-        .attributeCount = 5,
-        .attributes = attributes,
-    };
     WGPUBlendState blend = {
         .color = {.operation = WGPUBlendOperation_Add,
                   .srcFactor = WGPUBlendFactor_SrcAlpha,
@@ -7084,7 +8568,7 @@ static WGPURenderPipeline graphics_pipeline(int32_t kind, bool copies, uint32_t 
     };
     WGPUFragmentState fragment = {
         .module = gpu.shader,
-        .entryPoint = graphics_text("fragment_main"),
+        .entryPoint = graphics_text(depth ? "fragment_main" : "flat_fragment"),
         .targetCount = 1,
         .targets = &target,
     };
@@ -7107,9 +8591,9 @@ static WGPURenderPipeline graphics_pipeline(int32_t kind, bool copies, uint32_t 
         .label = graphics_text(depth ? "destrier 3d" : "destrier 2d"),
         .layout = gpu.layout,
         .vertex = {.module = gpu.shader,
-                   .entryPoint = graphics_text(copies ? "copy_vertex" : "vertex_main"),
-                   .bufferCount = copies ? 2 : 1,
-                   .buffers = copies ? graphics_copy_buffers : &buffer},
+                   .entryPoint = graphics_text(vertex_shaders[draw]),
+                   .bufferCount = graphics_draw_buffer_counts[draw],
+                   .buffers = graphics_draw_buffers[draw]},
         .primitive = {.topology = WGPUPrimitiveTopology_TriangleList,
                       .stripIndexFormat = WGPUIndexFormat_Undefined,
                       .frontFace = WGPUFrontFace_CCW,
@@ -7121,11 +8605,22 @@ static WGPURenderPipeline graphics_pipeline(int32_t kind, bool copies, uint32_t 
     return wgpu.DeviceCreateRenderPipeline(gpu.device, &descriptor);
 }
 
+// The bind group showing `view`, scaled, instead of the one before.
+static void graphics_blit_from(WGPUTextureView view) {
+    if (gpu.blit_group != NULL) {
+        wgpu.BindGroupRelease(gpu.blit_group);
+    }
+    WGPUBindGroupEntry bound[2] = {{.binding = 0, .textureView = view},
+                                   {.binding = 1, .sampler = gpu.sampler}};
+    WGPUBindGroupDescriptor group = {
+        .layout = gpu.blit_bindings, .entryCount = 2, .entries = bound};
+    gpu.blit_group = wgpu.DeviceCreateBindGroup(gpu.device, &group);
+}
+
 // The canvas of fixed size's textures, at its size now (again when a
 // canvas that grows changes size), and the bind group showing it.
 static void graphics_art_textures(void) {
     if (gpu.art != NULL) {
-        wgpu.BindGroupRelease(gpu.blit_group);
         wgpu.TextureViewRelease(gpu.art_view);
         wgpu.TextureRelease(gpu.art);
         wgpu.TextureRelease(gpu.art_depth);
@@ -7146,21 +8641,22 @@ static void graphics_art_textures(void) {
     depth.usage = WGPUTextureUsage_RenderAttachment;
     depth.format = WGPUTextureFormat_Depth24Plus;
     gpu.art_depth = wgpu.DeviceCreateTexture(gpu.device, &depth);
-    WGPUBindGroupEntry bound = {.binding = 0, .textureView = gpu.art_view};
-    WGPUBindGroupDescriptor group = {
-        .layout = gpu.blit_bindings, .entryCount = 1, .entries = &bound};
-    gpu.blit_group = wgpu.DeviceCreateBindGroup(gpu.device, &group);
+    graphics_blit_from(gpu.art_view);
 }
 
-// The canvas of fixed size, and the pipeline showing it.
-static void graphics_start_art(void) {
-    WGPUBindGroupLayoutEntry entry = {
-        .binding = 0,
-        .visibility = WGPUShaderStage_Fragment,
-        .texture = {.sampleType = WGPUTextureSampleType_UnfilterableFloat,
-                    .viewDimension = WGPUTextureViewDimension_2D},
+// The pipelines showing what was drawn off screen: a canvas of fixed size,
+// or a frame with fewer pixels than the window.
+static void graphics_start_blit(void) {
+    WGPUBindGroupLayoutEntry entries[2] = {
+        {.binding = 0,
+         .visibility = WGPUShaderStage_Fragment,
+         .texture = {.sampleType = WGPUTextureSampleType_Float,
+                     .viewDimension = WGPUTextureViewDimension_2D}},
+        {.binding = 1,
+         .visibility = WGPUShaderStage_Fragment,
+         .sampler = {.type = WGPUSamplerBindingType_Filtering}},
     };
-    WGPUBindGroupLayoutDescriptor bindings = {.entryCount = 1, .entries = &entry};
+    WGPUBindGroupLayoutDescriptor bindings = {.entryCount = 2, .entries = entries};
     gpu.blit_bindings = wgpu.DeviceCreateBindGroupLayout(gpu.device, &bindings);
     WGPUPipelineLayoutDescriptor layout_descriptor = {.bindGroupLayoutCount = 1,
                                                       .bindGroupLayouts = &gpu.blit_bindings};
@@ -7191,8 +8687,9 @@ static void graphics_start_art(void) {
         .fragment = &fragment,
     };
     gpu.blit = wgpu.DeviceCreateRenderPipeline(gpu.device, &descriptor);
+    fragment.entryPoint = graphics_text("smooth_fragment");
+    gpu.smooth_blit = wgpu.DeviceCreateRenderPipeline(gpu.device, &descriptor);
     wgpu.ShaderModuleRelease(blit);
-    graphics_art_textures();
 }
 
 // The device, and the pipelines for `format`.
@@ -7254,19 +8751,24 @@ static void graphics_size_shadow_map(uint32_t side) {
     };
     gpu.shadow_map = wgpu.DeviceCreateTexture(gpu.device, &map);
     gpu.shadow_view = wgpu.TextureCreateView(gpu.shadow_map, NULL);
+    gpu.shadow_held = 0;
 }
 
 // What draws the shadow map, the first time a scene has shadows. Both sides
 // of a solid cast: a plane has only one.
 static void graphics_start_shadows(void) {
     graphics_size_shadow_map(GRAPHICS_SHADOW_MAP);
-    WGPUBindGroupLayoutEntry entry = {
-        .binding = 0,
-        .visibility = WGPUShaderStage_Vertex,
-        .buffer = {.type = WGPUBufferBindingType_Uniform,
-                   .hasDynamicOffset = true,
-                   .minBindingSize = GRAPHICS_VIEW_BYTES}};
-    WGPUBindGroupLayoutDescriptor bindings = {.entryCount = 1, .entries = &entry};
+    WGPUBindGroupLayoutEntry entries[2] = {
+        {.binding = 0,
+         .visibility = WGPUShaderStage_Vertex,
+         .buffer = {.type = WGPUBufferBindingType_Uniform,
+                    .hasDynamicOffset = true,
+                    .minBindingSize = GRAPHICS_VIEW_BYTES}},
+        {.binding = 5,
+         .visibility = WGPUShaderStage_Vertex,
+         .buffer = {.type = WGPUBufferBindingType_ReadOnlyStorage}},
+    };
+    WGPUBindGroupLayoutDescriptor bindings = {.entryCount = 2, .entries = entries};
     gpu.shadow_bindings = wgpu.DeviceCreateBindGroupLayout(gpu.device, &bindings);
     WGPUPipelineLayoutDescriptor layout_descriptor = {.bindGroupLayoutCount = 1,
                                                       .bindGroupLayouts = &gpu.shadow_bindings};
@@ -7277,14 +8779,6 @@ static void graphics_start_shadows(void) {
     WGPUShaderModuleDescriptor module = {.nextInChain = &source.chain,
                                          .label = graphics_text("destrier shadows")};
     WGPUShaderModule shader = wgpu.DeviceCreateShaderModule(gpu.device, &module);
-    WGPUVertexAttribute world = {
-        .format = WGPUVertexFormat_Float32x4, .offset = 64, .shaderLocation = 4};
-    WGPUVertexBufferLayout buffer = {
-        .stepMode = WGPUVertexStepMode_Vertex,
-        .arrayStride = GRAPHICS_VERTEX_FLOATS * sizeof(float),
-        .attributeCount = 1,
-        .attributes = &world,
-    };
     WGPUStencilFaceState keep = {.compare = WGPUCompareFunction_Always,
                                  .failOp = WGPUStencilOperation_Keep,
                                  .depthFailOp = WGPUStencilOperation_Keep,
@@ -7299,10 +8793,7 @@ static void graphics_start_shadows(void) {
     WGPURenderPipelineDescriptor descriptor = {
         .label = graphics_text("destrier shadows"),
         .layout = wgpu.DeviceCreatePipelineLayout(gpu.device, &layout_descriptor),
-        .vertex = {.module = shader,
-                   .entryPoint = graphics_text("shadow_vertex"),
-                   .bufferCount = 1,
-                   .buffers = &buffer},
+        .vertex = {.module = shader},
         .primitive = {.topology = WGPUPrimitiveTopology_TriangleList,
                       .stripIndexFormat = WGPUIndexFormat_Undefined,
                       .frontFace = WGPUFrontFace_CCW,
@@ -7310,21 +8801,45 @@ static void graphics_start_shadows(void) {
         .depthStencil = &depth,
         .multisample = {.count = 1, .mask = 0xFFFFFFFF},
     };
-    gpu.shadow_pipeline = wgpu.DeviceCreateRenderPipeline(gpu.device, &descriptor);
-    descriptor.vertex.entryPoint = graphics_text("copy_shadow_vertex");
-    descriptor.vertex.bufferCount = 2;
-    descriptor.vertex.buffers = graphics_copy_buffers;
-    gpu.copy_shadow_pipeline = wgpu.DeviceCreateRenderPipeline(gpu.device, &descriptor);
+    static const char *const vertex_shaders[GRAPHICS_DRAWS] = {
+        "shadow_vertex", NULL, "copy_shadow_vertex", "skin_shadow_vertex"};
+    for (int draw = 0; draw < GRAPHICS_DRAWS; draw++) {
+        if (vertex_shaders[draw] != NULL) {
+            descriptor.vertex.entryPoint = graphics_text(vertex_shaders[draw]);
+            descriptor.vertex.bufferCount = graphics_draw_buffer_counts[draw];
+            descriptor.vertex.buffers = graphics_draw_buffers[draw];
+            gpu.shadow_pipelines[draw] = wgpu.DeviceCreateRenderPipeline(gpu.device, &descriptor);
+        }
+    }
     wgpu.ShaderModuleRelease(shader);
 }
 
-// Draws the copies of a shape that `segment` holds.
-static void graphics_draw_copies(WGPURenderPassEncoder pass, const GraphicsSegment *segment) {
+// Draws what `segment` holds, its pipeline set.
+static void graphics_draw_segment(WGPURenderPassEncoder pass, const GraphicsSegment *segment) {
+    int draw = graphics_draw_of(segment);
+    if (draw == GRAPHICS_DRAW_VERTICES) {
+        wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, gpu.vertices.buffer, 0, gpu.vertices.size);
+        wgpu.RenderPassEncoderDraw(pass, segment->count, 1, segment->first, 0);
+        return;
+    }
+    if (draw == GRAPHICS_DRAW_QUADS) {
+        uint64_t stride = sizeof(GraphicsQuad);
+        wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, gpu.quads.buffer,
+                                              segment->copy_first * stride,
+                                              segment->copies * stride);
+        wgpu.RenderPassEncoderDraw(pass, segment->count, segment->copies, 0, 0);
+        return;
+    }
+    const GraphicsStore *store = segment->source == GRAPHICS_FROM_LOOSE   ? &gpu.loose
+                                 : segment->source == GRAPHICS_FROM_SKINS ? &gpu.skins
+                                                                          : &gpu.shapes;
     uint64_t stride = GRAPHICS_COPY_FLOATS * sizeof(float);
-    wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, gpu.shapes, 0, gpu.shape_size);
-    wgpu.RenderPassEncoderSetVertexBuffer(pass, 1, gpu.copies, segment->copy_first * stride,
+    wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, store->corners.buffer, 0, store->corners.size);
+    wgpu.RenderPassEncoderSetVertexBuffer(pass, 1, gpu.copies.buffer, segment->copy_first * stride,
                                           segment->copies * stride);
-    wgpu.RenderPassEncoderDraw(pass, segment->count, segment->copies, segment->first, 0);
+    wgpu.RenderPassEncoderSetIndexBuffer(pass, store->indices.buffer, WGPUIndexFormat_Uint32, 0,
+                                         store->indices.size);
+    wgpu.RenderPassEncoderDrawIndexed(pass, segment->count, segment->copies, segment->first, 0, 0);
 }
 
 // Draws the shadow map of the scene that the frame's segment `at` starts.
@@ -7344,14 +8859,15 @@ static void graphics_draw_shadows(WGPUCommandEncoder encoder, const GraphicsFram
     uint32_t offset = (uint32_t)(segment->view * GRAPHICS_VIEW_FLOATS * sizeof(float));
     wgpu.RenderPassEncoderSetBindGroup(pass, 0, gpu.shadow_group, 1, &offset);
     if (segment->shadow_count > 0) {
-        wgpu.RenderPassEncoderSetPipeline(pass, gpu.shadow_pipeline);
-        wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, gpu.vertices, 0, gpu.vertex_size);
+        wgpu.RenderPassEncoderSetPipeline(pass, gpu.shadow_pipelines[GRAPHICS_DRAW_VERTICES]);
+        wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, gpu.vertices.buffer, 0, gpu.vertices.size);
         wgpu.RenderPassEncoderDraw(pass, segment->shadow_count, 1, segment->shadow_first, 0);
     }
-    wgpu.RenderPassEncoderSetPipeline(pass, gpu.copy_shadow_pipeline);
     do {
         if (segment->casts) {
-            graphics_draw_copies(pass, segment);
+            wgpu.RenderPassEncoderSetPipeline(pass,
+                                              gpu.shadow_pipelines[graphics_draw_of(segment)]);
+            graphics_draw_segment(pass, segment);
         }
         segment++;
     } while (++at < frame->segment_count && !segment->clear_depth);
@@ -7359,11 +8875,38 @@ static void graphics_draw_shadows(WGPUCommandEncoder encoder, const GraphicsFram
     wgpu.RenderPassEncoderRelease(pass);
 }
 
+// The atlas's texture, of `layers` layers.
+static void graphics_size_atlas(int32_t layers) {
+    if (gpu.atlas != NULL) {
+        wgpu.TextureViewRelease(gpu.atlas_view);
+        wgpu.TextureRelease(gpu.atlas);
+    }
+    WGPUTextureDescriptor atlas = {
+        .usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst,
+        .dimension = WGPUTextureDimension_2D,
+        .size = {GRAPHICS_ATLAS, GRAPHICS_ATLAS, (uint32_t)layers},
+        .format = WGPUTextureFormat_RGBA8Unorm,
+        .mipLevelCount = 1,
+        .sampleCount = 1,
+    };
+    gpu.atlas = wgpu.DeviceCreateTexture(gpu.device, &atlas);
+    WGPUTextureViewDescriptor view = {
+        .format = WGPUTextureFormat_RGBA8Unorm,
+        .dimension = WGPUTextureViewDimension_2DArray,
+        .mipLevelCount = 1,
+        .arrayLayerCount = (uint32_t)layers,
+        .aspect = WGPUTextureAspect_All,
+        .usage = WGPUTextureUsage_TextureBinding,
+    };
+    gpu.atlas_view = wgpu.TextureCreateView(gpu.atlas, &view);
+    gpu.atlas_layers = layers;
+}
+
 // The bindings (the uniforms of a scene, at an offset per scene; the
-// atlas; its sampler; the shadow map; its sampler), the atlas, and the
-// shaders.
+// atlas; its sampler; the shadow map; its sampler; where the joints of the
+// frame's models are), the atlas, and the shaders.
 static void graphics_start_pipelines(void) {
-    WGPUBindGroupLayoutEntry entries[5] = {
+    WGPUBindGroupLayoutEntry entries[6] = {
         {.binding = 0,
          .visibility = WGPUShaderStage_Fragment | WGPUShaderStage_Vertex,
          .buffer = {.type = WGPUBufferBindingType_Uniform,
@@ -7372,7 +8915,7 @@ static void graphics_start_pipelines(void) {
         {.binding = 1,
          .visibility = WGPUShaderStage_Fragment,
          .texture = {.sampleType = WGPUTextureSampleType_Float,
-                     .viewDimension = WGPUTextureViewDimension_2D}},
+                     .viewDimension = WGPUTextureViewDimension_2DArray}},
         {.binding = 2,
          .visibility = WGPUShaderStage_Fragment,
          .sampler = {.type = WGPUSamplerBindingType_Filtering}},
@@ -7383,22 +8926,16 @@ static void graphics_start_pipelines(void) {
         {.binding = 4,
          .visibility = WGPUShaderStage_Fragment,
          .sampler = {.type = WGPUSamplerBindingType_Comparison}},
+        {.binding = 5,
+         .visibility = WGPUShaderStage_Vertex,
+         .buffer = {.type = WGPUBufferBindingType_ReadOnlyStorage}},
     };
-    WGPUBindGroupLayoutDescriptor bindings = {.entryCount = 5, .entries = entries};
+    WGPUBindGroupLayoutDescriptor bindings = {.entryCount = 6, .entries = entries};
     gpu.bindings = wgpu.DeviceCreateBindGroupLayout(gpu.device, &bindings);
     WGPUPipelineLayoutDescriptor layout_descriptor = {.bindGroupLayoutCount = 1,
                                                       .bindGroupLayouts = &gpu.bindings};
     gpu.layout = wgpu.DeviceCreatePipelineLayout(gpu.device, &layout_descriptor);
-    WGPUTextureDescriptor atlas = {
-        .usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst,
-        .dimension = WGPUTextureDimension_2D,
-        .size = {GRAPHICS_ATLAS, GRAPHICS_ATLAS, 1},
-        .format = WGPUTextureFormat_RGBA8Unorm,
-        .mipLevelCount = 1,
-        .sampleCount = 1,
-    };
-    gpu.atlas = wgpu.DeviceCreateTexture(gpu.device, &atlas);
-    gpu.atlas_view = wgpu.TextureCreateView(gpu.atlas, NULL);
+    graphics_size_atlas(1);
     WGPUSamplerDescriptor sampler = {
         .addressModeU = WGPUAddressMode_ClampToEdge,
         .addressModeV = WGPUAddressMode_ClampToEdge,
@@ -7422,70 +8959,106 @@ static void graphics_start_pipelines(void) {
                                              .label = graphics_text("destrier")};
     gpu.shader = wgpu.DeviceCreateShaderModule(gpu.device, &descriptor);
     if (graphics_canvas.on) {
-        graphics_start_art();
+        graphics_start_blit();
+        graphics_art_textures();
     }
 }
 
 // A buffer for `needed` bytes of `usage`, grown (doubling) when too small;
 // gives whether it is new.
-static bool graphics_buffer(WGPUBuffer *buffer, uint64_t *size, uint64_t needed,
-                            WGPUBufferUsage usage) {
-    if (needed <= *size) {
+static bool graphics_buffer(GraphicsBuffer *buffer, uint64_t needed, WGPUBufferUsage usage) {
+    if (needed <= buffer->size) {
         return false;
     }
-    if (*buffer != NULL) {
-        wgpu.BufferRelease(*buffer);
+    if (buffer->buffer != NULL) {
+        wgpu.BufferRelease(buffer->buffer);
     }
-    uint64_t room = *size == 0 ? 65536 : *size;
+    uint64_t room = buffer->size == 0 ? 65536 : buffer->size;
     while (room < needed) {
         room *= 2;
     }
     WGPUBufferDescriptor descriptor = {.usage = usage | WGPUBufferUsage_CopyDst, .size = room};
-    *buffer = wgpu.DeviceCreateBuffer(gpu.device, &descriptor);
-    *size = room;
+    buffer->buffer = wgpu.DeviceCreateBuffer(gpu.device, &descriptor);
+    buffer->size = room;
     return true;
 }
 
-// Copies the shapes kept since the last time to their buffer: all of them
-// when it is new, or they moved.
-static void graphics_upload_shapes(void) {
-    uint64_t stride = GRAPHICS_CORNER_FLOATS * sizeof(float);
-    if (graphics_buffer(&gpu.shapes, &gpu.shape_size, graphics_shapes.count * stride,
-                        WGPUBufferUsage_Vertex) ||
-        gpu.shape_generation != graphics_shapes.generation) {
-        gpu.shape_count = 0;
-        gpu.shape_generation = graphics_shapes.generation;
+// Fills a buffer with the `bytes` bytes at `from`; gives whether it is new.
+static bool graphics_upload(GraphicsBuffer *buffer, const void *from, uint64_t bytes,
+                            WGPUBufferUsage usage) {
+    if (bytes == 0) {
+        return false;
     }
-    if (gpu.shape_count < graphics_shapes.count) {
-        wgpu.QueueWriteBuffer(gpu.queue, gpu.shapes, gpu.shape_count * stride,
-                              graphics_shapes.corners + gpu.shape_count * GRAPHICS_CORNER_FLOATS,
-                              (graphics_shapes.count - gpu.shape_count) * stride);
-        gpu.shape_count = graphics_shapes.count;
+    bool made = graphics_buffer(buffer, bytes, usage);
+    wgpu.QueueWriteBuffer(gpu.queue, buffer->buffer, 0, from, bytes);
+    return made;
+}
+
+// Copies the corners (of `floats` each) and the indices added since the last
+// time to their buffers: all of them when one is new, or they moved.
+static void graphics_upload_store(GraphicsStore *store, const float *corners, size_t corner_count,
+                                  size_t floats, const uint32_t *indices, size_t index_count,
+                                  int32_t generation) {
+    uint64_t stride = floats * sizeof(float);
+    if (graphics_buffer(&store->corners, corner_count * stride, WGPUBufferUsage_Vertex) ||
+        store->generation != generation) {
+        store->corner_count = 0;
+    }
+    if (graphics_buffer(&store->indices, index_count * sizeof *indices, WGPUBufferUsage_Index) ||
+        store->generation != generation) {
+        store->index_count = 0;
+    }
+    store->generation = generation;
+    if (store->corner_count < corner_count) {
+        wgpu.QueueWriteBuffer(gpu.queue, store->corners.buffer, store->corner_count * stride,
+                              corners + store->corner_count * floats,
+                              (corner_count - store->corner_count) * stride);
+        store->corner_count = corner_count;
+    }
+    if (store->index_count < index_count) {
+        wgpu.QueueWriteBuffer(gpu.queue, store->indices.buffer,
+                              store->index_count * sizeof *indices, indices + store->index_count,
+                              (index_count - store->index_count) * sizeof *indices);
+        store->index_count = index_count;
     }
 }
 
-// Copies the rows of the atlas that changed to its texture.
-static void graphics_upload_atlas(void) {
-    if (graphics_atlas.pixels == NULL || graphics_atlas.dirty_bottom <= graphics_atlas.dirty_top) {
-        return;
+// Copies the rows of the atlas that changed to its texture; gives whether
+// the texture is new.
+static bool graphics_upload_atlas(void) {
+    bool grown = graphics_atlas.layer_count > gpu.atlas_layers;
+    if (grown) {
+        graphics_size_atlas(graphics_atlas.layer_count);
     }
-    uint32_t top = (uint32_t)graphics_atlas.dirty_top;
-    uint32_t rows = (uint32_t)(graphics_atlas.dirty_bottom - graphics_atlas.dirty_top);
-    WGPUTexelCopyTextureInfo destination = {
-        .texture = gpu.atlas,
-        .origin = {0, top, 0},
-        .aspect = WGPUTextureAspect_All,
-    };
-    WGPUTexelCopyBufferLayout layout = {
-        .bytesPerRow = GRAPHICS_ATLAS * 4,
-        .rowsPerImage = rows,
-    };
-    WGPUExtent3D size = {GRAPHICS_ATLAS, rows, 1};
-    wgpu.QueueWriteTexture(gpu.queue, &destination,
-                           graphics_atlas.pixels + (size_t)top * GRAPHICS_ATLAS * 4,
-                           (size_t)rows * GRAPHICS_ATLAS * 4, &layout, &size);
-    graphics_atlas.dirty_top = GRAPHICS_ATLAS;
-    graphics_atlas.dirty_bottom = 0;
+    for (int32_t layer = 0; layer < graphics_atlas.layer_count; layer++) {
+        int32_t from = graphics_atlas.layers[layer].dirty_top;
+        int32_t to = graphics_atlas.layers[layer].dirty_bottom;
+        if (grown) {
+            from = 0;
+            to = graphics_atlas_rows(layer);
+        }
+        graphics_atlas.layers[layer].dirty_top = GRAPHICS_ATLAS;
+        graphics_atlas.layers[layer].dirty_bottom = 0;
+        if (to <= from) {
+            continue;
+        }
+        uint32_t rows = (uint32_t)(to - from);
+        WGPUTexelCopyTextureInfo destination = {
+            .texture = gpu.atlas,
+            .origin = {0, (uint32_t)from, (uint32_t)layer},
+            .aspect = WGPUTextureAspect_All,
+        };
+        WGPUTexelCopyBufferLayout layout = {
+            .bytesPerRow = GRAPHICS_ATLAS * 4,
+            .rowsPerImage = rows,
+        };
+        WGPUExtent3D size = {GRAPHICS_ATLAS, rows, 1};
+        wgpu.QueueWriteTexture(
+            gpu.queue, &destination,
+            graphics_atlas.layers[layer].pixels + (size_t)from * GRAPHICS_ATLAS * 4,
+            (size_t)rows * GRAPHICS_ATLAS * 4, &layout, &size);
+    }
+    return grown;
 }
 
 // The multisampled color and depth textures for the current size.
@@ -7494,10 +9067,17 @@ static void graphics_size_textures(void) {
         wgpu.TextureRelease(gpu.color);
         wgpu.TextureRelease(gpu.depth);
     }
+    if (gpu.small != NULL) {
+        wgpu.TextureRelease(gpu.small);
+        gpu.small = NULL;
+    }
+    bool limited = gpu.share > 0.0 && gpu.share < 1.0;
+    gpu.small_width = limited ? (uint32_t)ceil(gpu.width * gpu.share) : gpu.width;
+    gpu.small_height = limited ? (uint32_t)ceil(gpu.height * gpu.share) : gpu.height;
     WGPUTextureDescriptor color = {
         .usage = WGPUTextureUsage_RenderAttachment,
         .dimension = WGPUTextureDimension_2D,
-        .size = {gpu.width, gpu.height, 1},
+        .size = {gpu.small_width, gpu.small_height, 1},
         .format = gpu.format,
         .mipLevelCount = 1,
         .sampleCount = GRAPHICS_SAMPLES,
@@ -7506,12 +9086,25 @@ static void graphics_size_textures(void) {
     WGPUTextureDescriptor depth = color;
     depth.format = WGPUTextureFormat_Depth24Plus;
     gpu.depth = wgpu.DeviceCreateTexture(gpu.device, &depth);
+    if (limited) {
+        WGPUTextureDescriptor small = color;
+        small.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
+        small.sampleCount = 1;
+        gpu.small = wgpu.DeviceCreateTexture(gpu.device, &small);
+        if (gpu.blit_bindings == NULL) {
+            graphics_start_blit();
+        }
+        WGPUTextureView view = wgpu.TextureCreateView(gpu.small, NULL);
+        graphics_blit_from(view);
+        wgpu.TextureViewRelease(view);
+    }
     if (gpu.surface == NULL) {
         if (gpu.target != NULL) {
             wgpu.TextureRelease(gpu.target);
         }
         WGPUTextureDescriptor target = color;
         target.usage = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_CopySrc;
+        target.size = (WGPUExtent3D){gpu.width, gpu.height, 1};
         target.sampleCount = 1;
         gpu.target = wgpu.DeviceCreateTexture(gpu.device, &target);
     } else {
@@ -7528,60 +9121,91 @@ static void graphics_size_textures(void) {
     }
 }
 
+// The main window's width in logical pixels (0: as many as it has pixels).
+static double graphics_window_width = 0;
+
+// The main window's textures, for its size now, with no more than `ratio`
+// pixels for each logical one (0: all there are).
+static void graphics_size_window(double ratio) {
+    double density = graphics_window_width > 0 ? gpu.width / graphics_window_width : 1.0;
+    gpu.share = ratio > 0.0 && ratio < density ? ratio / density : 1.0;
+    graphics_size_textures();
+    graphics_canvas.pixel_width = gpu.small_width;
+    graphics_canvas.pixel_height = gpu.small_height;
+}
+
 // Draws the encoded frame into `view` (the window's next image, or the
 // off-screen target).
 static void graphics_draw(WGPUTextureView view) {
     GraphicsFrame *frame = &graphics_frame;
-    uint64_t needed = frame->vertex_count * GRAPHICS_VERTEX_FLOATS * sizeof(float);
-    graphics_buffer(&gpu.vertices, &gpu.vertex_size, needed, WGPUBufferUsage_Vertex);
-    if (needed > 0) {
-        wgpu.QueueWriteBuffer(gpu.queue, gpu.vertices, 0, frame->vertices, needed);
+    // (Never without one: a scene's vertices may all be of kept shapes.)
+    graphics_buffer(&gpu.vertices, 1, WGPUBufferUsage_Vertex);
+    graphics_upload(&gpu.vertices, frame->vertices,
+                    frame->vertex_count * GRAPHICS_VERTEX_FLOATS * sizeof(float),
+                    WGPUBufferUsage_Vertex);
+    graphics_upload(&gpu.quads, frame->quads, frame->quad_count * sizeof *frame->quads,
+                    WGPUBufferUsage_Vertex);
+    if (frame->copy_count > 0) {
+        graphics_upload(&gpu.copies, frame->copies,
+                        frame->copy_count * GRAPHICS_COPY_FLOATS * sizeof(float),
+                        WGPUBufferUsage_Vertex);
+        graphics_upload_store(&gpu.shapes, graphics_shapes.corners, graphics_shapes.count,
+                              GRAPHICS_CORNER_FLOATS, graphics_shapes.indices,
+                              graphics_shapes.index_count, graphics_shapes.generation);
+        graphics_upload_store(&gpu.loose, frame->loose, frame->loose_count, GRAPHICS_CORNER_FLOATS,
+                              frame->loose_indices, frame->loose_index_count,
+                              gpu.loose.generation + 1);
+        graphics_upload_store(&gpu.skins, graphics_skins.corners, graphics_skins.count,
+                              GRAPHICS_SKIN_FLOATS, graphics_skins.indices,
+                              graphics_skins.index_count, 0);
     }
-    uint64_t copies = frame->copy_count * GRAPHICS_COPY_FLOATS * sizeof(float);
-    if (copies > 0) {
-        graphics_buffer(&gpu.copies, &gpu.copy_size, copies, WGPUBufferUsage_Vertex);
-        wgpu.QueueWriteBuffer(gpu.queue, gpu.copies, 0, frame->copies, copies);
-        graphics_upload_shapes();
-    }
-    uint64_t uniforms = frame->view_count * GRAPHICS_VIEW_FLOATS * sizeof(float);
     bool shadows = false;
     for (size_t index = 0; index < frame->segment_count; index++) {
         shadows = shadows || frame->segments[index].shadows;
     }
-    bool map_made = shadows && gpu.shadow_pipeline == NULL;
-    if (map_made) {
+    bool renewed = gpu.group == NULL;
+    if (shadows && gpu.shadow_bindings == NULL) {
         graphics_start_shadows();
+        renewed = true;
     }
-    if (graphics_buffer(&gpu.uniforms, &gpu.uniform_size, uniforms, WGPUBufferUsage_Uniform) ||
-        gpu.group == NULL || map_made) {
+    renewed |= graphics_upload_atlas();
+    renewed |= graphics_buffer(&gpu.joints, 1, WGPUBufferUsage_Storage);
+    renewed |= graphics_upload(&gpu.joints, frame->joints,
+                               frame->joint_count * GRAPHICS_JOINT_FLOATS * sizeof(float),
+                               WGPUBufferUsage_Storage);
+    renewed |= graphics_upload(&gpu.uniforms, frame->views,
+                               frame->view_count * GRAPHICS_VIEW_FLOATS * sizeof(float),
+                               WGPUBufferUsage_Uniform);
+    if (renewed) {
         if (gpu.group != NULL) {
             wgpu.BindGroupRelease(gpu.group);
         }
         if (gpu.shadow_group != NULL) {
             wgpu.BindGroupRelease(gpu.shadow_group);
         }
-        WGPUBindGroupEntry entries[5] = {
+        WGPUBindGroupEntry entries[6] = {
             {.binding = 0,
-             .buffer = gpu.uniforms,
+             .buffer = gpu.uniforms.buffer,
              .offset = 0,
              .size = GRAPHICS_VIEW_BYTES},
             {.binding = 1, .textureView = gpu.atlas_view},
             {.binding = 2, .sampler = gpu.sampler},
             {.binding = 3, .textureView = gpu.shadow_view},
             {.binding = 4, .sampler = gpu.shadow_sampler},
+            {.binding = 5, .buffer = gpu.joints.buffer, .offset = 0, .size = gpu.joints.size},
         };
         WGPUBindGroupDescriptor descriptor = {
-            .layout = gpu.bindings, .entryCount = 5, .entries = entries};
+            .layout = gpu.bindings, .entryCount = 6, .entries = entries};
         gpu.group = wgpu.DeviceCreateBindGroup(gpu.device, &descriptor);
         if (gpu.shadow_bindings != NULL) {
             // (The map cannot be read while it is drawn.)
+            const WGPUBindGroupEntry read[2] = {entries[0], entries[5]};
             descriptor.layout = gpu.shadow_bindings;
-            descriptor.entryCount = 1;
+            descriptor.entryCount = 2;
+            descriptor.entries = read;
             gpu.shadow_group = wgpu.DeviceCreateBindGroup(gpu.device, &descriptor);
         }
     }
-    wgpu.QueueWriteBuffer(gpu.queue, gpu.uniforms, 0, frame->views, uniforms);
-    graphics_upload_atlas();
     // With a canvas of fixed size, drawn on it (one sample: no smoothing),
     // then shown scaled in the window.
     bool art = graphics_canvas.on && gpu.art != NULL;
@@ -7592,34 +9216,49 @@ static void graphics_draw(WGPUTextureView view) {
     WGPUTextureView color = wgpu.TextureCreateView(art ? gpu.art : gpu.color, NULL);
     WGPUTextureView depth = wgpu.TextureCreateView(art ? gpu.art_depth : gpu.depth, NULL);
     WGPUCommandEncoder encoder = wgpu.DeviceCreateCommandEncoder(gpu.device, NULL);
+    // With fewer pixels than the window, drawn off screen too.
+    bool limited = !art && gpu.small != NULL;
+    WGPUTextureView shown = limited ? wgpu.TextureCreateView(gpu.small, NULL) : view;
     // One pass, until a 3D scene starts: its shadow map comes first, and its
-    // depth starts empty.
+    // depth starts empty. Only the last one's pixels are smoothed, and what
+    // no pass reads again is not kept.
+    size_t last = 0;
+    for (size_t index = 0; index < frame->segment_count; index++) {
+        last = frame->segments[index].clear_depth ? index : last;
+    }
     WGPURenderPassEncoder pass = NULL;
-    uint32_t across = art ? gpu.art_width : gpu.width, down = art ? gpu.art_height : gpu.height;
+    uint32_t across = art ? gpu.art_width : gpu.small_width;
+    uint32_t down = art ? gpu.art_height : gpu.small_height;
     for (size_t index = 0; index < frame->segment_count; index++) {
         const GraphicsSegment *segment = &frame->segments[index];
-        bool first = index == 0;
+        bool first = pass == NULL;
+        if (first && index < last && segment->count == 0 && !segment->clear_depth) {
+            continue;
+        }
         if (first || segment->clear_depth) {
             if (pass != NULL) {
                 wgpu.RenderPassEncoderEnd(pass);
                 wgpu.RenderPassEncoderRelease(pass);
             }
-            if (segment->shadows) {
+            // (The map there is stays while nothing that casts moves.)
+            if (segment->shadows && (frame->shadowed != 1 || frame->shadow_map == 0 ||
+                                     frame->shadow_map != gpu.shadow_held)) {
                 graphics_draw_shadows(encoder, frame, index);
+                gpu.shadow_held = frame->shadowed == 1 ? frame->shadow_map : 0;
             }
             WGPURenderPassColorAttachment attachment = {
                 .view = color,
                 .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED,
-                .resolveTarget = art ? NULL : view,
+                .resolveTarget = art || index < last ? NULL : shown,
                 .loadOp = first ? WGPULoadOp_Clear : WGPULoadOp_Load,
-                .storeOp = WGPUStoreOp_Store,
+                .storeOp = art || index < last ? WGPUStoreOp_Store : WGPUStoreOp_Discard,
                 .clearValue = {frame->clear[0], frame->clear[1], frame->clear[2],
                                frame->clear[3]},
             };
             WGPURenderPassDepthStencilAttachment depth_attachment = {
                 .view = depth,
                 .depthLoadOp = WGPULoadOp_Clear,
-                .depthStoreOp = WGPUStoreOp_Store,
+                .depthStoreOp = WGPUStoreOp_Discard,
                 .depthClearValue = 1.0f,
                 .stencilLoadOp = WGPULoadOp_Undefined,
                 .stencilStoreOp = WGPUStoreOp_Undefined,
@@ -7632,32 +9271,26 @@ static void graphics_draw(WGPUTextureView view) {
             pass = wgpu.CommandEncoderBeginRenderPass(encoder, &descriptor);
         }
         uint32_t cut[4] = {0, 0, across, down};
-        if (segment->count == 0 ||
+        if (segment->count == 0 || segment->casts == 2 ||
             (segment->cut && !graphics_cut_pixels(segment, across, down, cut))) {
             continue;
         }
-        bool copied = segment->copies > 0;
-        WGPURenderPipeline *pipeline =
-            &(art ? gpu.art_kinds : gpu.kinds)[copied][segment->kind];
+        int draw = graphics_draw_of(segment);
+        WGPURenderPipeline *pipeline = &(art ? gpu.art_kinds : gpu.kinds)[draw][segment->kind];
         if (*pipeline == NULL) {
-            *pipeline = graphics_pipeline(segment->kind, copied, art ? 1 : GRAPHICS_SAMPLES);
+            *pipeline = graphics_pipeline(segment->kind, draw, art ? 1 : GRAPHICS_SAMPLES);
         }
         wgpu.RenderPassEncoderSetScissorRect(pass, cut[0], cut[1], cut[2], cut[3]);
         wgpu.RenderPassEncoderSetPipeline(pass, *pipeline);
         uint32_t offset = (uint32_t)(segment->view * GRAPHICS_VIEW_FLOATS * sizeof(float));
         wgpu.RenderPassEncoderSetBindGroup(pass, 0, gpu.group, 1, &offset);
-        if (copied) {
-            graphics_draw_copies(pass, segment);
-        } else {
-            wgpu.RenderPassEncoderSetVertexBuffer(pass, 0, gpu.vertices, 0, gpu.vertex_size);
-            wgpu.RenderPassEncoderDraw(pass, segment->count, 1, segment->first, 0);
-        }
+        graphics_draw_segment(pass, segment);
     }
     if (pass != NULL) {
         wgpu.RenderPassEncoderEnd(pass);
         wgpu.RenderPassEncoderRelease(pass);
     }
-    if (art) {
+    if (art || limited) {
         WGPURenderPassColorAttachment attachment = {
             .view = view,
             .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED,
@@ -7669,14 +9302,15 @@ static void graphics_draw(WGPUTextureView view) {
         WGPURenderPassDescriptor descriptor = {.colorAttachmentCount = 1,
                                                .colorAttachments = &attachment};
         WGPURenderPassEncoder pass = wgpu.CommandEncoderBeginRenderPass(encoder, &descriptor);
-        const double *place = graphics_canvas.place;
+        const double whole[4] = {0, 0, gpu.width, gpu.height};
+        const double *place = art ? graphics_canvas.place : whole;
         if (place[2] >= 1.0 && place[3] >= 1.0 && place[0] + place[2] <= gpu.width + 0.5 &&
             place[1] + place[3] <= gpu.height + 0.5) {
             wgpu.RenderPassEncoderSetViewport(pass, (float)place[0], (float)place[1],
                                               (float)fmin(place[2], gpu.width - place[0]),
                                               (float)fmin(place[3], gpu.height - place[1]), 0.0f,
                                               1.0f);
-            wgpu.RenderPassEncoderSetPipeline(pass, gpu.blit);
+            wgpu.RenderPassEncoderSetPipeline(pass, art ? gpu.blit : gpu.smooth_blit);
             wgpu.RenderPassEncoderSetBindGroup(pass, 0, gpu.blit_group, 0, NULL);
             wgpu.RenderPassEncoderDraw(pass, 3, 1, 0, 0);
         }
@@ -7689,6 +9323,9 @@ static void graphics_draw(WGPUTextureView view) {
     wgpu.CommandEncoderRelease(encoder);
     wgpu.TextureViewRelease(color);
     wgpu.TextureViewRelease(depth);
+    if (limited) {
+        wgpu.TextureViewRelease(shown);
+    }
 }
 
 // ----- PNG, for captured frames ----------------------------------------------------
@@ -8923,21 +10560,16 @@ static const GraphicsImage *graphics_media_image(const char *id, size_t length) 
         return NULL;
     }
     if (media->image.width == 0 || media->generation != graphics_atlas.generation) {
-        if (graphics_atlas.pixels == NULL) {
-            graphics_atlas.pixels = calloc((size_t)GRAPHICS_ATLAS * GRAPHICS_ATLAS, 4);
-        }
-        int32_t x = 0, y = 0;
-        if (!graphics_atlas_place(MEDIA_WIDTH, MEDIA_HEIGHT, &x, &y)) {
-            graphics_atlas_clear();
-            graphics_atlas_place(MEDIA_WIDTH, MEDIA_HEIGHT, &x, &y);
-        }
-        media->image = (GraphicsImage){.x = x, .y = y, .width = MEDIA_WIDTH, .height = MEDIA_HEIGHT};
+        int32_t x = 0, y = 0, layer = 0;
+        graphics_atlas_place(MEDIA_WIDTH, MEDIA_HEIGHT, &x, &y, &layer);
+        media->image = (GraphicsImage){
+            .x = x, .y = y, .width = MEDIA_WIDTH, .height = MEDIA_HEIGHT, .layer = layer};
         media->generation = graphics_atlas.generation;
         media->copied = -1;
     }
     if (media->copied != media->frames) {
         graphics_atlas_copy(media->front, MEDIA_WIDTH, MEDIA_HEIGHT, media->image.x,
-                            media->image.y);
+                            media->image.y, media->image.layer);
         media->copied = media->frames;
     }
     pthread_mutex_unlock(&media->lock);
@@ -12775,6 +14407,10 @@ typedef struct {
     WGPUSurface surface;
     WGPUTexture color, depth, target;
     uint32_t pixel_width, pixel_height;
+    // (As `gpu` has them; its frames always have all their pixels.)
+    uint32_t small_width, small_height;
+    double share;
+    WGPUTexture small;
     double width, height;  // in logical pixels
     int64_t start, length;  // its draw list, in the main one
     bool listed;
@@ -12798,6 +14434,10 @@ static void graphics_other_swap(GraphicsOther *other) {
     GRAPHICS_SWAP(WGPUTexture, gpu.target, other->target);
     GRAPHICS_SWAP(uint32_t, gpu.width, other->pixel_width);
     GRAPHICS_SWAP(uint32_t, gpu.height, other->pixel_height);
+    GRAPHICS_SWAP(uint32_t, gpu.small_width, other->small_width);
+    GRAPHICS_SWAP(uint32_t, gpu.small_height, other->small_height);
+    GRAPHICS_SWAP(double, gpu.share, other->share);
+    GRAPHICS_SWAP(WGPUTexture, gpu.small, other->small);
 #undef GRAPHICS_SWAP
 }
 
@@ -12956,6 +14596,7 @@ static bool graphics_other_encode(GraphicsOther *other) {
         other->start + other->length > (int64_t)graphics_list->length) {
         return false;
     }
+    graphics_density = other->width > 0 ? other->pixel_width / other->width : 1.0;
     graphics_encode(&graphics_frame, (const double *)graphics_list->data + other->start,
                     other->length, other->width > 0 ? other->width : 1.0,
                     other->height > 0 ? other->height : 1.0);
@@ -13129,17 +14770,17 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         graphics_fail(wgpu.problem);
     }
     char event[512];
+    // (Not with a canvas of fixed size: that has its own pixels.)
+    double ratio = graphics_canvas.on ? 0.0 : settings.ratio;
     gpu.instance = wgpu.CreateInstance(NULL);
     if (capture != NULL && capture[0] != '\0') {
         // Off screen: the size as given, one pixel per logical pixel.
         gpu.format = WGPUTextureFormat_RGBA8Unorm;
         gpu.width = (uint32_t)settings.width;
         gpu.height = (uint32_t)settings.height;
-        graphics_canvas.pixel_width = gpu.width;
-        graphics_canvas.pixel_height = gpu.height;
         graphics_start_gpu();
         graphics_start_pipelines();
-        graphics_size_textures();
+        graphics_size_window(ratio);
         graphics_captured_time = 0;
         // The other windows are windows of their own (drawn off screen).
         snprintf(event, sizeof event, "start\n%d\n%d\n0\n0\n0\n0\n1", settings.width,
@@ -13172,7 +14813,8 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             // Time moves on a frame at a time, and timers come when due.
             // (The frame before is encoded, as a window does: shapes are kept
             // from the second one on.)
-            graphics_encode_last(settings.width, settings.height);
+            graphics_encode_last(settings.width, settings.height, false);
+            graphics_timed(graphics_captured_time, 0);
             graphics_captured_time = (index + 1) * 1000.0 / 60.0;
             graphics_fire_timers();
             graphics_fire_notices();
@@ -13191,7 +14833,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             sound_advance(1.0 / 60.0);
 #endif
         }
-        graphics_encode_last(settings.width, settings.height);
+        graphics_encode_last(settings.width, settings.height, true);
         if (graphics_frame.problem != NULL) {
             exit(1);
         }
@@ -13265,9 +14907,8 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
     sdl.GetWindowSize(window, &width, &height);
     gpu.width = (uint32_t)pixel_width;
     gpu.height = (uint32_t)pixel_height;
-    graphics_canvas.pixel_width = gpu.width;
-    graphics_canvas.pixel_height = gpu.height;
-    graphics_size_textures();
+    graphics_window_width = width;
+    graphics_size_window(ratio);
     char safe[96];
     graphics_safe_text(window, width, height, safe, sizeof safe);
     // On the desktop, the other windows are windows of their own; on a
@@ -13293,6 +14934,12 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
     bool reduced_motion = settings.preferences && graphics_reduced_motion();
     bool running = true;
     bool changed = true;
+    // The window must be drawn, even with the frame it shows.
+    bool again = true;
+    // When a frame was last shown, and how long frames take to come: how
+    // long an app waits after one that is as the one before.
+    uint64_t shown = 0;
+    double every = 1e9 / 60.0;
     while (running) {
         SDLEvent happened;
         if (graphics_asked_frames >= 0) {
@@ -13314,6 +14961,12 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             char key[64];
             event[0] = '\0';
             // Another window's events (`App.windows`).
+            // Shown, moved to another screen, back from an icon...
+            again = again || (happened.type >= 0x202u && happened.type < 0x300u) ||
+                    happened.type == SDL_EVENT_DID_ENTER_FOREGROUND_TYPE;
+            // Shown, moved to another screen, back from an icon...
+            again = again || (happened.type >= 0x202u && happened.type < 0x300u) ||
+                    happened.type == SDL_EVENT_DID_ENTER_FOREGROUND_TYPE;
             GraphicsOther *other = NULL;
             if ((happened.type >= 0x200 && happened.type < 0x300) ||
                 (happened.type >= SDL_EVENT_MOUSE_MOTION_TYPE &&
@@ -13421,10 +15074,9 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                         (uint32_t)pixel_width != gpu.width || (uint32_t)pixel_height != gpu.height;
                     gpu.width = (uint32_t)pixel_width;
                     gpu.height = (uint32_t)pixel_height;
-                    graphics_canvas.pixel_width = gpu.width;
-                    graphics_canvas.pixel_height = gpu.height;
+                    graphics_window_width = width;
                     if (sized && gpu.width > 0 && gpu.height > 0) {
-                        graphics_size_textures();
+                        graphics_size_window(ratio);
                     }
                     graphics_safe_text(window, width, height, safe, sizeof safe);
                     snprintf(event, sizeof event, "resize\n%d\n%d%s", width, height, safe);
@@ -13575,6 +15227,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             changed = true;
         }
         uint64_t now = sdl.GetTicksNS();
+        again = again || graphics_other_count > 0 || graphics_media_count > 0;
         if (settings.frames) {
             snprintf(event, sizeof event, "frame\n%.17g\n%d\n%d", (double)(now - last) / 1e9,
                      width, height);
@@ -13586,7 +15239,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             continue;
         }
         changed = false;
-        graphics_encode_last(width, height);
+        bool same = !graphics_encode_last(width, height, again);
         if (graphics_asked_title != NULL) {
             sdl.SetWindowTitle(window, graphics_asked_title);
             free(graphics_asked_title);
@@ -13595,6 +15248,17 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         if (graphics_frame.quit || graphics_asked_quit) {
             break;
         }
+        if (same) {
+            // Nothing to draw: the next frame when it would have come.
+            double spent = (double)(sdl.GetTicksNS() - now);
+            if (settings.frames && spent < every && sdl.DelayNS != NULL) {
+                sdl.DelayNS((uint64_t)(every - spent));
+            }
+            graphics_timed(now / 1e6, spent / 1e6);
+            shown = 0;
+            continue;
+        }
+        double work = (double)(sdl.GetTicksNS() - now);
         WGPUSurfaceTexture next = {0};
         wgpu.SurfaceGetCurrentTexture(gpu.surface, &next);
         if (next.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
@@ -13603,11 +15267,21 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                 wgpu.TextureRelease(next.texture);
             }
             graphics_size_textures();
-            changed = true;
+            changed = again = true;
             continue;
         }
+        again = false;
         WGPUTextureView view = wgpu.TextureCreateView(next.texture, NULL);
+        uint64_t drawing = sdl.GetTicksNS();
         graphics_draw(view);
+        uint64_t drawn = sdl.GetTicksNS();
+        graphics_timed(now / 1e6, (work + (double)(drawn - drawing)) / 1e6);
+        if (shown != 0) {
+            // (Between 60 and 240 a second, whatever held one up.)
+            double passed = fmin(fmax((double)(now - shown), 1e9 / 240.0), 1e9 / 60.0);
+            every += (passed - every) / 8.0;
+        }
+        shown = now;
         wgpu.SurfacePresent(gpu.surface);
         wgpu.TextureViewRelease(view);
         wgpu.TextureRelease(next.texture);
