@@ -1969,6 +1969,46 @@ static inline int decimal_digits(const char *text, size_t length, size_t *at,
     return count;
 }
 
+#ifdef __SIZEOF_INT128__
+// `mantissa` (not 0) divided by 10^places, places from 1 to 19, rounded as
+// `strtod` rounds. It is multiplied by 10^-places, known as its top 64 bits
+// rounded down: the product's top 64 bits are short of the quotient's by
+// less than 3, which decides the rounding unless they fall next to a half.
+// False then.
+static inline bool decimal_quotient(uint64_t mantissa, int places, double *out) {
+    // tenths[k] = 10^-k * 2^(64 + lifts[k]), rounded down.
+    static const uint64_t tenths[] = {
+        0,
+        0xCCCCCCCCCCCCCCCC, 0xA3D70A3D70A3D70A, 0x83126E978D4FDF3B, 0xD1B71758E219652B,
+        0xA7C5AC471B478423, 0x8637BD05AF6C69B5, 0xD6BF94D5E57A42BC, 0xABCC77118461CEFC,
+        0x89705F4136B4A597, 0xDBE6FECEBDEDD5BE, 0xAFEBFF0BCB24AAFE, 0x8CBCCC096F5088CB,
+        0xE12E13424BB40E13, 0xB424DC35095CD80F, 0x901D7CF73AB0ACD9, 0xE69594BEC44DE15B,
+        0xB877AA3236A4B449, 0x9392EE8E921D5D07, 0xEC1E4A7DB69561A5};
+    static const uint8_t lifts[] = {0,  3,  6,  9,  13, 16, 19, 23, 26, 29,
+                                    33, 36, 39, 43, 46, 49, 53, 56, 59, 63};
+    int spare = __builtin_clzll(mantissa);
+    unsigned __int128 product = (unsigned __int128)(mantissa << spare) * tenths[places];
+    // In [2^126, 2^128), brought to [2^127, 2^128).
+    int over = (product >> 127) != 0 ? 0 : 1;
+    product <<= over;
+    uint64_t top = (uint64_t)(product >> 64);
+    uint64_t low = top & 0x7FF;
+    if (low >= 0x3FE && low <= 0x400) {
+        return false;
+    }
+    // top * 2^-(lift + spare + over), rounded to 53 bits.
+    uint64_t kept = (top >> 11) + (low > 0x400);
+    int power = 11 - (lifts[places] + spare + over);
+    if (kept == (UINT64_C(1) << 53)) {
+        kept >>= 1;
+        power++;
+    }
+    uint64_t bits = ((uint64_t)(1023 + 52 + power) << 52) | (kept & ((UINT64_C(1) << 52) - 1));
+    memcpy(out, &bits, sizeof *out);
+    return true;
+}
+#endif
+
 // A number at the start of a vector's text, read exactly as `strtod`
 // reads it, faster for the plain decimals the runtime writes
 // (`-0.22899999999999998`, `3`, `1.5e-7`):
@@ -2074,39 +2114,9 @@ static bool vector_decimal(const char *text, size_t length, size_t *used, double
                                       1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22};
         value = (double)mantissa / tens[-exponent];
     } else if (exponent >= -19) {
-        // Times 10^-k first, as its top 64 bits rounded down: the product's
-        // top 64 bits are short of the quotient's by less than 3, which
-        // decides the rounding unless they fall next to a half. The division
-        // (128 bits wide, several times slower) settles those.
-        static const uint64_t tenths[] = {
-            0,
-            0xCCCCCCCCCCCCCCCC, 0xA3D70A3D70A3D70A, 0x83126E978D4FDF3B, 0xD1B71758E219652B,
-            0xA7C5AC471B478423, 0x8637BD05AF6C69B5, 0xD6BF94D5E57A42BC, 0xABCC77118461CEFC,
-            0x89705F4136B4A597, 0xDBE6FECEBDEDD5BE, 0xAFEBFF0BCB24AAFE, 0x8CBCCC096F5088CB,
-            0xE12E13424BB40E13, 0xB424DC35095CD80F, 0x901D7CF73AB0ACD9, 0xE69594BEC44DE15B,
-            0xB877AA3236A4B449, 0x9392EE8E921D5D07, 0xEC1E4A7DB69561A5};
-        // tenths[k] = 10^-k * 2^(64 + lifts[k]), rounded down.
-        static const uint8_t lifts[] = {0,  3,  6,  9,  13, 16, 19, 23, 26, 29,
-                                        33, 36, 39, 43, 46, 49, 53, 56, 59, 63};
-        int spare = __builtin_clzll(mantissa);
-        unsigned __int128 product =
-            (unsigned __int128)(mantissa << spare) * tenths[-exponent];
-        // In [2^126, 2^128), brought to [2^127, 2^128).
-        int over = (product >> 127) != 0 ? 0 : 1;
-        product <<= over;
-        uint64_t top = (uint64_t)(product >> 64);
-        uint64_t low = top & 0x7FF;
-        if (low < 0x3FE || low > 0x400) {
-            // top * 2^-(lift + spare + over), rounded to 53 bits.
-            uint64_t kept = (top >> 11) + (low > 0x400);
-            int power = 11 - (lifts[-exponent] + spare + over);
-            if (kept == (UINT64_C(1) << 53)) {
-                kept >>= 1;
-                power++;
-            }
-            uint64_t bits =
-                ((uint64_t)(1023 + 52 + power) << 52) | (kept & ((UINT64_C(1) << 52) - 1));
-            memcpy(&value, &bits, sizeof value);
+        // The division (128 bits wide, several times slower) settles those
+        // that fall next to a half.
+        if (decimal_quotient(mantissa, -exponent, &value)) {
             *out = negative ? -value : value;
             *used = at;
             return true;
@@ -5535,10 +5545,9 @@ List *destrier_string_lines(String *string, const TypeInfo *info) {
     Pieces pieces = {0};
     int64_t start = 0;
     while (start < string->length) {
-        int64_t end = start;
-        while (end < string->length && string->bytes[end] != '\n') {
-            end++;
-        }
+        const char *found =
+            memchr(string->bytes + start, '\n', (size_t)(string->length - start));
+        int64_t end = found != NULL ? found - string->bytes : string->length;
         int64_t stop = end;
         if (stop > start && string->bytes[stop - 1] == '\r') {
             stop--;
@@ -5547,6 +5556,22 @@ List *destrier_string_lines(String *string, const TypeInfo *info) {
         start = end + 1;
     }
     return pieces_finish(&pieces, info);
+}
+
+// How many lines `destrier_string_lines` gives, for `text.lines().length()`.
+int64_t destrier_string_count_lines(String *string) {
+    int64_t count = 0;
+    const char *at = string->bytes;
+    const char *end = at + string->length;
+    while (at < end) {
+        const char *found = memchr(at, '\n', (size_t)(end - at));
+        count++;
+        if (found == NULL) {
+            break;
+        }
+        at = found + 1;
+    }
+    return count;
 }
 
 static bool is_space(unsigned char byte) {
@@ -5573,6 +5598,39 @@ List *destrier_string_words(String *string, const TypeInfo *info) {
         start = end;
     }
     return pieces_finish(&pieces, info);
+}
+
+// How many words `destrier_string_words` gives, for `text.words().length()`:
+// each byte that is not white space after one that is, or at the start.
+int64_t destrier_string_count_words(String *string) {
+    int64_t count = 0;
+    int64_t index = 0;
+#if defined(__SSE2__)
+    // Sixteen bytes at a time: a bit for each that is white space (9 to 13
+    // and 32), and the bit before it from the byte before.
+    unsigned before = 1;
+    const __m128i space = _mm_set1_epi8(' ');
+    const __m128i shift = _mm_set1_epi8((char)(127 - 13));
+    const __m128i least = _mm_set1_epi8((char)(127 - 5));
+    for (; index + 16 <= string->length; index += 16) {
+        __m128i bytes = _mm_loadu_si128((const __m128i *)(string->bytes + index));
+        // 9 to 13 land on 123 to 127, the highest signed bytes there are.
+        __m128i blank = _mm_or_si128(_mm_cmpeq_epi8(bytes, space),
+                                     _mm_cmpgt_epi8(_mm_add_epi8(bytes, shift), least));
+        unsigned spaces = (unsigned)_mm_movemask_epi8(blank);
+        count += __builtin_popcount(~spaces & ((spaces << 1) | before) & 0xFFFF);
+        before = spaces >> 15;
+    }
+    bool blank_before = before != 0;
+#else
+    bool blank_before = true;
+#endif
+    for (; index < string->length; index++) {
+        bool blank = is_space((unsigned char)string->bytes[index]);
+        count += blank_before && !blank;
+        blank_before = blank;
+    }
+    return count;
 }
 
 // `mode`: 0 both ends, 1 the start, 2 the end.
@@ -5796,12 +5854,18 @@ String *destrier_string_case_owned(String *string, int64_t upper) {
 
 // Every occurrence of `old` replaced by `new`; an empty `old` changes nothing.
 String *destrier_string_replace(String *string, String *old, String *new) {
-    if (old->length == 0 || find_bytes(string, old, 0) < 0) {
+    int64_t first = old->length == 0 ? -1 : find_bytes(string, old, 0);
+    if (first < 0) {
         return string_retained(string);
     }
+    // Where the first ones are is kept, so that most texts are looked
+    // through once.
+    int64_t places[32];
     int64_t count = 0;
-    for (int64_t at = find_bytes(string, old, 0); at >= 0;
-         at = find_bytes(string, old, at + old->length)) {
+    for (int64_t at = first; at >= 0; at = find_bytes(string, old, at + old->length)) {
+        if (count < 32) {
+            places[count] = at;
+        }
         count++;
     }
     int64_t length = string->length + count * (new->length - old->length);
@@ -5809,8 +5873,8 @@ String *destrier_string_replace(String *string, String *old, String *new) {
     result->length = length;
     int64_t from = 0;
     int64_t written = 0;
-    for (int64_t at = find_bytes(string, old, 0); at >= 0;
-         at = find_bytes(string, old, at + old->length)) {
+    for (int64_t index = 0; index < count; index++) {
+        int64_t at = index < 32 ? places[index] : find_bytes(string, old, from);
         memcpy(result->bytes + written, string->bytes + from, (size_t)(at - from));
         written += at - from;
         memcpy(result->bytes + written, new->bytes, (size_t)new->length);
@@ -12912,6 +12976,11 @@ struct BlockProfile {
     // The order `run_in_order` runs the block's nodes in, worked out on its
     // first run in order (see `in_order_plan`), or NULL.
     _Atomic(int32_t *) order;
+    // For blocks: how long a run takes from start to end on the pool and in
+    // order, nanoseconds as moving averages, or 0 before the first (see
+    // `slower_on_pool`).
+    _Atomic int64_t pool_time;
+    _Atomic int64_t order_time;
 };
 
 typedef struct BlockInfo {
@@ -13576,6 +13645,28 @@ static _Thread_local bool running_split;
 #define WORTH_CHECKING (100 * WORTH_SPLITTING)
 static _Thread_local bool check_in_order;
 
+// The work of a block says what it could gain, not what it does gain: once
+// several threads run, references are counted with atomic operations and the
+// objects its nodes share move from one processor's cache to the other's.
+// The frames of an app with widgets took a quarter longer on four threads
+// than on one for that. So the blocks that are checked are also timed from
+// start to end both ways, and one that takes longer on the pool runs in
+// order, but for one run in 64, which tries again.
+static bool slower_on_pool(const BlockProfile *profile) {
+    int64_t order = atomic_load_explicit(&profile->order_time, memory_order_relaxed);
+    return order != 0 && atomic_load_explicit(&profile->pool_time, memory_order_relaxed) > order;
+}
+
+static void record_time(_Atomic int64_t *kept, int64_t time) {
+    int64_t average = atomic_load_explicit(kept, memory_order_relaxed);
+    int64_t next = average == 0 ? time : average + (time - average) / 8;
+    int64_t step = next > average ? next - average : average - next;
+    // Small moves are not written: see `record_average`.
+    if (step * 32 > average) {
+        atomic_store_explicit(kept, next, memory_order_relaxed);
+    }
+}
+
 static bool should_run_in_parallel(const BlockInfo *info) {
     if (thread_count <= 1 || serial_thread || stays_here > 0 ||
         atomic_load_explicit(&queued, memory_order_relaxed) >= thread_count ||
@@ -13593,9 +13684,13 @@ static bool should_run_in_parallel(const BlockInfo *info) {
     }
     int64_t average = atomic_load_explicit(&info->profile->average, memory_order_relaxed);
     if (average >= WORTH_SPLITTING) {
-        if (average < WORTH_CHECKING && (tick & 15) == 0) {
-            check_in_order = true;
-            return false;
+        if (average < WORTH_CHECKING) {
+            if ((tick & 15) == 0 ||
+                atomic_load_explicit(&info->profile->order_time, memory_order_relaxed) == 0) {
+                check_in_order = true;
+                return false;
+            }
+            return !slower_on_pool(info->profile) || (tick & 63) == 1;
         }
         return true;
     }
@@ -13870,6 +13965,7 @@ static int32_t run_in_order(const BlockInfo *info, void *frame) {
         size_t bytes = (size_t)count * 2 * sizeof(int64_t);
         int64_t *work = bytes <= sizeof(few) ? (int64_t *)few : allocate_bytes(bytes);
         memset(work, 0, (size_t)count * sizeof(int64_t));
+        int64_t begun = now();
         for (int32_t step = 0; step < steps; step++) {
             int32_t node = plan != NULL ? plan[step + 1] : step;
             int64_t started = now();
@@ -13882,9 +13978,11 @@ static int32_t run_in_order(const BlockInfo *info, void *frame) {
                 break;
             }
         }
+        int64_t ended = now();
         int64_t gain = parallel_gain(info, work, work + count);
         record_run(info->profile, gain);
         record_depth(info->profile, stack_depth(), gain);
+        record_time(&info->profile->order_time, ended - begun);
         if (work != (int64_t *)few) {
             free(work);
         }
@@ -13960,7 +14058,8 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
     // done, holding up whatever waits for the statement.
     help_until_done(&block.remaining, false, split ? block.depth : INT64_MIN);
     sharing_end();
-    waited += now() - started;
+    int64_t taken = now() - started;
+    waited += taken;
     awaited_work += atomic_load_explicit(&block.work, memory_order_relaxed);
     if (info->profile != NULL) {
         int64_t gain = parallel_gain(info, block.node_work, block.node_work + count);
@@ -13972,6 +14071,9 @@ static int32_t run_on_pool(const BlockInfo *info, void *frame) {
             record_run(info->profile, gain);
         }
         record_depth(info->profile, block.depth, gain);
+        if (!split && average < WORTH_CHECKING) {
+            record_time(&info->profile->pool_time, taken);
+        }
     }
 
     int32_t winner = atomic_load(&block.exit_index);

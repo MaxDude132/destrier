@@ -598,15 +598,26 @@ static RdReply *rd_read(Redis *redis) {
     }
 }
 
+// Adds `<kind><size>\r\n`.
+static void rd_add_size(RdBytes *out, char kind, size_t size) {
+    char header[32];
+    char *at = header + sizeof header;
+    *--at = '\n';
+    *--at = '\r';
+    do {
+        *--at = (char)('0' + size % 10);
+        size /= 10;
+    } while (size > 0);
+    *--at = kind;
+    rd_add(out, at, (size_t)(header + sizeof header - at));
+}
+
 // Adds one command (its words and their lengths) to the bytes to send.
 static void rd_queue(Redis *redis, size_t count, const char *const *words, const size_t *lengths) {
-    char header[32];
-    int length = snprintf(header, sizeof header, "*%zu\r\n", count);
-    rd_add(&redis->out, header, (size_t)length);
+    rd_add_size(&redis->out, '*', count);
     for (size_t i = 0; i < count; i++) {
         size_t size = lengths != NULL ? lengths[i] : strlen(words[i]);
-        length = snprintf(header, sizeof header, "$%zu\r\n", size);
-        rd_add(&redis->out, header, (size_t)length);
+        rd_add_size(&redis->out, '$', size);
         rd_add(&redis->out, words[i], size);
         rd_add(&redis->out, "\r\n", 2);
     }

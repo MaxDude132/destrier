@@ -44,8 +44,15 @@
 typedef struct RtRow {
     int64_t key;
     size_t count;
+    // Both of `capacity`, in the row's own allocation (`inside`) until it
+    // gets more fields than it was made for.
     char **names;
     String **values;
+    size_t capacity;
+    bool inside;
+    // The bytes of the names it was made with, behind those.
+    char *texts;
+    char *texts_end;
 } RtRow;
 
 typedef struct RtChange {
@@ -166,11 +173,19 @@ static _Noreturn void rt_fail(Rt *rt, char *message) {
 
 // ----- Rows ----------------------------------------------------------------------------
 
-static RtRow *rt_row_new(RtConn *conn, int64_t key) {
-    RtRow *row = calloc(1, sizeof(RtRow));
+// A row with room for `fields` fields and `text` bytes of their names.
+static RtRow *rt_row_sized(RtConn *conn, int64_t key, size_t fields, size_t text) {
+    RtRow *row = malloc(sizeof(RtRow) + fields * (sizeof(char *) + sizeof(String *)) + text);
     if (row == NULL) {
         out_of_memory();
     }
+    row->count = 0;
+    row->capacity = fields;
+    row->inside = true;
+    row->names = (char **)(row + 1);
+    row->values = (String **)(row->names + fields);
+    row->texts = (char *)(row->values + fields);
+    row->texts_end = row->texts + text;
     row->key = key;
     if (conn->row_count == conn->row_capacity) {
         conn->row_capacity = conn->row_capacity == 0 ? 64 : conn->row_capacity * 2;
@@ -183,6 +198,35 @@ static RtRow *rt_row_new(RtConn *conn, int64_t key) {
     return row;
 }
 
+static RtRow *rt_row_new(RtConn *conn, int64_t key) {
+    return rt_row_sized(conn, key, 8, 0);
+}
+
+// Adds a field the row does not have yet (`name` lives as long as the row,
+// or is freed with it; `value` is the row's from now on).
+static void rt_row_add(RtRow *row, char *name, String *value) {
+    if (row->count == row->capacity) {
+        size_t capacity = row->capacity < 8 ? 16 : row->capacity * 2;
+        char **names = malloc(capacity * sizeof(char *));
+        String **values = malloc(capacity * sizeof(String *));
+        if (names == NULL || values == NULL) {
+            out_of_memory();
+        }
+        memcpy(names, row->names, row->count * sizeof(char *));
+        memcpy(values, row->values, row->count * sizeof(String *));
+        if (!row->inside) {
+            free(row->names);
+            free(row->values);
+        }
+        row->names = names;
+        row->values = values;
+        row->capacity = capacity;
+        row->inside = false;
+    }
+    row->names[row->count] = name;
+    row->values[row->count++] = value;
+}
+
 // Sets `name` to `value` (retained by the row).
 static void rt_row_set(RtRow *row, const char *name, String *value) {
     destrier_retain(value);
@@ -193,13 +237,7 @@ static void rt_row_set(RtRow *row, const char *name, String *value) {
             return;
         }
     }
-    row->names = realloc(row->names, (row->count + 1) * sizeof(char *));
-    row->values = realloc(row->values, (row->count + 1) * sizeof(String *));
-    if (row->names == NULL || row->values == NULL) {
-        out_of_memory();
-    }
-    row->names[row->count] = copy_text(name);
-    row->values[row->count++] = value;
+    rt_row_add(row, copy_text(name), value);
 }
 
 // The value of `name` in `row`, or NULL when it has none (null).
@@ -225,11 +263,16 @@ static RtRow *rt_row_copy(RtConn *conn, RtRow *row) {
 
 static void rt_row_free(RtRow *row) {
     for (size_t index = 0; index < row->count; index++) {
-        free(row->names[index]);
+        // Not those behind the row, freed with it.
+        if (row->names[index] < row->texts || row->names[index] >= row->texts_end) {
+            free(row->names[index]);
+        }
         destrier_release(row->values[index]);
     }
-    free(row->names);
-    free(row->values);
+    if (!row->inside) {
+        free(row->names);
+        free(row->values);
+    }
     free(row);
 }
 
@@ -850,11 +893,17 @@ static RtRow *rt_row_of(Rt *rt, MetaTable *meta, int64_t key, RdReply *reply) {
     if (reply->kind != '*' || reply->count == 0) {
         return NULL;
     }
-    RtRow *row = rt_row_new(rt->conn, key);
-    if (meta != NULL && meta->has_id) {
-        String *id = rt_integer(key);
-        rt_row_set(row, "id", id);
-        destrier_release(id);
+    size_t text = 3;
+    for (size_t index = 0; index + 1 < reply->count; index += 2) {
+        text += reply->items[index]->length + 1;
+    }
+    RtRow *row = rt_row_sized(rt->conn, key, reply->count / 2 + 1, text);
+    char *names = row->texts;
+    bool has_id = meta != NULL && meta->has_id;
+    if (has_id) {
+        memcpy(names, "id", 3);
+        rt_row_add(row, names, rt_integer(key));
+        names += 3;
     }
     for (size_t index = 0; index + 1 < reply->count; index += 2) {
         RdReply *field = reply->items[index];
@@ -864,8 +913,15 @@ static RtRow *rt_row_of(Rt *rt, MetaTable *meta, int64_t key, RdReply *reply) {
             continue;
         }
         String *cell = tagged(value->text[0], value->text + 1, value->length - 1);
-        rt_row_set(row, field->text, cell);
-        destrier_release(cell);
+        if (has_id && strcmp(field->text, "id") == 0) {
+            rt_row_set(row, "id", cell);
+            destrier_release(cell);
+            continue;
+        }
+        // A hash has each field once.
+        memcpy(names, field->text, field->length + 1);
+        rt_row_add(row, names, cell);
+        names += field->length + 1;
     }
     return row;
 }
@@ -1645,6 +1701,10 @@ typedef struct RtQuery {
     RtRow ***tuples;
     size_t tuple_count;
     size_t tuple_capacity;
+    // Where the tuples are (see `rt_keep`).
+    RtRow **block;
+    RtRow **block_next;
+    size_t block_left;
     // Enough tuples kept to stop (a limit with no order).
     size_t enough;
 } RtQuery;
@@ -1935,12 +1995,34 @@ static void rt_keep(RtQuery *query) {
             out_of_memory();
         }
     }
-    RtRow **tuple = malloc((query->scope.count + 1) * sizeof(RtRow *));
-    if (tuple == NULL) {
-        out_of_memory();
+    // Taken from blocks of many, the first pointer of which is to the block
+    // before.
+    size_t size = query->scope.count + 1;
+    if (query->block_left < size) {
+        size_t room = query->tuple_count < 8 ? 8 * size : 256 * size;
+        RtRow **block = malloc((room + 1) * sizeof(RtRow *));
+        if (block == NULL) {
+            out_of_memory();
+        }
+        block[0] = (RtRow *)query->block;
+        query->block = block;
+        query->block_next = block + 1;
+        query->block_left = room;
     }
+    RtRow **tuple = query->block_next;
+    query->block_next += size;
+    query->block_left -= size;
     memcpy(tuple, query->scope.tuple, query->scope.count * sizeof(RtRow *));
     query->tuples[query->tuple_count++] = tuple;
+}
+
+static void rt_tuples_free(RtQuery *query) {
+    while (query->block != NULL) {
+        RtRow **before = (RtRow **)query->block[0];
+        free(query->block);
+        query->block = before;
+    }
+    free(query->tuples);
 }
 
 // A subquery source's rows, as rows named by its columns.
@@ -2068,6 +2150,47 @@ static int rt_sorted_order(const void *a, const void *b) {
         }
     }
     return x->position < y->position ? -1 : x->position > y->position ? 1 : 0;
+}
+
+// Moves the entry at `at` of a heap (the last in order on top) down to
+// where it belongs.
+static void rt_heap_down(RtSorted *heap, size_t count, size_t at) {
+    for (;;) {
+        size_t child = at * 2 + 1;
+        if (child >= count) {
+            return;
+        }
+        if (child + 1 < count && rt_sorted_order(&heap[child + 1], &heap[child]) > 0) {
+            child++;
+        }
+        if (rt_sorted_order(&heap[child], &heap[at]) <= 0) {
+            return;
+        }
+        RtSorted moved = heap[at];
+        heap[at] = heap[child];
+        heap[child] = moved;
+        at = child;
+    }
+}
+
+// Sorts `rows` as far as the first `wanted`: for a few of many (the ten
+// nearest of a table), those are kept in a heap and the rest is not sorted.
+static void rt_sort_first(RtSorted *rows, size_t count, size_t wanted) {
+    if (wanted > 0 && wanted < count / 4) {
+        for (size_t at = wanted / 2; at-- > 0;) {
+            rt_heap_down(rows, wanted, at);
+        }
+        for (size_t index = wanted; index < count; index++) {
+            if (rt_sorted_order(&rows[index], &rows[0]) < 0) {
+                RtSorted moved = rows[0];
+                rows[0] = rows[index];
+                rows[index] = moved;
+                rt_heap_down(rows, wanted, 0);
+            }
+        }
+        count = wanted;
+    }
+    qsort(rows, count, sizeof(RtSorted), rt_sorted_order);
 }
 
 // The value of an `ORDER BY` key: a column of the select's (by its name)
@@ -2245,18 +2368,17 @@ static RtResult *rt_select(Rt *rt, Select *select, RtScope *outer) {
         free(none);
     } else {
         RtSorted *sorted = calloc(query.tuple_count + 1, sizeof(RtSorted));
-        if (sorted == NULL) {
+        String **keys = calloc(query.tuple_count * select->order_count + 1, sizeof(String *));
+        double *numbers = calloc(query.tuple_count * select->order_count + 1, sizeof(double));
+        if (sorted == NULL || keys == NULL || numbers == NULL) {
             out_of_memory();
         }
         for (size_t index = 0; index < query.tuple_count; index++) {
             sorted[index].tuple = query.tuples[index];
             sorted[index].position = index;
             if (select->order_count > 0) {
-                sorted[index].keys = calloc(select->order_count, sizeof(String *));
-                sorted[index].numbers = calloc(select->order_count, sizeof(double));
-                if (sorted[index].keys == NULL || sorted[index].numbers == NULL) {
-                    out_of_memory();
-                }
+                sorted[index].keys = keys + index * select->order_count;
+                sorted[index].numbers = numbers + index * select->order_count;
                 query.scope.tuple = query.tuples[index];
                 for (size_t key = 0; key < select->order_count; key++) {
                     double number = NAN;
@@ -2269,16 +2391,16 @@ static RtResult *rt_select(Rt *rt, Select *select, RtScope *outer) {
                 }
             }
         }
-        if (select->order_count > 0) {
-            Select *saved = rt_sorting;
-            rt_sorting = select;
-            qsort(sorted, query.tuple_count, sizeof(RtSorted), rt_sorted_order);
-            rt_sorting = saved;
-        }
         size_t start = select->offset > 0 ? (size_t)select->offset : 0;
         size_t end = query.tuple_count;
         if (select->limit >= 0 && start + (size_t)select->limit < end) {
             end = start + (size_t)select->limit;
+        }
+        if (select->order_count > 0) {
+            Select *saved = rt_sorting;
+            rt_sorting = select;
+            rt_sort_first(sorted, query.tuple_count, end);
+            rt_sorting = saved;
         }
         for (size_t index = start; index < end; index++) {
             query.scope.tuple = sorted[index].tuple;
@@ -2299,21 +2421,14 @@ static RtResult *rt_select(Rt *rt, Select *select, RtScope *outer) {
             }
             result->rows++;
         }
-        for (size_t index = 0; index < query.tuple_count; index++) {
-            if (sorted[index].keys != NULL) {
-                for (size_t key = 0; key < select->order_count; key++) {
-                    destrier_release(sorted[index].keys[key]);
-                }
-                free(sorted[index].keys);
-            }
-            free(sorted[index].numbers);
+        for (size_t index = 0; index < query.tuple_count * select->order_count; index++) {
+            destrier_release(keys[index]);
         }
+        free(keys);
+        free(numbers);
         free(sorted);
     }
-    for (size_t index = 0; index < query.tuple_count; index++) {
-        free(query.tuples[index]);
-    }
-    free(query.tuples);
+    rt_tuples_free(&query);
     for (size_t index = 0; index < count; index++) {
         free(sources[index].result);
     }
@@ -2504,8 +2619,6 @@ static void rt_update_row(Rt *rt, const char *table, MetaTable *meta, RtRow *row
     rt_change_put(rt->conn, table, row->key, before != NULL ? before->original : row, changed);
 }
 
-// The next id of `table`, counted at once (an id is never given twice,
-// even when a transaction is undone).
 // The next id of `table`: counted at once, outside the transaction, as
 // SQL databases count theirs. A row given an id by hand may hold it: such
 // an insert also counts `t:<table>:handmade` when it is made, which the
@@ -2513,28 +2626,50 @@ static void rt_update_row(Rt *rt, const char *table, MetaTable *meta, RtRow *row
 // EXEC makes the transaction run again. The new row's own key is not
 // watched: Redis looks through every key a client watches at each WATCH,
 // which made a block inserting many rows quadratic.
+//
+// All of it is asked at once: whether the id is taken is seen from the
+// highest id of the table, and only below that is its row looked for.
 static int64_t rt_next_id(Rt *rt, const char *table) {
     char *key = text_format("t:%s:next", table);
+    char *ids = text_format("t:%s:ids", table);
     char *handmade = text_format("t:%s:handmade", table);
-    bool queued = rt_queue_watch(rt, handmade, strlen(handmade));
-    if (queued) {
-        rt_flush(rt);
-        rt_skip_watch(rt, true);
-    }
-    free(handmade);
     for (;;) {
-        RdReply *reply = rt_call(rt, 2, (const char *const[]){"INCR", key}, NULL);
-        int64_t id = reply->number;
-        rd_reply_free(reply);
+        bool queued = rt_queue_watch(rt, handmade, strlen(handmade));
+        rd_queue(rt->conn->redis, 2, (const char *const[]){"INCR", key}, NULL);
+        rd_queue(rt->conn->redis, 4, (const char *const[]){"ZREVRANGE", ids, "0", "0"}, NULL);
+        rt_flush(rt);
+        rt_skip_watch(rt, queued);
+        RdReply *counted = rt_read(rt);
+        RdReply *highest = rt_read(rt);
+        if (counted->kind == '-' || highest->kind == '-') {
+            char *message = text_format("Redis refused a command: %s",
+                                        counted->kind == '-' ? counted->text : highest->text);
+            rd_reply_free(counted);
+            rd_reply_free(highest);
+            rt_fail(rt, message);
+        }
+        int64_t id = counted->number;
+        RtIds last = {0};
+        rt_ids_of(&last, highest);
+        // A sorted set orders by doubles, which tell ids apart up to 2^53.
+        bool above = (last.count == 0 || last.items[0] < id) && id < ((int64_t)1 << 53);
+        free(last.items);
+        rd_reply_free(counted);
+        rd_reply_free(highest);
         if (rt_change_find(rt->conn, table, id) != NULL) {
             continue;
         }
-        char *row = rt_key(table, id);
-        RdReply *exists = rt_call(rt, 2, (const char *const[]){"EXISTS", row}, NULL);
-        free(row);
-        bool taken = exists->kind == ':' && exists->number > 0;
-        rd_reply_free(exists);
+        bool taken = false;
+        if (!above) {
+            char *row = rt_key(table, id);
+            RdReply *exists = rt_call(rt, 2, (const char *const[]){"EXISTS", row}, NULL);
+            free(row);
+            taken = exists->kind == ':' && exists->number > 0;
+            rd_reply_free(exists);
+        }
         if (!taken) {
+            free(handmade);
+            free(ids);
             free(key);
             return id;
         }
@@ -2561,9 +2696,8 @@ static size_t rt_matching(Rt *rt, const char *table, Node *condition, RtRow ***o
     }
     for (size_t index = 0; index < query.tuple_count; index++) {
         rows[index] = query.tuples[index][0];
-        free(query.tuples[index]);
     }
-    free(query.tuples);
+    rt_tuples_free(&query);
     *out = rows;
     return query.tuple_count;
 }
@@ -2949,6 +3083,19 @@ static void rt_queue_change(Rt *rt, RtChange *change, size_t *queued) {
     free(key);
 }
 
+// Queues, after a transaction's last command, that it no longer runs (see
+// `rt_enter`): true when there is a reply to read.
+static bool rt_queue_leave(RtConn *conn) {
+    if (!conn->entered) {
+        return false;
+    }
+    conn->entered = false;
+    char *running = text_format("destrier:running:%s", conn->owner->name);
+    rd_queue(conn->redis, 3, (const char *const[]){"ZREM", running, conn->id}, NULL);
+    free(running);
+    return true;
+}
+
 // Sends the held changes in MULTI/EXEC: false when another client changed
 // what was read (watched) first.
 static bool rt_commit(Rt *rt) {
@@ -2959,9 +3106,16 @@ static bool rt_commit(Rt *rt) {
     }
     if (!any) {
         if (conn->watching) {
-            RdReply *reply = rt_call(rt, 1, (const char *const[]){"UNWATCH"}, NULL);
+            rd_queue(conn->redis, 1, (const char *const[]){"UNWATCH"}, NULL);
+            bool leaving = rt_queue_leave(conn);
+            rt_flush(rt);
+            RdReply *reply = rt_read(rt);
             rd_reply_free(reply);
             rt_unwatched(conn);
+            if (leaving) {
+                reply = rt_read(rt);
+                rd_reply_free(reply);
+            }
         }
         return true;
     }
@@ -2971,6 +3125,7 @@ static bool rt_commit(Rt *rt) {
         rt_queue_change(rt, &conn->changes[index], &queued);
     }
     rd_queue(conn->redis, 1, (const char *const[]){"EXEC"}, NULL);
+    bool leaving = rt_queue_leave(conn);
     rt_flush(rt);
     char *problem = NULL;
     RdReply *exec = NULL;
@@ -2994,6 +3149,13 @@ static bool rt_commit(Rt *rt) {
     rt_unwatched(conn);
     bool conflict = exec->kind == '_';
     rd_reply_free(exec);
+    if (leaving) {
+        // What EXEC said stands, whatever becomes of this one: the entry
+        // stops counting by itself.
+        RdReply *left = rd_read(conn->redis);
+        conn->broken = conn->broken || left == NULL;
+        rd_reply_free(left);
+    }
     if (!conflict && problem != NULL) {
         rt_fail(rt, text_format("Redis refused a transaction's writes: %s", problem));
     }
@@ -3027,14 +3189,12 @@ static RdReply *rt_lock_call(RtConn *conn, size_t count, const char *const *word
     return reply;
 }
 
-static char *rt_running(RtConn *conn, bool add) {
+// Takes `conn` off the list of those running.
+static char *rt_not_running(RtConn *conn) {
     char *key = text_format("destrier:running:%s", conn->owner->name);
-    char until[32];
-    snprintf(until, sizeof until, "%" PRId64, milliseconds_now() + RT_LOCK_MILLISECONDS);
     char *failure = NULL;
     RdReply *reply =
-        add ? rt_lock_call(conn, 4, (const char *const[]){"ZADD", key, until, conn->id}, &failure)
-            : rt_lock_call(conn, 3, (const char *const[]){"ZREM", key, conn->id}, &failure);
+        rt_lock_call(conn, 3, (const char *const[]){"ZREM", key, conn->id}, &failure);
     rd_reply_free(reply);
     free(key);
     return failure;
@@ -3051,6 +3211,34 @@ static char *rt_lock_held(RtConn *conn, bool *held) {
     return failure;
 }
 
+// Lists `conn` as running, then looks at the lock, both asked at once.
+static char *rt_running_and_lock(RtConn *conn, bool *held) {
+    char *running = text_format("destrier:running:%s", conn->owner->name);
+    char *lock = text_format("destrier:lock:%s", conn->owner->name);
+    char until[32];
+    snprintf(until, sizeof until, "%" PRId64, milliseconds_now() + RT_LOCK_MILLISECONDS);
+    rd_queue(conn->redis, 4, (const char *const[]){"ZADD", running, until, conn->id}, NULL);
+    rd_queue(conn->redis, 2, (const char *const[]){"GET", lock}, NULL);
+    free(running);
+    free(lock);
+    char *failure = NULL;
+    RdReply *listed = rd_flush(conn->redis) ? rd_read(conn->redis) : NULL;
+    RdReply *holder = listed != NULL ? rd_read(conn->redis) : NULL;
+    if (holder == NULL) {
+        conn->broken = true;
+        failure = copy_text("the connection to Redis broke");
+    } else if (listed->kind == '-' || holder->kind == '-') {
+        failure = text_format("Redis refused a command: %s",
+                              listed->kind == '-' ? listed->text : holder->text);
+    } else {
+        *held = holder->kind == '$' && strcmp(holder->text, conn->id) != 0;
+    }
+    conn->entered = listed != NULL && listed->kind != '-';
+    rd_reply_free(listed);
+    rd_reply_free(holder);
+    return failure;
+}
+
 // Before a transaction: listed first, then the lock checked, so that a
 // block starting to run alone and this one never miss each other.
 static char *rt_enter(RtConn *conn) {
@@ -3059,18 +3247,13 @@ static char *rt_enter(RtConn *conn) {
     }
     int64_t limit = milliseconds_now() + RT_LOCK_MILLISECONDS;
     for (;;) {
-        char *failure = rt_running(conn, true);
-        if (failure != NULL) {
-            return failure;
-        }
-        conn->entered = true;
         bool held = false;
-        failure = rt_lock_held(conn, &held);
+        char *failure = rt_running_and_lock(conn, &held);
         if (failure != NULL || !held || milliseconds_now() > limit) {
             return failure;
         }
         conn->entered = false;
-        failure = rt_running(conn, false);
+        failure = rt_not_running(conn);
         while (failure == NULL && held && milliseconds_now() <= limit) {
             struct timespec pause = {0, 2 * 1000 * 1000};
             nanosleep(&pause, NULL);
@@ -3085,7 +3268,7 @@ static char *rt_enter(RtConn *conn) {
 static void rt_leave(RtConn *conn) {
     if (conn->entered) {
         conn->entered = false;
-        free(rt_running(conn, false));
+        free(rt_not_running(conn));
     }
 }
 
