@@ -90,12 +90,26 @@ class Bucket {
     // A folder inside the bucket put before every key: "site/" keeps
     // `photos/a.png` as `site/photos/a.png`. Empty by default.
     folder: String = ""
+    // Where anyone can read a public bucket's files, when it has such an
+    // address: "https://photos.example.com" (its files are then at
+    // `https://photos.example.com/<folder>/<key>`). A server's
+    // `/media/<path>` then sends browsers there, without reading the file.
+    public_url: String = ""
+    // For a private bucket: how long the links last that a server's
+    // `/media/<path>` sends browsers to (`Duration.of_minutes(10)`), each a
+    // `signed_url`. None by default: the server reads the file from the
+    // bucket and answers it itself.
+    media_links: Duration? = none
+    // The `cache-control` files are stored with, which the bucket answers
+    // with them, unless `put` gives another. "" sends none. A server's
+    // uploads get its `cache_control` for `/media` when this is empty.
+    cache_control: String = ""
 
     // A bucket from environment variables named as Railway names them:
     // ENDPOINT, BUCKET, ACCESS_KEY_ID, SECRET_ACCESS_KEY and REGION
     // ("auto" when not set), each after `prefix` (`prefix = "S3_"` reads
-    // S3_ENDPOINT...). BUCKET_PATH_STYLE=true asks for path-style URLs and
-    // BUCKET_FOLDER sets `folder`. None when ENDPOINT is not set, so that
+    // S3_ENDPOINT...). BUCKET_PATH_STYLE=true asks for path-style URLs,
+    // BUCKET_FOLDER sets `folder` and BUCKET_PUBLIC_URL `public_url`. None when ENDPOINT is not set, so that
     // a server can keep files in a folder where no bucket is configured (on
     // a laptop):
     // `media = Bucket.from_environment() ?? Folder("media")`. Panics naming the
@@ -115,16 +129,22 @@ class Bucket {
             region = if region.is_empty() { "auto" } else { region },
             path_style = environment(prefix + "BUCKET_PATH_STYLE") ?? "" == "true",
             folder = environment(prefix + "BUCKET_FOLDER") ?? "",
+            public_url = environment(prefix + "BUCKET_PUBLIC_URL") ?? "",
         )
     }
 
     // Stores `body` (text or bytes) under `key`, replacing what was there.
+    // `cache_control` is how long browsers may keep it
+    // ("public, max-age=86400"), when read from the bucket's own address.
     fun put(
         key: String,
         body: Body,
         content_type: String = "application/octet-stream",
+        cache_control: String? = none,
     ) -> () ! StorageError {
-        extra = Map("content-type" -> content_type)
+        typed = Map("content-type" -> content_type)
+        kept = cache_control ?? self.cache_control
+        extra = if kept.is_empty() { typed } else { typed.with("cache-control", kept) }
         self.request("PUT", key, body.to_bytes(), extra)!
         ()
     }
@@ -156,6 +176,30 @@ class Bucket {
     fun delete(key: String) -> () ! StorageError {
         self.request("DELETE", key, "".to_bytes(), Map())!
         ()
+    }
+
+    // The address of the file under `key` for anyone to read, or none when
+    // the bucket has no `public_url`. `media_url` gives an address either way.
+    fun public_address(key: String) -> String? {
+        if self.public_url.is_empty() {
+            return none
+        }
+        base = if self.public_url.ends_with("/") {
+            self.public_url.slice(0, self.public_url.length() - 1)
+        } else {
+            self.public_url
+        }
+        "{base}/{uri_encode(self.full_key(key), true)}"
+    }
+
+    // A key with the bucket's folder before it.
+    private fun full_key(key: String) -> String {
+        folder = if self.folder.is_empty() || self.folder.ends_with("/") {
+            self.folder
+        } else {
+            self.folder + "/"
+        }
+        folder + (if key.starts_with("/") { key.slice(1, key.length()) } else { key })
     }
 
     // A URL anyone can open to read the file under `key` for
@@ -260,12 +304,7 @@ class Bucket {
         host = slash ? rest.slice(0, slash) : rest
         base = slash ? rest.slice(slash, rest.length()) : ""
         trimmed = if base.ends_with("/") { base.slice(0, base.length() - 1) } else { base }
-        folder = if self.folder.is_empty() || self.folder.ends_with("/") {
-            self.folder
-        } else {
-            self.folder + "/"
-        }
-        full = folder + (if key.starts_with("/") { key.slice(1, key.length()) } else { key })
+        full = self.full_key(key)
         if self.path_style {
             Place(scheme, host, uri_encode("{trimmed}/{self.name}/{full}", true))
         } else {
@@ -294,6 +333,15 @@ class Bucket {
     fun to_string() -> String {
         "Bucket({self.name} at {self.endpoint})"
     }
+}
+
+// The address to show a stored file at, from the path `upload.store` gave:
+// the bucket's own when it is public, else `/media/<path>` on this server:
+// `media_url(media, gift.photo)`.
+fun media_url(media: Media, path: String) -> String {
+    bucket = media.as_bucket()
+    public = bucket? { bucket.public_address(path) } else { none }
+    public ?? "/media/{uri_encode(path, true)}"
 }
 
 // Where a key's requests go.

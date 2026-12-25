@@ -63,8 +63,9 @@ class Server {
     // (`Folder("uploads")`, relative to the folder the server runs in) or
     // an S3-compatible bucket (`Bucket.from_environment()`), both from the
     // `storage` module. With a bucket, `/media/<path>` answers files from
-    // it, through the server, and stored paths are the same as with a
-    // folder. `none` keeps no files.
+    // it, through the server or by sending the browser there (the bucket's
+    // `public_url` and `media_links`), and stored paths are the same as with
+    // a folder. `none` keeps no files.
     media: Media? = Folder("media")
     // A page program built with the server and served at `/`:
     // `frontend = "web/app.dst"`, from this file's folder. Its files
@@ -661,7 +662,7 @@ class App {
                 upload_limit = settings.upload_limit,
                 image_pixels = settings.image_pixels,
                 media = media_folder(settings.media),
-                bucket = media_bucket(settings.media),
+                bucket = media_bucket(settings),
             ),
             given,
         )
@@ -710,10 +711,11 @@ class App {
                 docs_page(self.settings.title),
             )
         }
-        bucket = media_bucket(self.settings.media)
+        bucket = media_bucket(self.settings)
         bucket? {
             if path.starts_with("/media/") && (method == "GET" || method == "HEAD") {
-                return from_bucket(bucket, path.slice(7, path.length()), context.request)
+                kept = cache_rule(self.settings.cache_control, path)
+                return from_bucket(bucket, path.slice(7, path.length()), context.request, kept)
             }
         }
         parts = path.split("/")
@@ -795,7 +797,7 @@ class App {
                 upload_limit = settings.upload_limit,
                 image_pixels = settings.image_pixels,
                 media = media_folder(settings.media),
-                bucket = media_bucket(settings.media),
+                bucket = media_bucket(settings),
                 call = call,
             )
             self.handle_given(context, request)
@@ -952,7 +954,7 @@ class App {
             upload_limit = settings.upload_limit,
             image_pixels = settings.image_pixels,
             media = media_folder(settings.media),
-            bucket = media_bucket(settings.media),
+            bucket = media_bucket(settings),
         )
         fun opened(request: Request) -> Response {
             step = socket.handle(event.with(context = inner.with(request = request)))
@@ -2335,15 +2337,42 @@ private fun media_folder(media: Media?) -> String {
     media? { media.local_folder() } else { "" }
 }
 
-// The bucket of a server's `media` setting.
-private fun media_bucket(media: Media?) -> Bucket? {
-    media? { media.as_bucket() } else { none }
+// The bucket of a server's `media` setting, whose files are stored with
+// what the server says of how long browsers keep `/media`.
+private fun media_bucket(settings: Server) -> Bucket? {
+    media = settings.media ?? return none
+    bucket = media.as_bucket() ?? return none
+    rule = cache_rule(settings.cache_control, "/media")
+    if bucket.cache_control.is_empty() {
+        bucket.with(cache_control = rule ?? "")
+    } else {
+        bucket
+    }
 }
 
-// `/media/<path>` answered from the server's bucket: the file with its type
+// What a server's `cache_control` says of a path: the longest of its paths
+// that fits (as `web_cache_rule` in runtime/server.c).
+private fun cache_rule(rules: Map<String, String>, path: String) -> String? {
+    fun bare(prefix: String) -> String {
+        if prefix.ends_with("/") { bare(prefix.slice(0, prefix.length() - 1)) } else { prefix }
+    }
+    fun fits(rule: Pair<String, String>) -> Bool {
+        prefix = bare(rule.first)
+        path == prefix || path.starts_with("{prefix}/")
+    }
+    fun size(rule: Pair<String, String>) -> Int {
+        bare(rule.first).length()
+    }
+    rule = rules.entries().filter(fits).sorted_by(size).last() ?? return none
+    rule.second
+}
+
+// `/media/<path>` answered from the server's bucket: a redirect to the
+// bucket's public address when it has one, or to a signed link when the
+// bucket is set to give them; else the file itself with its type
 // and tag, 304 when the client's `If-None-Match` is still its tag, 404 when
 // there is none, 502 when the bucket cannot be read.
-private fun from_bucket(bucket: Bucket, path: String, request: Request) -> Response {
+private fun from_bucket(bucket: Bucket, path: String, request: Request, kept: String?) -> Response {
     // The runtime has decoded the path's %XX escapes.
     key = path
     fun outside(part: String) -> Bool {
@@ -2352,6 +2381,25 @@ private fun from_bucket(bucket: Bucket, path: String, request: Request) -> Respo
     if key.split("/").any(outside) {
         return problem(404, "Not Found", "no file at /media/{path}")
     }
+    fun sent_to(address: String, cache: String) -> Response {
+        headers = Map("location" -> address, "cache-control" -> cache)
+        Response.of(302, "Found", headers, "")
+    }
+    public = bucket.public_address(key)
+    public? {
+        return sent_to(public, kept ?? "no-cache")
+    }
+    links = bucket.media_links
+    links? {
+        // (A link is signed for GET alone.)
+        if request.method.uppercase() == "GET" {
+            // Kept for half as long as the link lasts, so that a file already
+            // seen keeps its address, and so its place in the browser's cache.
+            half = links.whole_seconds() / 2
+            return sent_to(bucket.signed_url(key, links), "private, max-age={half}")
+        }
+    }
+    cache = kept ?? "no-cache"
     etag = request.headers.get("if-none-match") ?? ""
     match bucket.get_if_changed(key, etag) {
         Failure(error) => {
@@ -2365,6 +2413,7 @@ private fun from_bucket(bucket: Bucket, path: String, request: Request) -> Respo
             headers = Map(
                 "content-type" -> found.content_type,
                 "x-content-type-options" -> "nosniff",
+                "cache-control" -> cache,
             )
             Response(
                 200,
@@ -2373,7 +2422,8 @@ private fun from_bucket(bucket: Bucket, path: String, request: Request) -> Respo
                 found.body,
             )
         } else {
-            Response.of(304, "Not Modified", Map("etag" -> etag), "")
+            headers = Map("etag" -> etag, "cache-control" -> cache)
+            Response.of(304, "Not Modified", headers, "")
         }
     }
 }
