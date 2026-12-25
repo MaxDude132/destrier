@@ -517,6 +517,10 @@ typedef struct WebConnection {
     unsigned wanted;  // WEB_WANT_*: what the thread that has it must look at
 } WebConnection;
 
+// Whether pages are rendered with the request's cookies
+// (`Server(personal_pages = true)`).
+static bool web_personal_pages = false;
+
 // How many proxies before the server are trusted to say who the client is
 // (`Server(trusted_proxies = ...)`).
 static int web_proxies = 0;
@@ -2605,6 +2609,8 @@ String *destrier_server_state(String *operation, String *arguments) {
         web_state_file(items[0], items[1][0] == '1', &out);
     } else if (strcmp(name, "layered") == 0) {
         web_layered = true;
+    } else if (strcmp(name, "personal") == 0) {
+        web_personal_pages = true;
     } else if (strcmp(name, "proxies") == 0) {
         web_proxies = atoi(items[0]);
     } else if (strcmp(name, "behind") == 0) {
@@ -3522,7 +3528,9 @@ static int web_renderer_ask(WebRenderer *renderer, const char *path, const WebTe
 // NULL when it failed or took too long. The page's fetches to this server
 // carry the request's `accept-language` and `language` cookie, which the
 // `languages()` middleware reads, so the render comes in the visitor's
-// language. Other cookies (a session's) stay out: the render is anonymous.
+// language. Other cookies (a session's) stay out: the render is anonymous,
+// unless the server renders personal pages (`Server(personal_pages =
+// true)`): then all of them go, and the answer is kept by no cache.
 static char *web_render(const char *path, WebRequest *request, size_t *length) {
     const WebEmbedded *renderer = web_embedded("!renderer");
     if (renderer == NULL || web_base[0] == '\0' || !web_renderer_ready(renderer)) {
@@ -3535,8 +3543,14 @@ static char *web_render(const char *path, WebRequest *request, size_t *length) {
     }
     size_t cookie_length = 0;
     const char *cookie = web_language_cookie(web_header(request, "cookie"), &cookie_length);
+    if (web_personal_pages) {
+        cookie = web_header(request, "cookie");
+        cookie_length = cookie != NULL ? strlen(cookie) : 0;
+    }
     if (cookie != NULL) {
-        web_add_format(&forwarded, "cookie: %.*s\n", (int)cookie_length, cookie);
+        web_add(&forwarded, "cookie: ", 8);
+        web_add(&forwarded, cookie, cookie_length);
+        web_add(&forwarded, "\n", 1);
     }
     struct timespec started;
     clock_gettime(CLOCK_MONOTONIC, &started);
@@ -3706,8 +3720,9 @@ static int web_page(WebConnection *connection, WebRequest *request, bool keep_al
     WebText reply = {0};
     web_add_format(&reply,
                    "HTTP/1.1 %d %s\r\ncontent-type: text/html; charset=utf-8\r\n"
-                   "content-length: %lld\r\ncache-control: no-cache\r\n",
-                   status, web_status_reason(status), (long long)body.length);
+                   "content-length: %lld\r\ncache-control: %s\r\n",
+                   status, web_status_reason(status), (long long)body.length,
+                   web_personal_pages ? "private, no-store" : "no-cache");
     if (location.length > 0) {
         web_add(&reply, "location: ", 10);
         web_add(&reply, location.bytes, location.length);

@@ -55,6 +55,8 @@ typedef struct {
     bool body_given;
     bool nobody;
     bool follow;
+    // A redirect went to another server than the one asked.
+    bool elsewhere;
     bool verify_peer;
     bool verify_host;
     long timeout;
@@ -655,6 +657,10 @@ static int native_exchange(NativeCurl *handle, const char *url_text, const char 
         if (length > 0 && each->data[length - 1] == ':') {
             continue;
         }
+        if (handle->elsewhere && (strncasecmp(each->data, "Authorization:", 14) == 0 ||
+                                  strncasecmp(each->data, "Cookie:", 7) == 0)) {
+            continue;
+        }
         buffer_add(&request, each->data, length);
         buffer_add(&request, "\r\n", 2);
     }
@@ -839,6 +845,22 @@ static char *native_resolve(const char *from, const char *to) {
     return joined;
 }
 
+// Whether two URLs name the same scheme, host and port.
+static bool native_same_place(const char *left, const char *right) {
+    NativeUrl one, other;
+    if (!native_parse_url(left, &one)) {
+        return false;
+    }
+    bool same = false;
+    if (native_parse_url(right, &other)) {
+        same = one.secure == other.secure && strcasecmp(one.host, other.host) == 0 &&
+               strcmp(one.port, other.port) == 0;
+        free(other.target);
+    }
+    free(one.target);
+    return same;
+}
+
 static int native_easy_perform(Curl *given) {
     NativeCurl *handle = given;
     if (handle->url == NULL) {
@@ -853,6 +875,7 @@ static int native_easy_perform(Curl *given) {
                                          : handle->body_given          ? "POST"
                                                                         : "GET");
     int result = 0;
+    handle->elsewhere = false;
     for (int redirects = 0;; redirects++) {
         char *location = NULL;
         result = native_exchange(handle, url, method, deadline, &location);
@@ -867,6 +890,8 @@ static int native_easy_perform(Curl *given) {
         }
         char *next = native_resolve(url, location);
         free(location);
+        // As libcurl: another server gets neither cookies nor credentials.
+        handle->elsewhere = handle->elsewhere || !native_same_place(url, next);
         free(url);
         url = next;
         // As libcurl: 303, and 301/302 after a POST, go on with GET.

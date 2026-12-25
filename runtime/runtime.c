@@ -9122,6 +9122,18 @@ static const char *page_forwarded_headers(void) {
     return page_serving ? page_headers_now : getenv("DESTRIER_PAGE_HEADERS");
 }
 
+// Whether `url` is at the page's own server, `base` (a scheme, a host and a
+// port): `http://127.0.0.1:80801/` is not at `http://127.0.0.1:8080`, nor is
+// `http://127.0.0.1:8080@example.com/`. What the request carried goes only
+// there.
+static bool page_own_url(const char *base, const char *url) {
+    if (base == NULL || base[0] == '\0') {
+        return false;
+    }
+    size_t length = strlen(base);
+    return strncmp(url, base, length) == 0 && strchr("/?#", url[length]) != NULL;
+}
+
 // A page rendering request after request keeps its connections to its own
 // server open for the next renders: the handles of finished fetches wait
 // here.
@@ -9190,8 +9202,7 @@ String *destrier_http(String *method, String *url, String *headers, String *body
                     int64_t timeout_word, String **error) {
 #ifdef DESTRIER_HTTP_OWN
     const char *base = page_serving ? getenv("DESTRIER_PAGE_BASE") : NULL;
-    if (base != NULL && base[0] != '\0' && strncmp(url->bytes, base, strlen(base)) == 0 &&
-        own_server_reads(method, url)) {
+    if (page_own_url(base, url->bytes) && own_server_reads(method, url)) {
         String *answer = own_server_read(method, url, headers, body, timeout_word, error);
         if (answer != NULL || *error != NULL) {
             return answer;
@@ -9204,7 +9215,7 @@ String *destrier_http(String *method, String *url, String *headers, String *body
         return NULL;
     }
     const char *own = page_serving ? getenv("DESTRIER_PAGE_BASE") : NULL;
-    bool kept = own != NULL && own[0] != '\0' && strncmp(url->bytes, own, strlen(own)) == 0;
+    bool kept = page_own_url(own, url->bytes);
     Curl *handle = NULL;
     if (kept) {
         pthread_mutex_lock(&page_handles_lock);
@@ -9352,13 +9363,14 @@ static CurlList *http_setup(const CurlCalls *calls, Curl *handle, String *method
         free(copy);
         line += length + (end == NULL ? 0 : 1);
     }
-    // A page rendered for a request passes on the request's language
-    // (DESTRIER_PAGE_HEADERS, `name: value` lines) to its own server, unless
-    // the fetch names that header itself.
+    // A page rendered for a request passes on the request's language, and
+    // its cookies when the server renders personal pages
+    // (DESTRIER_PAGE_HEADERS, `name: value` lines), to its own server alone,
+    // unless the fetch names that header itself. A redirect to another
+    // server leaves the cookies out.
     const char *page_base = getenv("DESTRIER_PAGE_BASE");
     const char *forwarded = page_forwarded_headers();
-    if (page_base != NULL && forwarded != NULL &&
-        strncmp(url->bytes, page_base, strlen(page_base)) == 0) {
+    if (forwarded != NULL && page_own_url(page_base, url->bytes)) {
         for (const char *at = forwarded; *at != '\0';) {
             const char *end = strchr(at, '\n');
             size_t length = end == NULL ? strlen(at) : (size_t)(end - at);
@@ -9399,7 +9411,7 @@ static CurlList *http_setup(const CurlCalls *calls, Curl *handle, String *method
     // where its certificate names another host: that server is trusted.
     const char *own = getenv("DESTRIER_PAGE_BASE");
     if (own != NULL && strncmp(own, "https://127.0.0.1:", 18) == 0 &&
-        strncmp(url->bytes, own, strlen(own)) == 0) {
+        page_own_url(own, url->bytes)) {
         calls->easy_setopt(handle, CURL_SSL_VERIFYPEER, 0L);
         calls->easy_setopt(handle, CURL_SSL_VERIFYHOST, 0L);
     }

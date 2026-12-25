@@ -2410,6 +2410,131 @@ app.serve(port = 0)!
     let _ = child.wait();
 }
 
+/// `Server(personal_pages = true)`: a page's first HTML holds what is the
+/// signed-in person's (issue #481), and nothing of it stays for the next
+/// one, in a cache or on the way to another server.
+#[test]
+fn personal_pages_are_rendered_for_the_person_who_asks() {
+    if !tools() {
+        return;
+    }
+    let work = work("personal-pages");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    // Another server, which writes down what it was asked.
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other_port = other.local_addr().unwrap().port();
+    let (heard, hears) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in other.incoming().flatten() {
+            let mut head = String::new();
+            for line in BufReader::new(&stream).lines().map_while(Result::ok) {
+                if line.is_empty() {
+                    break;
+                }
+                head += &line.to_lowercase();
+                head.push('\n');
+            }
+            let answer = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\naway";
+            let _ = (&stream).write_all(answer.as_bytes());
+            let _ = heard.send(head);
+        }
+    });
+    std::fs::write(
+        work.join("web/app.dst"),
+        r#"from browser import Page, Html, Step, Fetched, p, div, fetch
+
+enum Msg {
+    Lists { reply: Fetched }
+    Away { reply: Fetched }
+}
+
+class Shown {
+    lists: String = "..."
+    away: String = "..."
+}
+
+fun view(shown: Shown) -> Html<Msg> {
+    div {
+        p { shown.lists }
+        p { shown.away }
+    }
+}
+
+fun update(shown: Shown, message: Msg) -> Step<Shown, Msg> {
+    match message {
+        Msg.Lists { reply } => Step(shown.with(lists = reply.body))
+        Msg.Away { reply } => Step(shown.with(away = reply.body))
+    }
+}
+
+Page(
+    Shown(),
+    view,
+    update,
+    run = [fetch("/api/lists", Msg.Lists), fetch("/api/away", Msg.Away)],
+).start()
+"#,
+    )
+    .unwrap();
+    let program = r#"from server import Server, Cookie
+from http import Response
+
+app = Server(frontend = "web/app.dst", personal_pages = true)
+
+@app.get("/api/lists")
+fun lists(session: Cookie<String?>) -> String {
+    "lists of {session ?? "nobody"}"
+}
+
+@app.get("/api/away")
+fun away() -> Response {
+    Response.of(302, "Found", Map("location" -> "http://127.0.0.1:OTHER/"), "")
+}
+
+app.serve(port = 0)!
+"#
+    .replace("OTHER", &other_port.to_string());
+    std::fs::write(work.join("site.dst"), &program).unwrap();
+    // The same server without the setting renders for nobody.
+    std::fs::write(
+        work.join("plain.dst"),
+        program.replace(", personal_pages = true", ""),
+    )
+    .unwrap();
+    for file in ["site.dst", "plain.dst"] {
+        let built = dst(&work, &["build", file]);
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+    }
+    let (mut child, port) = start_server(&work, "site");
+    for (cookie, who) in [
+        ("cookie: theme=dark; session=ann\r\n", "ann"),
+        ("cookie: session=bob\r\n", "bob"),
+        ("", "nobody"),
+    ] {
+        let (head, body) = get_html_with(port, "/", cookie);
+        assert!(body.contains(&format!("<p>lists of {who}</p>")), "{body}");
+        assert!(body.contains("<p>away</p>"), "{body}");
+        for other in ["ann", "bob", "nobody"] {
+            assert!(other == who || !body.contains(other), "{body}");
+        }
+        assert!(head.contains("cache-control: private, no-store"), "{head}");
+        let asked = hears.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!asked.contains("cookie"), "{asked}");
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let (mut child, port) = start_server(&work, "plain");
+    let (head, body) = get_html_with(port, "/", "cookie: session=ann\r\n");
+    assert!(body.contains("<p>lists of nobody</p>"), "{body}");
+    assert!(head.contains("cache-control: no-cache"), "{head}");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Builds `file` in `folder` with the cache in `cache` (and the build's
 /// times shown); what it printed.
 fn build_cached(folder: &Path, file: &str, cache: &Path) -> String {

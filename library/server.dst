@@ -87,6 +87,12 @@ class Server {
     // cookies, `strict-transport-security` and the log follow. With 0 those
     // headers count for nothing, since any client can send them.
     trusted_proxies: Int = 0
+    // Whether the frontend's pages are rendered for the person who asks:
+    // the page's fetches to this server then carry the request's cookies,
+    // so a signed-in person's first page holds what is theirs. Such pages
+    // are answered with `cache-control: private, no-store`. With `false`,
+    // only the language goes along, and everyone gets the signed-out page.
+    personal_pages: Bool = false
 }
 
 // A group of routes declared in a file of its own:
@@ -560,6 +566,9 @@ class App {
             server_state("layered", "")
         }
         server_state("proxies", field("{self.settings.trusted_proxies}"))
+        if self.settings.personal_pages {
+            server_state("personal", "")
+        }
         use_for_requests(self.settings.logger)
         problem = server_run(
             host,
