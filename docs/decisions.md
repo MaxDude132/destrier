@@ -268,5 +268,6 @@ Every design decision, newest areas last, with the date it was made and a link t
 | A request's `url` is its path alone, in `app.test` as over the network | 2026-12-24 | [item 390](spec-questions.md#item-390) |
 | What is typed and clicked in a page before its program runs is done again once it does | 2026-12-24 | [item 391](spec-questions.md#item-391) |
 | `disclosure(title, open, on_toggle) { ... }` shows and hides a part of the page, and tells screen readers | 2026-12-24 | [item 394](spec-questions.md#item-394) |
+| An admin class names its table with `title` (`label` still works without a `label` method); rows are not named by a column with a default | 2026-12-24 | [item 398](spec-questions.md#item-398) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

@@ -573,6 +573,71 @@ Page(State(), view, update).start()
     assert!(none.contains("<p>guest  false 0 0</p>"), "{none}");
 }
 
+/// A browser writes a slider's value its own way, `3` where the page has
+/// `3.0`: that is not a change someone made (issue #451).
+#[test]
+fn a_slider_nobody_touched_early_tells_nothing() {
+    if !tools() {
+        return;
+    }
+    let work = work("early-slider");
+    std::fs::write(
+        work.join("level.dst"),
+        r#"from ui import App, Step, Ui, column, slider, text
+
+class State {
+    level: Float
+    changes: Int = 0
+}
+
+enum Msg {
+    Level { level: Float }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Level { level } => Step(State(level = level, changes = state.changes + 1))
+    }
+}
+
+fun view(state: State) -> Ui<Msg> {
+    column {
+        slider(state.level, on_change = Msg.Level, minimum = 1.0, maximum = 5.0, label = "Level")
+        text("at {state.level}, changed {state.changes} times")
+    }
+}
+
+App(State(level = 3.0), view, update).start()
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "level.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    for (early, expected) in [
+        ("[]", "at 3.0, changed 0 times"),
+        (r#"[{"type": [0, "5"]}]"#, "at 5.0, changed 1 times"),
+    ] {
+        let ran = Command::new("node")
+            .arg(root().join("tests/browser/page.mjs"))
+            .arg(work.join("level-web"))
+            .arg("level")
+            .arg("[]")
+            .env("PAGE_EARLY", early)
+            .output()
+            .expect("node runs");
+        let page = String::from_utf8_lossy(&ran.stdout);
+        assert!(
+            ran.status.success() && page.contains(expected),
+            "no `{expected}` after {early}:\n{page}\n{}",
+            String::from_utf8_lossy(&ran.stderr)
+        );
+    }
+}
+
 #[test]
 fn a_page_path_must_be_one_a_folder_can_hold() {
     if !tools() {
