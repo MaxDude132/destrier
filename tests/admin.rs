@@ -455,6 +455,20 @@ fn mistakes_in_the_settings_are_reported() {
             ),
             "`day` is in two places of `groups`",
         ),
+        (
+            blog(":memory:", "").replace(
+                r#"search: List<String> = ["title", "body"]"#,
+                r#"label: String = "Articles""#,
+            ),
+            "call the setting `title`",
+        ),
+        (
+            blog(":memory:", "").replace(
+                r#"widgets: Map<String, String> = Map("photo" -> "image")"#,
+                "title: String = \"People\"\n    label: String = \"Writers\"",
+            ),
+            "the table's name is given twice",
+        ),
     ];
     let work = work("mistakes");
     for (index, (program, message)) in cases.iter().enumerate() {
@@ -741,7 +755,10 @@ fn the_page_is_served_at_admin() {
     let port = 18000 + (std::process::id() % 2000) as u16;
     std::fs::write(
         work.join("blog.dst"),
-        blog(":memory:", &format!("app.serve(port = {port})!\n")),
+        blog(":memory:", &format!("app.serve(port = {port})!\n")).replace(
+            "class PostAdmin {",
+            "class PostAdmin {\n    title: String = \"Articles\"",
+        ),
     )
     .unwrap();
     let built = dst(&work, &["build", "blog.dst"]);
@@ -785,6 +802,8 @@ fn the_page_is_served_at_admin() {
     let _ = child.wait();
     assert!(page.starts_with("HTTP/1.1 200"), "{page}");
     assert!(page.contains("<title>Blog admin</title>"), "{page}");
+    // The table has the name its class gives it, beside a `label` method.
+    assert!(program.contains("Articles"), "no `Articles` in the page");
     // Nothing of the page comes from elsewhere: its styles are its own.
     assert!(!page.contains("https://"), "{page}");
     assert!(styles.starts_with("HTTP/1.1 200"), "{styles}");
@@ -1507,3 +1526,78 @@ print("listed {listed_body.contains("0192f1c4-7e3a-7b1e-9c4d-5a6b7c8d9e0f")}")
     assert!(output.contains("listed true"), "{output}");
     let _ = std::fs::remove_dir_all(&work);
 }
+
+/// A row is named by a text it must have, not by one with a default that
+/// comes first (issue #449), and a table's `title` stands beside its class's
+/// `label` method (issue #450).
+#[test]
+fn rows_are_named_by_the_text_they_must_have() {
+    let work = work("names");
+    std::fs::write(work.join("names.dst"), NAMES).unwrap();
+    let ran = dst(&work, &["run", "names.dst"]);
+    let output = text(&ran);
+    assert!(ran.status.success(), "{output}");
+    for wanted in [
+        r#"tag [{"id":3,"label":"Tag 3"},{"id":2,"label":"go-lang"},{"id":1,"label":"Rust"}]"#,
+        r#"mark [{"id":3,"label":"Mark 3"},{"id":2,"label":"Second"},{"id":1,"label":"star"}]"#,
+        r#"post [{"id":1,"label":"«Hello»"}]"#,
+    ] {
+        assert!(
+            output.lines().any(|line| line == wanted),
+            "no line {wanted}\n---\n{output}"
+        );
+    }
+}
+
+const NAMES: &str = r#"from sql import sqlite
+from server import Server, sessions
+from http import Request
+from security import hash_password
+from time import now
+from admin import Admin
+
+database Blog on sqlite(":memory:") {
+    table Tag {
+        icon: String = ""
+        slug: String
+        name: String
+    }
+    table Mark {
+        icon: String = ""
+        note: String = ""
+    }
+    table Post {
+        title: String
+    }
+}
+
+admin = Admin(Blog)
+app = Server(admin = admin, middleware = [sessions("0123456789012345678901234567890123456789")])
+
+@admin.table(Post)
+class PostAdmin {
+    title: String = "Articles"
+
+    fun label(post: Post) -> String {
+        "«{post.title}»"
+    }
+}
+
+atomic {
+    Tag.create(slug = "rust", name = "Rust")!
+    Tag.create(slug = "go-lang", name = "")!
+    Tag.create(icon = "gear", slug = "", name = "")!
+    Mark.create(icon = "star", note = "First")!
+    Mark.create(note = "Second")!
+    Mark.create()!
+    Post.create(title = "Hello")!
+    AdminUser.create(name = "max", password = hash_password("a long secret"), joined = now())!
+}
+
+signed = app.test(Request.post("/admin/api/sign-in", "\{\"name\": \"max\", \"password\": \"a long secret\"}"))
+cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
+for table in ["tag", "mark", "post"] {
+    answer = app.test(Request.get("/admin/api/{table}/choices").with(headers = Map("cookie" -> cookie)))
+    print("{table} {answer.text()!}")
+}
+"#;

@@ -4646,7 +4646,11 @@ function changeOf(field) {
     return field.checked === field.defaultChecked ? null : { checked: field.checked };
   }
   if (["file", "hidden", "button", "submit", "reset", "image"].includes(type)) return null;
-  return field.value === field.defaultValue ? null : { value: field.value };
+  // (A browser writes values its own way, "3" for a slider sent with "3.0",
+  // so the value is compared with that of a copy nobody touched.)
+  const sent = field.cloneNode();
+  sent.value = field.defaultValue;
+  return field.value === sent.value ? null : { value: field.value };
 }
 
 function changeField(field, { chosen, checked, value }) {

@@ -487,12 +487,28 @@ Object.defineProperty(globalThis, "navigator", {
 // there: `{"type": [index, text]}` in an input, `{"tick": index}`,
 // `{"click": label}` on a button (its text) and `{"submit": index}`.
 let arrived = Promise.resolve();
+// A field as the page was sent, with `value`. A slider's value is a number
+// in the browser's own writing: "3" where the page has "3.0".
+function asSent(field, value) {
+  if (field.getAttribute("type") === "range") {
+    let now = "";
+    Object.defineProperty(field, "value", { get: () => now, set: (to) => (now = String(Number(to))) });
+  }
+  field.defaultValue = field.value = value;
+  field.cloneNode = () => {
+    const copy = new Element(field.tagName, field.namespaceURI);
+    copy.attributes = new Map(field.attributes);
+    asSent(copy, value);
+    return copy;
+  };
+}
+
 async function startAgain(steps) {
   const copy = (node) => {
     if (!(node instanceof Element)) return new Text(node.nodeValue);
     const made = new Element(node.tagName, node.namespaceURI);
     made.attributes = new Map(node.attributes);
-    if (node.tagName !== "select") made.defaultValue = made.value = node.value;
+    if (node.tagName !== "select") asSent(made, node.value);
     made.defaultChecked = made.checked = node.checked;
     made.defaultSelected = made.selected = node.selected;
     for (const child of node.childNodes) made.appendChild(copy(child));

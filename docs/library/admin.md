@@ -114,6 +114,7 @@ class PostAdmin {
     columns: List<String> = ["title", "published", "author"]
     search: List<String> = ["title", "body"]
     order: String = "-id"
+    title: String = "Articles"
     labels: Map<String, String> = Map("published" -> "Live")
     widgets: Map<String, String> = Map("body" -> "markdown")
 
@@ -155,7 +156,7 @@ The settings, all optional:
 | `order` | `String` | The list's order before a column is clicked: a column, `-` first for the largest first |
 | `read_only` | `List<String>` | Columns shown in the form but not changed by it |
 | `hidden` | `List<String>` | Columns left out of the form (they keep their value, or their default on a new row) |
-| `label` | `String` | The table's name in the page (`"Posts"` by default, from `Post`) |
+| `title` | `String` | The table's name in the page (`"Posts"` by default, from `Post`). `label`, its first name, still works in a class without a `label` method |
 | `labels` | `Map<String, String>` | A column's name in the page |
 | `widgets` | `Map<String, String>` | How a text column is edited: `text`, `textarea`, `markdown`, `password`, `email`, `url`, `color`, `file` or `image` (below) |
 | `slugs` | `Map<String, String>` | Text columns the form fills from another as you type: `Map("slug" -> "title")` makes `Élan & café` `elan-cafe`, until the slug is changed by hand. A plain slug filled from a translated column follows its default language; between two translated columns, each language follows its own |
@@ -175,7 +176,7 @@ The methods, also optional, each taking the table's row class:
 
 | Method | What it does |
 | --- | --- |
-| `label(row) -> String` | The row's name: in references to it, the panel's title and `Ctrl+K`. By default the first text column that must be filled in and is not a slug, or `Post 7` when that is empty |
+| `label(row) -> String` | The row's name: in references to it, the panel's title and `Ctrl+K`. By default the first text column that must be filled in and is not a slug; when it is empty, the next one, then a slug, then `Post 7`. Columns with a default (`icon: String = ""`) are used only in a table with no other text |
 | `validate(row) -> Row ! Invalid` | Checks (or changes) a row before it is saved; its `Invalid` is shown under the `field` it names |
 | `can_view(by: Administrator, row) -> Bool` | Whether the row is listed and shown to this account |
 | `can_add(by: Administrator) -> Bool` | Whether this account may add rows to the table: without it, the list has no New button and `POST` answers 403 |

@@ -970,6 +970,8 @@ fn read_class(
     problems: &mut Vec<Diagnostic>,
 ) -> Option<Expression> {
     let mut related = None;
+    // Where the table's name is given.
+    let mut named: Option<Span> = None;
     spec.admin_class = Some(class.name.name.clone());
     let fields: Vec<String> = spec
         .columns
@@ -1171,12 +1173,36 @@ fn read_class(
                     Diagnostic::error("`order` is a plain string", value.span).with_label("not a plain string"),
                 ),
             },
-            "label" => match super::generate::string_literal(value) {
-                Some(text) => spec.label = text,
-                None => problems.push(
-                    Diagnostic::error("`label` is a plain string", value.span).with_label("not a plain string"),
-                ),
-            },
+            // The table's name: `title`, or `label` as it was first called,
+            // which a class with a `label` method cannot use.
+            "title" | "label" => {
+                if let Some(first) = named.replace(field.name.span) {
+                    problems.push(
+                        Diagnostic::error("the table's name is given twice", field.name.span)
+                            .with_label("`title` and `label` are the same setting")
+                            .with_related(first, "first given here"),
+                    );
+                }
+                let method = class.methods.iter().find(|method| method.name.name == *name);
+                if name == "label" && let Some(method) = method {
+                    problems.push(
+                        Diagnostic::error(
+                            format!("`{}` has two members named `label`", class.name.name),
+                            field.name.span,
+                        )
+                        .with_label("names the table")
+                        .with_related(method.name.span, "names a row")
+                        .with_help("call the setting `title`: `title: String = \"...\"`"),
+                    );
+                }
+                match super::generate::string_literal(value) {
+                    Some(text) => spec.label = text,
+                    None => problems.push(
+                        Diagnostic::error(format!("`{name}` is a plain string"), value.span)
+                            .with_label("not a plain string"),
+                    ),
+                }
+            }
             "labels" | "widgets" => {
                 for (key, text, span) in pairs(value, name, problems) {
                     if name == "labels" && field_of(&key).is_none() && computed.contains(&key) {
@@ -1245,7 +1271,7 @@ fn read_class(
                 Diagnostic::error(format!("an admin class has no setting `{name}`"), field.name.span)
                     .with_label("unknown setting")
                     .with_help(
-                        "the settings are label, columns, search, filters, order, read_only, hidden, labels, widgets, slugs, editable, groups and related",
+                        "the settings are title, columns, search, filters, order, read_only, hidden, labels, widgets, slugs, editable, groups and related",
                     ),
             ),
         }
@@ -1849,19 +1875,17 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
         if let Some(call) = self.hook(table, "label", "row") {
             return call;
         }
-        let Some(column) = label_column(table) else {
-            return format!("\"{} {{row.id}}\"", table.short);
-        };
-        let text = if column.kind == "translated" {
-            format!("row.{}.in(\"{}\")", column.field, self.default_language())
-        } else {
-            format!("row.{}", column.field)
-        };
         // A row left without a name still has one to be picked by.
-        format!(
-            "if {text}.trim().is_empty() {{ \"{} {{row.id}}\" }} else {{ {text} }}",
-            table.short
-        )
+        let mut label = format!("\"{} {{row.id}}\"", table.short);
+        for column in label_columns(table).into_iter().rev() {
+            let text = if column.kind == "translated" {
+                format!("row.{}.in(\"{}\")", column.field, self.default_language())
+            } else {
+                format!("row.{}", column.field)
+            };
+            label = format!("if !{text}.trim().is_empty() {{ {text} }} else {{ {label} }}");
+        }
+        label
     }
 
     /// The database's first language: translated columns are searched,
@@ -2627,26 +2651,42 @@ fun admin#me(session: {signed_in}<admin#Session>) -> {administrator} ! admin#Pro
     }
 }
 
-/// The column a row is named by where its table has no `label`: the first
-/// text it must have, but not one made from another (a slug), nor a file or
-/// a long text when there is a better one.
-fn label_column(table: &TableSpec) -> Option<&ColumnSpec> {
-    let texts = || {
-        table
+/// The columns a row is named by where its table has no `label`, each used
+/// when those before it are empty: the texts it must have, or those with a
+/// default when it must have none. The first is not one made from another (a
+/// slug), and a file or a long text is used only when there is nothing else.
+fn label_columns(table: &TableSpec) -> Vec<&ColumnSpec> {
+    let named = |column: &&ColumnSpec| {
+        !matches!(
+            column.widget.as_str(),
+            "file" | "image" | "color" | "textarea" | "markdown"
+        )
+    };
+    for with_default in [false, true] {
+        let texts: Vec<&ColumnSpec> = table
             .columns
             .iter()
-            .filter(|column| column.is_text() && !column.optional && column.widget != "password")
-    };
-    texts()
-        .find(|column| {
-            column.slug_from.is_empty()
-                && column.field != "slug"
-                && !matches!(
-                    column.widget.as_str(),
-                    "file" | "image" | "color" | "textarea" | "markdown"
-                )
-        })
-        .or_else(|| texts().next())
+            .filter(|column| {
+                column.is_text()
+                    && !column.optional
+                    && column.widget != "password"
+                    && column.has_default == with_default
+            })
+            .collect();
+        let (slugs, names): (Vec<_>, Vec<_>) = texts
+            .iter()
+            .copied()
+            .filter(named)
+            .partition(|column| !column.slug_from.is_empty() || column.field == "slug");
+        let found = [names, slugs].concat();
+        if !found.is_empty() {
+            return found;
+        }
+        if let Some(first) = texts.first() {
+            return vec![first];
+        }
+    }
+    Vec::new()
 }
 
 /// `text` inside a generated string literal.
