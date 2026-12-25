@@ -181,6 +181,8 @@ fun update(part: String, message: String) -> Step<String, String> {
 App("Verse", view, update)
 ```
 
+Each input also takes a `name`, for a page a server answers without a program: inside a `form`, the inputs with a name are filled in and sent to the server (see [Pages of widgets](server.md#pages-of-widgets)). In an app, use `on_change`.
+
 A date field's calendar, on the desktop, has the month's and the days' names in the app's language (its head's `language`), and starts the week on the day it starts there. Its arrows turn the month; with the focus, the arrow keys go to the next day or week, Backspace clears the field and Enter opens the calendar.
 
 On the desktop the inputs are drawn by Destrier and work as text boxes do elsewhere: a click puts the caret, Tab and Shift+Tab move the focus from input to input (and to buttons and links, which Enter and Space then press), Escape lets go of it. In a text field the arrows, Home and End move the caret (with Shift they select), Backspace and Delete erase, letters come as the keyboard layout makes them (accents and capitals included), and Ctrl+A, Ctrl+C, Ctrl+X and Ctrl+V (Command on a Mac) select all, copy, cut and paste with the system clipboard. The arrows also move a focused slider or choice.

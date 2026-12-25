@@ -201,7 +201,7 @@ map $http_upgrade $connection_upgrade {
 Things to know:
 
 - **Listen on `127.0.0.1`** when the proxy is on the same machine, so the app cannot be reached around it.
-- **Client addresses.** The request log shows the address that connected, which is the proxy's. The server does not read `X-Forwarded-For` by itself, since any client can send that header; a handler that needs the client's address reads the header the proxy sets, `x_forwarded_for: Header<String>?` (the last address in it is the one the proxy saw), and trusts it only because the proxy is the only way in.
+- **Client addresses.** Say how many proxies stand before the app: `Server(trusted_proxies = 1)` behind one, as on Railway, Fly.io or with the nginx above; 2 with a CDN before that proxy. `request.client` is then the address the farthest of them was called from, read from `X-Forwarded-For`, and the scheme the one it was called with, from `X-Forwarded-Proto`. The request log, `rate_limit`, `Limit`, the session cookie's `Secure` and `strict-transport-security` follow. Without the setting those headers count for nothing, since any client can send them: every visitor then has the proxy's address, and shares one rate limit. Count only proxies that every request passes through, or a client could choose its address.
 - **Websockets** need the `Upgrade` and `Connection` headers passed on (Caddy does this by itself) and a read timeout longer than the quietest connection.
 - **Streamed answers** reach the client chunk by chunk only if the proxy does not buffer them: `proxy_buffering off` in nginx, `flush_interval -1` in Caddy's `reverse_proxy`.
 - **Request bodies** are limited to 32 MB by the server; a proxy's own limit (nginx allows 1 MB by default) may be lower.
@@ -299,6 +299,7 @@ A new version is the new executable copied over the old one, then `sudo systemct
 - Settings, secrets and the database URL come from environment variables.
 - The app listens on `0.0.0.0` in a container, `127.0.0.1` behind a proxy on the same machine.
 - `/health` answers 200 when the app works, and the platform checks it.
+- `trusted_proxies` says how many proxies stand before the app, if any.
 - HTTPS is served by the app (`Tls(...)`, restarted when the certificate is renewed) or by a proxy in front.
 - The server is process 1 in its container (exec-form `CMD`), with more than 10 seconds to stop.
 - Migrations run with `migrate on open` or a `dst migrate` step before the new version starts.

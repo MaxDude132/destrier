@@ -4,7 +4,9 @@
 
 `from server import Every, Daily, Weekly, Monthly, FailedJob`
 
-`from server import SignIn, SignOut, SignedIn, Bearer, Basic, sessions, memory_store, SessionStore, cors, rate_limit, security_headers, compress, client_address`
+`from server import SignIn, SignOut, SignedIn, Bearer, Basic, sessions, memory_store, SessionStore, cors, rate_limit, security_headers, compress, client_address, Limit, LimitReached`
+
+`from server import FormProblems, page_response, redirect`
 
 The `server` module builds web APIs in the style of FastAPI: a handler is an ordinary function, annotated with its method and path; its parameters say what it reads from the request, and its return type says what it answers. The compiler gathers the routes, writes the code that reads and checks each request, and describes the API in an OpenAPI document. The server itself is native, built into `dst`: HTTP/1.1, HTTPS, static files, streamed answers and websockets.
 
@@ -75,6 +77,8 @@ An app is declared once, at the top level of a file: `app = Server(...)`. Its se
 | `logger` | `log.Logger?` | `Logger(name = "server")` | Writes a line per request, and one when a handler panics (see [Logging](log.md#the-servers-lines)); `none` writes none |
 | `jobs` | a database | none (memory) | The database [background jobs](#background-jobs) wait in, so that they survive restarts and processes share them (see [Jobs kept in a database](#jobs-kept-in-a-database)) |
 | `job_workers` | `Int` | `4` | How many jobs run at the same time while serving |
+| `trusted_proxies` | `Int` | `0` | How many proxies stand before the server, whose word on the client's address and scheme is taken (see [Behind a reverse proxy](../deployment.md#behind-a-reverse-proxy)) |
+| `personal_pages` | `Bool` | `false` | Whether the `frontend`'s pages are rendered for the person who is signed in (see [Ready-made HTML](browser.md#ready-made-html-for-search-engines)) |
 
 The settings are read where the server starts, so they cannot use the file's other top-level bindings: write values, or call functions such as `environment("SECRET") ?? ""`.
 
@@ -85,6 +89,7 @@ A route is a function annotated with `@app.get(path)`, `@app.post`, `@app.put`, 
 | `status = 202` | 201 for `post`, 200 otherwise | The status of a successful answer |
 | `media_type = "text/csv"` | from the return type | The `content-type` of a successful answer |
 | `summary = "..."`, `tags = ["..."]` | none | Shown in the API docs |
+| `limit = Limit(...)` | none | How often each person may call the route (see [Limits for a route](#limits-for-a-route)); any expression |
 | `atomic = false` | `true` | Whether the handler is atomic (see [Handlers are atomic](#handlers-are-atomic)) |
 
 Paths name their parameters in braces: `"/users/{id}/orders/{number}"`.
@@ -169,12 +174,52 @@ What the handler gives becomes the answer:
 | `String` | the text, as `text/plain` |
 | a class, a list, a map... | JSON, as `to_json` writes it |
 | `Generator<String>` | each text as soon as it is made (see [Streaming](#streaming)) |
+| `ui.PlainPage`, `ui.Ui<()>` | a page of widgets, as `text/html` (see [Pages of widgets](#pages-of-widgets)) |
 | `http.Response` | exactly that response |
 | `SignIn<T>`, `SignOut` | a sign-in or sign-out, for the session middleware (see [Signing in](#signing-in)) |
 
 The status is 200, or 201 for `post`, or the route's `status` option.
 
 A handler that can fail (`-> Item ! NotFound`) answers its failure as JSON too, with the status the failure's class gives with `fun status() -> Int`. A failure class without `status` is a compile error, so no failure reaches a client by accident. A handler that fails in several ways names a shape every failure class fits, `type ApiError = { message: String  fun status() -> Int }`; each failure is then sent as the fields the shape requires (`{"message": "..."}`). A failure of another type, such as a database's `SqlError`, is changed with `.map_failure(change)`, or by `!` itself when the handler's failure class has a static `fun from(error: SqlError) -> Unavailable` (see [Failures](../tutorial.md#failures-t--e)). In the API docs, a failure class whose `status` is a plain number is listed under that status, a shape stands for every class of the program that has its fields and methods, and the headers, queries and failures of a handler's dependencies are listed as the handler's own. A panic in a handler answers 500 and writes the panic through the server's `logger` (on standard error when it has none); the server goes on.
+
+### Pages of widgets
+
+A handler can answer a page made of [`ui`](ui.md) widgets. The server writes it as HTML, with its style sheet in it and no program, so it is whole when it arrives and works without scripts. Every text shows as text, whatever a visitor typed in it, and a link to a `javascript:` address goes nowhere:
+
+```destrier
+from server import Server
+from ui import PlainPage, column, heading, text, link
+from http import Request
+
+app = Server()
+
+@app.get("/gifts/{name}")
+fun gift(name: String) -> PlainPage {
+    PlainPage(
+        column(gap = 12, padding = 24) {
+            heading(name)
+            text("Asked for by <b>Ann</b>")
+            link("All gifts", to = "/gifts")
+        },
+        title = "{name} · Gifts",
+    )
+}
+
+html = app.test(Request.get("/gifts/Teapot")).text()!
+print(html.contains("<title>Teapot · Gifts</title>"))
+print(html.contains("Asked for by &lt;b&gt;Ann&lt;/b&gt;"))
+```
+
+```text output
+true
+true
+```
+
+A `PlainPage` has the `view` and, all optional, its `title` (its first heading when left out), a `status`, the `theme` and `dark_theme` of an app, a `head` (its language, an icon, more tags) and `headers` for the answer, such as `Map("cache-control" -> "private, no-store")` for a page that is one person's. A handler returning widgets alone, `-> Ui<()>`, answers them in a page with nothing set. A handler that answers a page or something else returns a `Response`: `page_response(page, status = 200)` makes one of a page, and `redirect(to)` sends the browser elsewhere.
+
+There is no program, so nothing in the page sends a message: a click handler, a dialog's `on_close` or a `drawing` does nothing. Links, menus and forms work. The fonts in a theme's `fonts` are not sent: serve their files and name them in a style sheet of the `head`.
+
+`form(action)` holds the inputs sent to the server when a `button(..., submit = true)` in it is pressed, each under its `name`; `method = "get"` puts them in the address, for a search. `text_field`, `text_area`, `checkbox`, `switch`, `choice`, `select`, `slider` and `date_field` take a `name`; `file_field(name)` chooses files, and `hidden_field(name, value)` sends a value that is not shown. A handler reads them as a [form](#forms-and-uploads).
 
 ## Dependencies
 
@@ -276,6 +321,68 @@ print(post("email=bo%40example.com&age=old")!)
 ada@example.com, 36, true, ["math", "engines"]
 {"detail":[{"location":"body","field":"age","message":"expected a whole number, found text"}]}
 ```
+
+**A form shown again.** With `form: Form<Signup> ! FormProblems`, the handler runs whether the form fits or not, and shows it again with what is wrong and what was typed:
+
+```destrier
+from server import Server, Form, FormProblems, page_response, redirect
+from http import Request, Response
+from ui import PlainPage, column, form, text_field, button
+
+app = Server()
+
+class Signup {
+    email: String
+    age: Int
+}
+
+fun signup_page(problems: FormProblems = FormProblems([], Map())) -> PlainPage {
+    PlainPage(
+        form("/signup", gap = 12) {
+            text_field(
+                problems.value("email"),
+                name = "email",
+                label = "Email",
+                error = problems.message("email"),
+            )
+            text_field(
+                problems.value("age"),
+                name = "age",
+                label = "Age",
+                error = problems.message("age"),
+            )
+            button("Sign up", submit = true)
+        },
+        title = "Sign up",
+    )
+}
+
+@app.get("/signup")
+fun ask() -> PlainPage {
+    signup_page()
+}
+
+@app.post("/signup")
+fun signup(given: Form<Signup> ! FormProblems) -> Response {
+    match given {
+        Failure(problems) => page_response(signup_page(problems), status = 422)
+        fits => redirect("/welcome")
+    }
+}
+
+sent = Request.post("/signup", "email=ada%40example.com&age=old")
+    .with_header("content-type", "application/x-www-form-urlencoded")
+again = app.test(sent)
+print("{again.status} {again.text()!.contains("value=\"ada@example.com\"")}")
+```
+
+```text output
+422 true
+```
+
+`FormProblems` has the `problems` in order and the `values` typed, by field (not the files). `message(field)` is what is wrong with a field and `value(field)` what was typed in it, each `""` when there is nothing. The messages are in English; `problem(field)` gives the problem itself, whose `code()` says what kind it is, for a message of your own or in another language: `"missing"`, `"whole_number"`, `"number"`, `"too_large"` (a file), `"not_an_image"`, `"too_many_pixels"`, or `"invalid"` for what `validate` said and anything else. The handler's other parameters are checked as always, and a handler that passes the failure on (`given!`) answers the usual 422.
+
+An input for a number left empty counts as not sent: a missing field, or `none` for an optional one.
 
 A file of a multipart form is an `Upload`: its `file_name` on the client, its `size` in bytes, the `path` of a temporary file that holds it, and what it is. What it is comes from its bytes, never from the file name or the media type the client sent, which anyone can fake: `kind` is `"png"`, `"jpeg"`, `"gif"`, `"webp"`, `"avif"`, `"heic"`, `"bmp"`, `"svg"`, `"pdf"`, `"zip"`, `"gz"`, `"mp4"`, `"mov"`, `"m4a"`, `"webm"`, `"mkv"`, `"mp3"`, `"wav"`, `"ogg"`, `"flac"` or `"txt"` (UTF-8 text), or `""` when the bytes are none of these, and `media_type` goes with it (`application/octet-stream` for `""`). The temporary file is deleted once the request is answered, so a handler that keeps the file stores it (below) or saves it with `upload.save(path)`, which copies its bytes as they are:
 
@@ -481,12 +588,15 @@ With a bucket, nothing else changes:
 
 - `upload.store(folder)` puts the file in the bucket under the same path it would have in the folder (`photos/k3Zq...Xw.png`, after the bucket's `folder` if it has one), with its media type, and gives that path. A request the bucket refuses is a `FileError` with its message.
 - `/media/<path>` answers the file from the bucket, through the server: with its type, its `etag`, `x-content-type-options: nosniff`, and a 304 when the browser's `If-None-Match` is still its tag. Missing files are 404s; a bucket that cannot be read gives a 502. Buckets can stay private (Railway's always are), and links stay on the site.
+- With `public_url = "https://photos.example.com"` on the bucket, `/media/<path>` sends the browser there instead, and no file goes through the server. `media_url(media, path)`, from [`storage`](storage.md#a-servers-media), gives that address, to write in a page and spare the redirect.
+- With `media_links = Duration.of_minutes(10)` on a private bucket, `/media/<path>` sends the browser to a `signed_url` that lasts that long, which it keeps for half that time.
+- `cache_control = Map("/media" -> "public, max-age=31536000, immutable")` on the server lets browsers keep the files without asking again. It is safe: a stored file has a random name and never changes. The files are stored with it too, for the bucket to answer from its own address. Without it, browsers ask each time.
 - The [admin](admin.md)'s file and picture columns store through `store`, so they go to the bucket too.
 - The paths kept in the database are the same, so a site moves from a folder to a bucket by copying the folder's files into the bucket (`aws s3 sync media/ s3://<bucket>/ --endpoint-url ...`, `rclone copy`, `mc mirror`).
 
 `Bucket.from_environment()` gives `none` where `ENDPOINT` is not set, so with `?? Folder("media")` the same program keeps files in the media folder on a laptop and in the bucket where the platform sets the bucket's variables. On Railway, add the bucket's `ENDPOINT`, `BUCKET`, `ACCESS_KEY_ID`, `SECRET_ACCESS_KEY` and `REGION` to the service's variables as references.
 
-Files answered from a bucket go through the server's memory whole; for files of hundreds of megabytes, store them with a [`Bucket`](storage.md) and link to a `signed_url` instead.
+Files answered from a bucket go through the server's memory whole; for files of hundreds of megabytes, use `public_url` or `media_links`.
 
 ## Signing in
 
@@ -711,6 +821,94 @@ for _ in 1..=3 {
 200 1
 200 0
 429 0
+```
+
+The client's address is that of the connection: behind a proxy, set [`trusted_proxies`](../deployment.md#behind-a-reverse-proxy), or everyone shares one count.
+
+### Limits for a route
+
+`limit = Limit(requests, per = duration)` on a route counts each person's requests to that route alone, before its handler runs: who is signed in (with `sessions`), else the client's address. One over it gets a 429 with `retry-after`.
+
+```destrier
+from server import Server, Limit, LimitReached
+from http import Request
+from time import Duration
+
+app = Server()
+
+fun invitations() -> Limit {
+    Limit(20, per = Duration.of_hours(24), name = "invitations")
+}
+
+@app.post("/sign-in", limit = Limit(5, per = Duration.of_minutes(1)))
+fun sign_in() -> String {
+    "welcome"
+}
+
+class Guests {
+    addresses: List<String>
+}
+
+// Each address invited counts, not each request.
+@app.post("/invite")
+fun invite(request: Request, guests: Guests) -> String ! LimitReached {
+    left = invitations().take(request, amount = guests.addresses.length())!
+    "{left} left today"
+}
+
+for _ in 1..=6 {
+    print("{app.test(Request.post("/sign-in", "")).status}")
+}
+print(app.test(Request.post("/invite", "\{\"addresses\": [\"ann@example.com\", \"bo@example.com\"]}")).text()!)
+```
+
+```text output
+201
+201
+201
+201
+201
+429
+18 left today
+```
+
+| Setting | Default |
+| --- | --- |
+| `name` | The route's method and path: limits of the same `name` share their counts, on several routes or in a handler |
+| `key` | `who_asks`: a `(Request) -> String` counts by something else |
+| `refused` | none: a `(Request) -> Response` answers a request over the limit in place of the JSON one, with a page or a `redirect` |
+| `count` | none: a `(String, Int, Duration) -> Int` that keeps the counts elsewhere |
+
+In a handler, `limit.take(request, amount = 1)` counts and gives how many are left, or fails with `LimitReached`, counting nothing; `limit.left(request)` looks without counting.
+
+**Several servers.** Counts are in the server's memory, so each server counts alone. `count`, which `rate_limit` takes too, keeps them where all can see them: it adds the number to a key's count and gives the new count, and the key may be forgotten after the duration. The allowance then comes back all at once as each period ends. With [Redis](redis.md):
+
+```destrier check
+from server import Server, rate_limit
+from redis import redis
+from system import environment
+from time import Duration
+
+database Shared on redis(environment("REDIS_URL") ?? "redis://localhost:6379") {
+    counter Asked(key: String)
+}
+
+fun counted(key: String, amount: Int, per: Duration) -> Int {
+    // (Without Redis, nobody is refused.)
+    count = match Asked(key).add(step = amount) {
+        Failure(_) => 0
+        added => added
+    }
+    // The first of a period: nothing of it is needed once it is over.
+    if count == amount {
+        match Shared.run(["PEXPIRE", "Asked:{key}", "{per.nanoseconds / 1000000}"]) {
+            _ => ()
+        }
+    }
+    count
+}
+
+app = Server(middleware = [rate_limit(100, per = Duration.of_minutes(1), count = counted)])
 ```
 
 **`compress(minimum = 1024)`** compresses answers with gzip for the clients that take it, as every browser does. Only text, JSON and the like, of at least `minimum` bytes; pictures and archives already are compressed, streamed answers are left as they are, and files the server serves itself have their own compression. Put it first in the list, so that it sees what the others answered. Leave it out where an answer holds a secret beside text a stranger can choose: the compressed size could tell the secret.

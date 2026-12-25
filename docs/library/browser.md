@@ -640,7 +640,7 @@ With a source, the build is strict: a `paths_from` URL that fails or does not an
 
 Rendering ahead has limits worth knowing:
 
-- The render is anonymous: it sends no cookies, so it shows what a visitor who is not signed in sees.
+- The render is anonymous: it sends no cookies but the language's, so it shows what a visitor who is not signed in sees. With `Server(frontend = ..., personal_pages = true)`, the page's fetches to its own server carry the request's cookies, so a signed-in person's page arrives with what is theirs in it. It is answered with `cache-control: private, no-store`. Cookies never go to a full URL elsewhere, nor through a redirect to one.
 - Only fetches run ahead: timers (`after`) and local storage (`load`) wait for the browser. A path (`/api/posts`) goes to the server that renders; a full URL goes where it says.
 - A render that fails, or takes more than 5 seconds, is replaced by the page as it was built, and the server logs why.
 - The server keeps a few copies of the page's program running and gives each request to one that is free: one per thread of the server (one per core, at least two), started when pages are first asked for. They keep their connections to the server open between renders, and a request waits when all of them are busy, so memory stays the same however many visitors come at once (a few MB per copy). A copy that panics or takes too long is stopped, and another starts for the next request; a copy left without a request for a minute stops, giving its memory back.
