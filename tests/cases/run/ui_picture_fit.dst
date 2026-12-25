@@ -1,0 +1,109 @@
+// Pictures that fill a box without being stretched, painted frames, and
+// heights of at most a share of the window.
+from ui import App,
+    Border,
+    Color,
+    Fit,
+    Frame,
+    Gradient,
+    Step,
+    Style,
+    Texture,
+    Ui,
+    column,
+    image,
+    row
+
+// 160 by 80, a red square in its middle.
+fun picture() -> String {
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAABQCAIAAAARP+ljAAAAt0lEQVR42u3RMQ0AIAwAwcqpfwHMLPVSCUjoSCCXvIK/WNX6uLAAsAALsAALsAALMGABFmABFmABFmDAAizAAizAQzvzSoABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABC7AACzBgARZgARZgARZgwAIswAIswAIswIAFWA92ABC2Yf60/VXIAAAAAElFTkSuQmCC"
+}
+
+// 24 by 24: corners and sides 8 pixels thick.
+fun oak() -> String {
+    "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABgAAAAYCAYAAADgdz34AAAANUlEQVR42mM4oaHxHx/WCDiBFxPSzzBqwagFQ8ACQgYwEAAE9Y9aMGrBELBgtKgYtWDUgv8AZ8JWPU3jj7gAAAAASUVORK5CYII="
+}
+
+// The rules of a page's CSS that say `part`, one a line.
+fun rules(html: String, part: String) -> String {
+    fun said(rule: String) -> Bool {
+        rule.contains(part) && !rule.contains(".ui-") && !rule.contains("<")
+    }
+    fun unnamed(rule: String) -> String {
+        match rule.index_of(".s") {
+            none => rule
+            at => rule.slice(0, at) + ".s" + rule.slice(at + 14, rule.length())
+        }
+    }
+    html.split("}").filter(said).map(unnamed).join("}\n")
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+fun boxes(state: Int) -> Ui<Int> {
+    box = Style(width = 100, height = 150)
+    row {
+        image(picture(), width = 100, height = 150)
+        image(picture(), width = 100, height = 150, fit = Fit.Cover)
+        image(picture(), width = 100, height = 150, fit = Fit.Cover, center_x = 0.0)
+        image(picture(), width = 100, height = 150, fit = Fit.Contain, center_y = 1.0)
+        column(style = box.with(texture = Texture(picture(), fit = Fit.Cover, center_x = 0.2))) {}
+        column(style = box.with(texture = Texture(picture(), fit = Fit.Contain))) {}
+        column(style = box.with(texture = Texture(picture(), fit = Fit.Stretch))) {}
+    }
+}
+
+app = App(0, boxes, update)
+print(app.test().window(800.0, 300.0).text())
+print(rules(app.test().html(), "object-fit"))
+print(rules(app.test().html(), "background-size"))
+
+print("frames:")
+fun framed(state: Int) -> Ui<Int> {
+    column {
+        column(
+            style = Style(
+                width = 400,
+                height = 120,
+                padding = 12,
+                background = Color.hex("#eeeeee"),
+                gradient = Gradient([Color.hex("#ffffff"), Color.hex("#cccccc")]),
+                frame = Frame(oak()),
+                narrow = Style(frame = Frame(oak(), 8, 4)),
+            ),
+        ) {}
+        // (In place of the border's line, which keeps its room.)
+        column(
+            style = Style(
+                width = 10,
+                height = 40,
+                border = Border(2),
+                frame = Frame(oak(), slice = 20),
+                hover = Style(border = Border(3)),
+            ),
+        ) {}
+    }
+}
+framing = App(0, framed, update).test()
+print(framing.window(800.0, 300.0).text())
+print(framing.window(420.0, 700.0).text().split("\n").slice(0, 6).join("\n"))
+fun short_source(rule: String) -> String {
+    rule.replace(oak(), "oak.png")
+}
+print(short_source(rules(framing.html(), "border-image")))
+
+print("at most a share of the window:")
+fun tall(state: Int) -> Ui<Int> {
+    column {
+        image(picture(), style = Style(max_window_height = 0.1))
+        image(picture(), style = Style(max_window_height = 0.1, max_height = 50))
+        image(picture(), style = Style(max_height = 50, short = Style(max_window_height = 0.1)))
+        image(picture(), style = Style(width = 160, max_window_height = 0.1))
+    }
+}
+limited = App(0, tall, update).test()
+print(limited.window(800.0, 400.0).text())
+print(limited.window(800.0, 700.0).text())
+print(rules(limited.html(), "max-height"))

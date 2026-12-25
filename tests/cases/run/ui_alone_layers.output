@@ -1,0 +1,85 @@
+scene #ffffff
+  rectangle 0,0 844x390 fill #00000066
+  shadow #0000001a 0,4 blur 10
+    rectangle 182,86.6 480x216.8 corners 6 fill #00000000
+  shadow #00000029 0,12 blur 28
+    rectangle 182,86.6 480x216.8 corners 6 fill #00000000
+  rectangle 182,86.6 480x216.8 corners 6 fill #ffffff
+  text "Leave the game?" at 206,110.6 width 206.859 size 24 line height 1.2 color #1d2030
+  text "Leave the game?" at 207,110.6 width 206.859 size 24 line height 1.2 color #1d2030
+  text "Your turn is lost." at 206,151.4 width 128.977 size 16 line height 1.5 color #1d2030
+  rectangle 206,187.4 79.594x40 corners 6 fill #3b5bdb
+  text "Leave" at 222,195.4 width 47.594 size 16 line height 1.5 color #ffffff
+  rectangle 206,239.4 71.664x40 corners 6 fill #3b5bdb
+  text "More" at 222,247.4 width 39.664 size 16 line height 1.5 color #ffffff
+
+true
+beside it: 0
+its shortcut: 2
+a toast:
+scene #ffffff
+  shadow #00000014 0,2 blur 4
+    rectangle 159.285,228 81.43x48 corners 6 fill #00000000
+  shadow #0000001f 0,4 blur 10
+    rectangle 159.285,228 81.43x48 corners 6 fill #00000000
+  rectangle 159.285,228 81.43x48 corners 6 fill #1d2030
+  text "Saved" at 175.285,240 width 49.43 size 16 line height 1.5 color #ffffff
+
+clicked: 3
+a long dialog:
+scene #ffffff
+  rectangle 0,0 600x200 fill #00000066
+  shadow #0000001a 0,4 blur 10
+    rectangle 60,16 480x168 corners 6 fill #00000000
+  shadow #00000029 0,12 blur 28
+    rectangle 60,16 480x168 corners 6 fill #00000000
+  rectangle 60,16 480x168 corners 6 fill #ffffff
+  clip 84,40 432x120
+    rectangle 84,40 80.609x40 corners 6 fill #3b5bdb
+    text "Line 1" at 100,48 width 48.609 size 16 line height 1.5 color #ffffff
+    rectangle 84,92 80.609x40 corners 6 fill #3b5bdb
+    text "Line 2" at 100,100 width 48.609 size 16 line height 1.5 color #ffffff
+    rectangle 84,144 80.609x40 corners 6 fill #3b5bdb
+    text "Line 3" at 100,152 width 48.609 size 16 line height 1.5 color #ffffff
+    rectangle 84,196 80.609x40 corners 6 fill #3b5bdb
+    text "Line 4" at 100,204 width 48.609 size 16 line height 1.5 color #ffffff
+    rectangle 84,248 80.609x40 corners 6 fill #3b5bdb
+    text "Line 5" at 100,256 width 48.609 size 16 line height 1.5 color #ffffff
+    rectangle 84,300 80.609x40 corners 6 fill #3b5bdb
+    text "Line 6" at 100,308 width 48.609 size 16 line height 1.5 color #ffffff
+    rectangle 84,352 80.609x40 corners 6 fill #3b5bdb
+    text "Line 7" at 100,360 width 48.609 size 16 line height 1.5 color #ffffff
+    rectangle 84,404 80.609x40 corners 6 fill #3b5bdb
+    text "Line 8" at 100,412 width 48.609 size 16 line height 1.5 color #ffffff
+    rectangle 84,456 80.609x40 corners 6 fill #3b5bdb
+    text "Line 9" at 100,464 width 48.609 size 16 line height 1.5 color #ffffff
+    rectangle 84,508 90.789x40 corners 6 fill #3b5bdb
+    text "Line 10" at 100,516 width 58.789 size 16 line height 1.5 color #ffffff
+    rectangle 84,560 90.789x40 corners 6 fill #3b5bdb
+    text "Line 11" at 100,568 width 58.789 size 16 line height 1.5 color #ffffff
+    rectangle 84,612 90.789x40 corners 6 fill #3b5bdb
+    text "Line 12" at 100,620 width 58.789 size 16 line height 1.5 color #ffffff
+    rectangle 84,664 90.789x40 corners 6 fill #3b5bdb
+    text "Line 13" at 100,672 width 58.789 size 16 line height 1.5 color #ffffff
+    rectangle 84,716 90.789x40 corners 6 fill #3b5bdb
+    text "Line 14" at 100,724 width 58.789 size 16 line height 1.5 color #ffffff
+    rectangle 84,768 90.789x40 corners 6 fill #3b5bdb
+    text "Line 15" at 100,776 width 58.789 size 16 line height 1.5 color #ffffff
+    rectangle 84,820 90.789x40 corners 6 fill #3b5bdb
+    text "Line 16" at 100,828 width 58.789 size 16 line height 1.5 color #ffffff
+    rectangle 84,872 90.789x40 corners 6 fill #3b5bdb
+    text "Line 17" at 100,880 width 58.789 size 16 line height 1.5 color #ffffff
+    rectangle 84,924 90.789x40 corners 6 fill #3b5bdb
+    text "Line 18" at 100,932 width 58.789 size 16 line height 1.5 color #ffffff
+    rectangle 84,976 90.789x40 corners 6 fill #3b5bdb
+    text "Line 19" at 100,984 width 58.789 size 16 line height 1.5 color #ffffff
+    rectangle 84,1028 90.789x40 corners 6 fill #3b5bdb
+    text "Line 20" at 100,1036 width 58.789 size 16 line height 1.5 color #ffffff
+  rectangle 508,42 6x20 corners 3 fill #1d203059
+
+Map("/long" -> 908.0)
+its last button: 20
+true
+true
+true
+false

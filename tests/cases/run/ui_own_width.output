@@ -1,0 +1,35 @@
+900.0:
+  rectangle 32,32 87.5x40 corners 6 fill #3b5bdb
+  rectangle 119.5,32 87.5x40 corners 6 fill #3b5bdb
+  rectangle 207,32 87.5x40 corners 6 fill #3b5bdb
+  rectangle 294.5,32 87.5x40 corners 6 fill #3b5bdb
+  rectangle 382,32 87.5x40 corners 6 fill #3b5bdb
+  rectangle 469.5,32 87.5x40 corners 6 fill #3b5bdb
+  rectangle 557,32 87.5x40 corners 6 fill #3b5bdb
+  rectangle 644.5,32 87.5x40 corners 6 fill #3b5bdb
+500.0:
+  rectangle 32,32 106x40 corners 6 fill #3b5bdb
+  rectangle 142,32 106x40 corners 6 fill #3b5bdb
+  rectangle 252,32 106x40 corners 6 fill #3b5bdb
+  rectangle 362,32 106x40 corners 6 fill #3b5bdb
+  rectangle 32,76 106x40 corners 6 fill #3b5bdb
+  rectangle 142,76 106x40 corners 6 fill #3b5bdb
+  rectangle 252,76 106x40 corners 6 fill #3b5bdb
+  rectangle 362,76 106x40 corners 6 fill #3b5bdb
+340.0:
+  rectangle 32,32 136x40 corners 6 fill #3b5bdb
+  rectangle 172,32 136x40 corners 6 fill #3b5bdb
+  rectangle 32,76 136x40 corners 6 fill #3b5bdb
+  rectangle 172,76 136x40 corners 6 fill #3b5bdb
+  rectangle 32,120 136x40 corners 6 fill #3b5bdb
+  rectangle 172,120 136x40 corners 6 fill #3b5bdb
+  rectangle 32,164 136x40 corners 6 fill #3b5bdb
+  rectangle 172,164 136x40 corners 6 fill #3b5bdb
+4
+
+true
+500.0:
+  rectangle 5,5 115x60 fill #ddddff
+  rectangle 130,25 365x20 fill #ddddff
+  text "after" at 0,70 width 37.852 size 16 line height 1.5 color #1d2030
+true

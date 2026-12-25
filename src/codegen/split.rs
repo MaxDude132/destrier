@@ -7,9 +7,9 @@
 //! been written
 //!
 //! ```text
-//! part#1 = fibonacci(n - 1)
-//! part#2 = fibonacci(n - 2)
-//! part#1 + part#2
+//! #part1 = fibonacci(n - 1)
+//! #part2 = fibonacci(n - 2)
+//! #part1 + #part2
 //! ```
 //!
 //! and the usual machinery takes over: the dependency graph sees two
@@ -695,7 +695,9 @@ impl Splitter<'_> {
         if !root && expression.span == found[*index] {
             *index += 1;
             self.next_name += 1;
-            let name = format!("part#{}", self.next_name);
+            // (Not `part#1`: a program's own `part` with a default argument
+            // left out is called so, see `defaults.rs`.)
+            let name = format!("#part{}", self.next_name);
             let span = self.fresh_span();
             if let Some(ty) = self.type_of(expression.span) {
                 self.types.insert(span, ty);

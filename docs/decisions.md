@@ -269,5 +269,15 @@ Every design decision, newest areas last, with the date it was made and a link t
 | What is typed and clicked in a page before its program runs is done again once it does | 2026-12-24 | [item 391](spec-questions.md#item-391) |
 | `disclosure(title, open, on_toggle) { ... }` shows and hides a part of the page, and tells screen readers | 2026-12-24 | [item 394](spec-questions.md#item-394) |
 | An admin class names its table with `title` (`label` still works without a `label` method); rows are not named by a column with a default | 2026-12-24 | [item 398](spec-questions.md#item-398) |
+| `mood.name()` and `Mood.named(text)` for enums without fields | 2026-12-25 | [item 400](spec-questions.md#item-400) |
+| JSON reads and writes `Map<Int, T>`, its keys as text | 2026-12-25 | [item 401](spec-questions.md#item-401) |
+| A class of command-line options shared by several; `only_with` for options that exclude the others | 2026-12-25 | [item 402](spec-questions.md#item-402) |
+| A `Float`'s functions give the same digits on every system and in a page | 2026-12-25 | [item 403](spec-questions.md#item-403) |
+| `encode_wav` makes a FLAC, MP3 or Ogg file from a WAV file | 2026-12-25 | [item 404](spec-questions.md#item-404) |
+| A theme's `card` color; thin scroll bars in the text's color, `scroll_color` | 2026-12-25 | [item 405](spec-questions.md#item-405) |
+| `zoom` lays a widget out larger or smaller; `scale` only draws it so | 2026-12-25 | [item 406](spec-questions.md#item-406) |
+| A grid with a height shares it by the `grow` of its widgets, a row taking the largest | 2026-12-25 | [item 407](spec-questions.md#item-407) |
+| Painted frames (`Frame`), pictures cut to fill their box (`Fit.Cover`), `max_window_height` | 2026-12-25 | [item 408](spec-questions.md#item-408) |
+| `under` holds styles for the width of the widget's own place | 2026-12-25 | [item 412](spec-questions.md#item-412) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

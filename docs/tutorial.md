@@ -561,11 +561,19 @@ enum Mood {
 }
 
 print(Mood.variants().length())
+print(Mood.Upbeat.name())
+print(Mood.named("driving") == Mood.Driving)
+print(Mood.named("sleepy") is none)
 ```
 
 ```text output
 3
+upbeat
+true
+true
 ```
+
+`name()` is the variant's name in small letters, with a dash between words (`VeryDark` is `very-dark`), as the options of a [command](library/cli.md) write it, and `Mood.named(text)` finds the variant again: `none` when there is no such one. It takes capitals, and leaves dashes and underscores aside. An enum with a `name() -> String` of its own keeps it, and `named` then looks for exactly what it gives.
 
 Enums are JSON (see the [json module](library/json.md)) and database columns (see [sql](library/sql.md)): a variant is written as its name, `"Open"`, when no variant of the enum has fields, and otherwise as an object naming it under `"type"`, `{"type": "Circle", "radius": 1.0}`.
 

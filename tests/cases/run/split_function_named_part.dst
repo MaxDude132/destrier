@@ -1,0 +1,30 @@
+// A function named `part` with a default argument, called several times in one
+// statement: the names the compiler gives the calls it runs apart are not its
+// own.
+fun part(size: Int, by: Int? = none) -> List<Int> {
+    fun scaled(value: Int) -> Int {
+        value * (by ?? 1)
+    }
+    (1..=size).map(scaled).to_list().sorted()
+}
+
+fun lengths(items: List<List<Int>>) -> Int {
+    fun length(item: List<Int>) -> Int {
+        item.length()
+    }
+    items.map(length).sum()
+}
+
+fun first() -> Int {
+    lengths([part(1), part(1), part(1), part(2)])
+}
+
+fun second() -> Int {
+    lengths([part(3, 2), part(1), part(4), part(0)])
+}
+
+fun third() -> Int {
+    lengths([part(1), part(2), part(0)])
+}
+
+print(first() + second() + third())

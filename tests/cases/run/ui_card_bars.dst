@@ -1,0 +1,61 @@
+// A theme's color for cards, and the look of a scrolling area's bar.
+from ui import App, Color, Step, Style, Theme, Ui, column, dialog, lazy_list, scroll, text, theme
+
+// The rules of a page's CSS that say `part`, one a line.
+fun rules(html: String, part: String) -> String {
+    fun said(rule: String) -> Bool {
+        rule.contains(part) && !rule.contains(".ui-") && !rule.contains("<")
+    }
+    fun unnamed(rule: String) -> String {
+        match rule.index_of(".s") {
+            none => rule
+            at => rule.slice(0, at) + ".s" + rule.slice(at + 14, rule.length())
+        }
+    }
+    html.split("}").filter(said).map(unnamed).join("}\n")
+}
+
+fun card(state: Int) -> Ui<Int> {
+    column(style = Style(background = theme().card, width = 40, height = 20)) {}
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+fun drawn(name: String, given: Theme) {
+    app = App(0, card, update, theme = given)
+    print("{name}:{app.test().window(100.0, 100.0).text().split("\n").get(1) ?? ""}")
+    html = app.test().html()
+    at = html.index_of("--ui-card") ?? 0
+    print(html.slice(at, at + 18))
+}
+
+drawn("as the page", Theme())
+drawn("dark", Theme.dark())
+drawn("its own", Theme(card = Color.hex("#fff0d0")))
+drawn("as the outline", Theme(card = theme().outline))
+drawn("as the accent", Theme(card = theme().accent, accent = Color.hex("#aa0000")))
+drawn("in circles", Theme(card = theme().accent, accent = theme().card))
+
+fun row_of(line: Int) -> Ui<Int> {
+    text("{line}")
+}
+
+fun bars(state: Int) -> Ui<Int> {
+    gold = Color.hex("#ffcc00")
+    dark = Style(background = Color.hex("#2a1f17"), color = Color.hex("#f6efe0"))
+    column(style = dark) {
+        scroll(height = 40, style = Style(width = 50)) {
+            for turn in 1..=3 { text("{turn}") }
+        }
+        scroll(height = 40, style = Style(width = 50, scroll_color = gold, contain_scroll = true)) {
+            for turn in 1..=3 { text("{turn}") }
+        }
+        lazy_list([1, 2, 3], row_of, style = Style(scroll_color = theme().primary), height = 60)
+    }
+}
+
+app = App(0, bars, update)
+print(app.test().window(200.0, 300.0).text())
+print(rules(app.test().html(), "scroll"))

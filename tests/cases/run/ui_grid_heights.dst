@@ -1,0 +1,99 @@
+// A grid taller than its rows: they share its height, by their widgets'
+// `grow` when it is given one, and widgets go where its `align` says.
+from ui import Align, App, Color, Step, Style, Ui, column, grid, text
+
+// The rules of a page's CSS that say `part`, one a line.
+fun rules(html: String, part: String) -> String {
+    fun said(rule: String) -> Bool {
+        rule.contains(part) && !rule.contains(".ui-") && !rule.contains("<")
+    }
+    fun unnamed(rule: String) -> String {
+        match rule.index_of(".s") {
+            none => rule
+            at => rule.slice(0, at) + ".s" + rule.slice(at + 14, rule.length())
+        }
+    }
+    html.split("}").filter(said).map(unnamed).join("}\n")
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+fun part(share: Int, order: Int? = none) -> Ui<Int> {
+    column(
+        style = Style(
+            grow = share,
+            min_height = 100,
+            fill_width = true,
+            background = Color.hex("#ddddff"),
+            order = order,
+        ),
+    ) {}
+}
+
+fun board(state: Int) -> Ui<Int> {
+    grid(
+        columns = 1,
+        style = Style(window_height = 1.0, fill_width = true, short = Style(columns = 2)),
+    ) {
+        part(1)
+        part(1)
+        part(1)
+        part(2)
+    }
+}
+
+fun shown(name: String, view: (Int) -> Ui<Int>, width: Float, height: Float) {
+    print("{name}, {width} by {height}:")
+    print(App(0, view, update).test().window(width, height).text())
+}
+
+shown("by grow", board, 844.0, 900.0)
+shown("by grow", board, 844.0, 390.0)
+shown("no room for all", board, 844.0, 300.0)
+print(rules(App(0, board, update).test().html(), "grid-template-rows"))
+
+// The rows follow the widgets shown and their order at each size.
+fun ordered(state: Int) -> Ui<Int> {
+    grid(columns = 2, style = Style(height = 600)) {
+        part(3, 2)
+        part(1)
+        column(style = Style(grow = 5, hidden = true, wide = Style(hidden = false))) {}
+        part(0)
+        // (Filling its row without `fill_width`.)
+        column(style = Style(grow = 1, background = Color.hex("#ffdddd"))) {}
+        text("x", style = Style(narrow = Style(grow = 2)))
+    }
+}
+shown("in order", ordered, 700.0, 700.0)
+print(rules(App(0, ordered, update).test().html(), "grid-template-rows"))
+
+fun fitting(state: Int) -> Ui<Int> {
+    grid(min_column = 200, style = Style(height = 300)) {
+        part(1)
+        part(2)
+        part(0)
+    }
+}
+shown("as many columns as fit", fitting, 500.0, 700.0)
+print(rules(App(0, fitting, update).test().html(), "grid-auto-rows"))
+
+fun plain(state: Int) -> Ui<Int> {
+    grid(columns = 2, align = Align.End, style = Style(height = 100)) {
+        text("one")
+        column(style = Style(fill_width = true, background = Color.hex("#ddddff"))) {}
+        text("two")
+    }
+}
+shown("no grow", plain, 400.0, 700.0)
+
+// Without a height of its own, a grid's rows are as tall as they were.
+fun natural(state: Int) -> Ui<Int> {
+    grid(columns = 1) {
+        part(1)
+        part(2)
+    }
+}
+shown("no height", natural, 400.0, 700.0)
+print(App(0, natural, update).test().html().contains("grid-template-rows"))

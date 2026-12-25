@@ -42,7 +42,9 @@ from ui import Ui,
     Align,
     Justify,
     TextAlign,
-    TextCase
+    TextCase,
+    Fitting,
+    fitting_css
 
 // How the connection to the server is protected.
 enum Security {
@@ -447,6 +449,15 @@ private fun theme_color(token: Color, theme: Theme, accent: Color) -> Color {
         4 => theme.muted
         5 => theme.outline
         6 => theme.error
+        // (Another of the theme's colors: its own or the accent's would go
+        // round in circles.)
+        8 => if theme.card.alpha >= 0.0 {
+            theme.card
+        } else if theme.card.red >= 7.0 {
+            theme.surface
+        } else {
+            theme_color(theme.card, theme, accent)
+        }
         _ => accent
     }
 }
@@ -694,11 +705,12 @@ private fun html_of(ui: Ui<Mail>, around: Around) -> String {
             }
             boxed(look.style, around, block(role, placed, look.style, spans.map(one).join("")))
         }
-        Ui.Picture { source, description, look } => picture_html(
+        Ui.Picture { source, description, look, fitting } => picture_html(
             source,
             description,
             look.style,
             around,
+            fitting,
         )
         Ui.Link { to, items, look, button, .. } => {
             style = if button { button_look(look.style, around) } else { look.style }
@@ -825,6 +837,7 @@ private fun picture_html(
     description: String,
     style: Style,
     around: Around,
+    fitting: Fitting,
 ) -> String {
     outside = Style(margin = style.margin)
     fills = style.fill_width == true
@@ -844,6 +857,7 @@ private fun picture_html(
             none => ""
             corner => "border-radius:{corner}px;"
         }) +
+        fitting_css(fitting) +
         text_css(around)
     image = "<img src=\"{escaped(address(source, around.site))}\" alt=\"{escaped(description)}\"{wide}{tall} style=\"{css}\">"
     boxed(outside, around, linked(image, around))

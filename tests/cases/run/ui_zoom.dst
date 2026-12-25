@@ -1,0 +1,99 @@
+// A part of the view drawn smaller and laid out for it.
+from ui import App,
+    Color,
+    Step,
+    Style,
+    Ui,
+    button,
+    column,
+    dialog,
+    fitted_drawing,
+    row,
+    scroll,
+    text
+from graphics import Point, Pointer, PointerChange, Scene, Size, circle
+
+// The rules of a page's CSS that say `part`, one a line.
+fun rules(html: String, part: String) -> String {
+    fun said(rule: String) -> Bool {
+        rule.contains(part) && !rule.contains(".ui-") && !rule.contains("<")
+    }
+    fun unnamed(rule: String) -> String {
+        match rule.index_of(".s") {
+            none => rule
+            at => rule.slice(0, at) + ".s" + rule.slice(at + 14, rule.length())
+        }
+    }
+    html.split("}").filter(said).map(unnamed).join("}\n")
+}
+
+fun update(state: String, message: String) -> Step<String, String> {
+    Step(message)
+}
+
+// Three rows of at least 130 pixels, in a window 320 tall.
+fun table(state: String) -> Ui<String> {
+    column(style = Style(window_height = 1.0, fill_width = true, short = Style(zoom = 0.8))) {
+        for name in ["one", "two", "three"] {
+            row(
+                style = Style(
+                    grow = 1,
+                    min_height = 130,
+                    fill_width = true,
+                    background = Color.hex("#ddddff"),
+                ),
+            ) { button(name, on_click = name) }
+        }
+    }
+}
+
+app = App("none", table, update)
+print(app.test().window(844.0, 320.0).text())
+print(app.test().window(844.0, 600.0).text().contains("scale"))
+print(app.test().window(844.0, 320.0).tap(10.0, 53.0).state())
+print(app.test().window(844.0, 320.0).tap(10.0, 266.0).state())
+print(app.test().window(844.0, 320.0).tap(10.0, 75.0).state())
+print(app.test().window(844.0, 320.0).wheel(10.0, 10.0, 100.0).scrolled())
+print(rules(app.test().html(), "zoom"))
+
+// Beside others, it takes the room it is drawn in; what is in it knows where
+// the pointer is, and so does a dialog in it.
+fun pressed(at: Point) -> String {
+    "{at.x.round()} {at.y.round()}"
+}
+
+fun scene(size: Size) -> Scene<String> {
+    Scene(Color.hex("#334455"), [circle(size.width / 2.0, size.height / 2.0, 5.0)])
+}
+
+fun beside(state: String) -> Ui<String> {
+    row {
+        text("before")
+        column(padding = 10, max_width = 200, style = Style(margin = 10, zoom = 2.0)) {
+            button("in it", on_click = "in it")
+            fitted_drawing(scene, style = Style(width = 50, height = 30), on_pointer_down = pressed)
+            column(style = Style(max_window_height = 0.1, zoom = 0.5)) {
+                scroll(height = 40) {
+                    for line in 1..=9 { text("line {line}") }
+                }
+            }
+            if state == "ask" {
+                dialog(on_close = "closed") { button("yes", on_click = "yes") }
+            }
+        }
+        text("after")
+    }
+}
+
+side = App("none", beside, update).test().window(600.0, 600.0)
+print(side.text())
+print(side.tap(130.0, 70.0).state())
+print(side.pointer(Pointer(1, Point(100.0, 150.0), PointerChange.Down)).state())
+print(side.wheel(100.0, 190.0, 30.0).scrolled())
+asked = side.send("ask")
+fun of_dialog(line: String) -> Bool {
+    line.contains("300x300") || line.contains("268x") || line.contains("yes")
+}
+print(asked.text().split("\n").filter(of_dialog).join("\n"))
+print(asked.tap(160.0, 300.0).state())
+print(asked.tap(5.0, 5.0).state())

@@ -1516,7 +1516,11 @@ function perform(command, send, replay, program) {
     }
     case "focus":
       // (After the elements added take their own `autofocus`.)
-      setTimeout(() => document.getElementById(command.element)?.focus(), 0);
+      setTimeout(() => {
+        const found = document.getElementById(command.element);
+        // The id of a part that opens and closes stands for its button.
+        (found?.querySelector?.(":scope > button[aria-expanded]:first-child") ?? found)?.focus();
+      }, 0);
       break;
     case "after":
       setTimeout(() => send(`timer ${command.id}`), command.milliseconds);
