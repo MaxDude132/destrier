@@ -91,6 +91,41 @@ saved = send(request)!
 print("{saved.status} {saved.reason}")
 ```
 
+Three more fields limit what a request may do:
+
+| Field | Default | What it does |
+| --- | --- | --- |
+| `public_only: Bool` | `false` | Connects to addresses of the public internet only |
+| `redirects: Int` | `30` | The most redirects followed, one more being a failure; with 0 none is, and the answer is the redirect itself (302, with its `location` header) |
+| `body_limit: Int?` | `none` | The largest body taken by `send`, in bytes: a larger one is a failure once that much has come, and the rest is not read. With `stream`, stop reading instead |
+
+**Use `public_only` for every address that comes from a visitor.** A server can reach what its visitors cannot: programs on its own machine (`http://localhost:6379`), its private network (`http://10.0.0.5`), and the address where a cloud gives out its keys (`http://169.254.169.254`). Checking the address before the request is not enough, since a name can point elsewhere a moment later and a public page can redirect inside. With `public_only`, the address connected to is checked, IPv4 or IPv6, for the first request and for each redirect, and only `http` and `https` are followed. It goes straight there, not through a proxy set by the environment.
+
+```destrier
+from http import send, Request, Response, HttpError
+from time import Duration
+
+// The page at an address someone typed.
+fun page_at(address: String) -> Response ! HttpError {
+    request = Request.get(address).with(
+        public_only = true,
+        redirects = 5,
+        body_limit = 2000000,
+        timeout = Duration.of_seconds(5),
+    )
+    send(request)
+}
+
+match page_at("http://localhost:8000/admin") {
+    Failure(error) => print("failed: {error.message}")
+    page => print("{page.status}")
+}
+```
+
+```text output
+failed: the address is not a public one
+```
+
 ## Forms and files
 
 `post_form` sends what a browser sends for a form: the `fields`, a `Map<String, String>`, and the `files` chosen in it, each a `FormFile` with the name of its form field, its file name and its bytes. Both may be left out.

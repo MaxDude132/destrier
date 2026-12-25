@@ -2851,3 +2851,7 @@ Build step 5 (the thread pool) needed these.
     - **Links to `javascript:`, `vbscript:` and `data:` addresses go nowhere**, in apps on the web too: an address may come from a visitor.
     - **Not done:** a theme's `fonts` in such a page (serve the files and link a style sheet).
     - **Tests:** `server_plain_pages.dst` in `tests/cases/run`; its form filled in and sent in Chromium.
+425. **Addresses that come from visitors (issue #470).** Built on 2026-12-25: `Request` has `public_only`, `redirects` and `body_limit`.
+    - **The address connected to is checked**, by libcurl's hook for opening a socket (and in the runtime's own client where it connects), so a name that changes its answer in between does not get through. Of IPv6, only what is given out counts as public (2000::/3), and NAT64 addresses of public IPv4 ones. IPv4-mapped addresses are always refused.
+    - **No proxy**: one would look the name up itself.
+    - **Tests:** `a_request_keeps_to_its_limits` in `tests/http.rs`, run with libcurl, and by hand with the runtime's own client.

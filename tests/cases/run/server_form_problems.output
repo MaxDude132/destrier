@@ -1,32 +1,21 @@
 200 ann@example.com, 31, 1.7, ["a", "b"]
-
 200 ann@example.com, 31, 0.0, []
-
 200 email: "a" 
 age: "old" un nombre entier, s'il vous plaît
 height: "tall" un nombre, s'il vous plaît
-
 200 email: "a" 
 age: "" à remplir
 height: "" 
-
 200 email: "a" 
 age: "3.5" un nombre entier, s'il vous plaît
 height: "" 
-
 200 email: "a" invalid: not an email address
 age: "3" 
 height: "" 
-
 200 email: "" à remplir
 age: "" à remplir
 height: "" 
-
 422 {"detail":[{"location":"body","field":"age","message":"expected a whole number, found text"}]}
-
 201 a@b
-
 422 {"detail":[{"location":"query","field":"note","message":"missing"}]}
-
 200 n: missing / missing
-

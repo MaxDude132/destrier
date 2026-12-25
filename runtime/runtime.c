@@ -8956,6 +8956,11 @@ List *destrier_json_decode(String *text, const JsonPlan *plan, const TypeInfo *i
 
 // ----- Library: HTTP ---------------------------------------------------------
 
+#ifndef DESTRIER_WINDOWS
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
+
 // Requests go through libcurl, loaded when the first request is made, so
 // that building a program needs neither its headers nor linking with it.
 
@@ -8995,6 +9000,12 @@ enum {
     CURL_POSTFIELDSIZE_LARGE = 30120,
     CURL_NOBODY = 44,
     CURL_FOLLOWLOCATION = 52,
+    CURL_MAXREDIRS = 68,
+    CURL_FRESH_CONNECT = 74,
+    CURL_PROXY = 10004,
+    CURL_OPENSOCKETFUNCTION = 20163,
+    CURL_PROTOCOLS = 181,
+    CURL_REDIR_PROTOCOLS = 182,
     CURL_NOSIGNAL = 99,
     CURL_TIMEOUT_MS = 155,
     CURL_SSL_VERIFYPEER = 64,
@@ -9003,6 +9014,7 @@ enum {
     CURL_RESPONSE_CODE = 0x200002,
     CURL_GLOBAL_ALL = 3,
 };
+#define CURL_HTTP_AND_HTTPS 3L
 
 #ifdef DESTRIER_HTTP_NATIVE
 static void native_curl(CurlCalls *calls);
@@ -9070,9 +9082,108 @@ static void buffer_add(Buffer *buffer, const char *bytes, size_t length) {
     buffer->bytes[buffer->length] = '\0';
 }
 
+// What the request made on this thread may do, and why it was stopped (see
+// `http_setup`).
+static _Thread_local struct {
+    // The largest body taken, in bytes (-1: any).
+    long long body_limit;
+    bool too_large;
+    // An address that is not public was refused.
+    bool refused;
+} http_rules = {.body_limit = -1};
+
 static size_t http_body(char *bytes, size_t size, size_t count, void *data) {
-    buffer_add(data, bytes, size * count);
+    Buffer *buffer = data;
+    if (http_rules.body_limit >= 0 &&
+        (unsigned long long)buffer->length + size * count >
+            (unsigned long long)http_rules.body_limit) {
+        http_rules.too_large = true;
+        return 0;
+    }
+    buffer_add(buffer, bytes, size * count);
     return size * count;
+}
+
+// Whether an IPv4 address (in the network's order) is one of the public
+// internet's: not this machine's, a private network's, a cloud's metadata
+// service (link-local), nor one kept for documentation, tests or groups.
+static bool http_public_v4(const unsigned char *at) {
+    unsigned a = at[0], b = at[1], c = at[2];
+    return !(a == 0 || a == 10 || a == 127 || a >= 224 || (a == 100 && b >= 64 && b < 128) ||
+             (a == 169 && b == 254) || (a == 172 && b >= 16 && b < 32) ||
+             (a == 192 && b == 0 && (c == 0 || c == 2)) || (a == 192 && b == 88 && c == 99) ||
+             (a == 192 && b == 168) || (a == 198 && (b == 18 || b == 19)) ||
+             (a == 198 && b == 51 && c == 100) || (a == 203 && b == 0 && c == 113));
+}
+
+// The same for any address a connection is about to be made to.
+static bool http_public_address(const struct sockaddr *address) {
+    if (address->sa_family == AF_INET) {
+        struct sockaddr_in v4;
+        memcpy(&v4, address, sizeof v4);
+        return http_public_v4((const unsigned char *)&v4.sin_addr);
+    }
+    if (address->sa_family != AF_INET6) {
+        return false;
+    }
+    struct sockaddr_in6 v6;
+    memcpy(&v6, address, sizeof v6);
+    const unsigned char *at = (const unsigned char *)&v6.sin6_addr;
+    // A public IPv4 address as a network with only IPv6 writes it (NAT64).
+    static const unsigned char translated[12] = {0x00, 0x64, 0xff, 0x9b};
+    if (memcmp(at, translated, sizeof translated) == 0) {
+        return http_public_v4(at + 12);
+    }
+    // Only 2000::/3 is given out. In it, 2001::/23 (tunnels among others),
+    // 2001:db8::/32 and 3fff::/20 (documentation) and 2002::/16 (IPv4 in
+    // IPv6) are not public. IPv4-mapped addresses are outside.
+    return (at[0] & 0xe0) == 0x20 && !(at[0] == 0x20 && at[1] == 0x01 && at[2] < 2) &&
+           !(at[0] == 0x20 && at[1] == 0x01 && at[2] == 0x0d && at[3] == 0xb8) &&
+           !(at[0] == 0x20 && at[1] == 0x02) &&
+           !(at[0] == 0x3f && at[1] == 0xff && at[2] < 0x10);
+}
+
+// libcurl's `struct curl_sockaddr`: where it connects next.
+typedef struct {
+    int family;
+    int kind;
+    int protocol;
+    unsigned length;
+    struct sockaddr address;
+} CurlAddress;
+
+#ifdef DESTRIER_WINDOWS
+typedef uintptr_t CurlSocket;
+#else
+typedef int CurlSocket;
+#endif
+
+// Opens the socket of a request that may only reach public addresses: the
+// one connected to is checked, whatever the name said a moment before, and
+// so is each redirect's.
+static CurlSocket http_open_public(void *data, int purpose, CurlAddress *place) {
+    (void)data;
+    (void)purpose;
+    if (!http_public_address(&place->address)) {
+        http_rules.refused = true;
+        return (CurlSocket)-1;
+    }
+    int made = socket(place->family, place->kind, place->protocol);
+#ifndef DESTRIER_WINDOWS
+    if (made >= 0) {
+        fcntl(made, F_SETFD, FD_CLOEXEC);
+    }
+#endif
+    return (CurlSocket)made;
+}
+
+// Says in `problem` when a rule of the request stopped it.
+static void http_rule_told(char problem[256]) {
+    if (http_rules.too_large) {
+        snprintf(problem, 256, "the body is larger than %lld bytes", http_rules.body_limit);
+    } else if (http_rules.refused) {
+        snprintf(problem, 256, "the address is not a public one");
+    }
 }
 
 #if defined(DESTRIER_HTTP_NATIVE) || defined(DESTRIER_HTTP_OWN)
@@ -9353,9 +9464,27 @@ static CurlList *http_setup(const CurlCalls *calls, Curl *handle, String *method
                             String *body, char *problem) {
     CurlList *list = NULL;
     const char *line = headers->bytes;
+    bool public_only = false;
+    long redirects = -1;
+    http_rules.body_limit = -1;
+    http_rules.too_large = false;
+    http_rules.refused = false;
     while (*line != '\0') {
         const char *end = strchr(line, '\n');
         size_t length = end == NULL ? strlen(line) : (size_t)(end - line);
+        if (line[0] == ':') {
+            // A rule of the request (`rules_text` in http.dst): the first of
+            // each kind counts.
+            if (strncmp(line, ":public", 7) == 0) {
+                public_only = true;
+            } else if (strncmp(line, ":redirects ", 11) == 0 && redirects < 0) {
+                redirects = strtol(line + 11, NULL, 10);
+            } else if (strncmp(line, ":body ", 6) == 0 && http_rules.body_limit < 0) {
+                http_rules.body_limit = strtoll(line + 6, NULL, 10);
+            }
+            line += length + (end == NULL ? 0 : 1);
+            continue;
+        }
         char *copy = allocate_bytes(length + 1);
         memcpy(copy, line, length);
         copy[length] = '\0';
@@ -9402,7 +9531,17 @@ static CurlList *http_setup(const CurlCalls *calls, Curl *handle, String *method
     }
     calls->easy_setopt(handle, CURL_URL, url->bytes);
     calls->easy_setopt(handle, CURL_NOSIGNAL, 1L);
-    calls->easy_setopt(handle, CURL_FOLLOWLOCATION, 1L);
+    calls->easy_setopt(handle, CURL_FOLLOWLOCATION, redirects == 0 ? 0L : 1L);
+    calls->easy_setopt(handle, CURL_MAXREDIRS, redirects > 0 ? redirects : 30L);
+    if (public_only) {
+        calls->easy_setopt(handle, CURL_OPENSOCKETFUNCTION, http_open_public);
+        // Straight to the address (a proxy would look the name up itself),
+        // over a connection opened under these rules, by HTTP alone.
+        calls->easy_setopt(handle, CURL_PROXY, "");
+        calls->easy_setopt(handle, CURL_FRESH_CONNECT, 1L);
+        calls->easy_setopt(handle, CURL_PROTOCOLS, CURL_HTTP_AND_HTTPS);
+        calls->easy_setopt(handle, CURL_REDIR_PROTOCOLS, CURL_HTTP_AND_HTTPS);
+    }
     calls->easy_setopt(handle, CURL_ACCEPT_ENCODING, "");
     calls->easy_setopt(handle, CURL_ERRORBUFFER, problem);
     calls->easy_setopt(handle, CURL_HTTPHEADER, list);
@@ -9443,6 +9582,7 @@ static String *http_exchange_plain(const CurlCalls *calls, Curl *handle, String 
     calls->easy_getinfo(handle, CURL_RESPONSE_CODE, &status);
     calls->slist_free_all(list);
     if (code != 0) {
+        http_rule_told(problem);
         *error = string_from_c(problem[0] != '\0' ? problem : calls->easy_strerror(code));
         free(received.bytes);
         free(head.bytes);
@@ -12692,6 +12832,9 @@ static void *http_stream_thread(void *argument) {
             shared->status = status;
         }
         pthread_mutex_unlock(&shared->lock);
+        if (code != 0) {
+            http_rule_told(problem);
+        }
         if (code != 0 && problem[0] == '\0') {
             snprintf(problem, sizeof problem, "%s", curl.easy_strerror(code));
         }

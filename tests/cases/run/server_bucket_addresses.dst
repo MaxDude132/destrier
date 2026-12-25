@@ -33,24 +33,24 @@ fun asked(path: String, method: String = "GET") -> Request {
 }
 
 fun say(answer: Response) {
-    print("{answer.status} {answer.headers.entries()}\n")
+    print("{answer.status} {answer.headers.entries()}")
 }
 say(public.test(asked("/media/a/b c.png")))
 say(public.test(asked("/media/a/b c.png", method = "HEAD")))
 say(public.test(asked("/media/old/x.png")))
 say(plain.test(asked("/media/x.png")))
-print("{public.test(asked("/media/../secret")).status}\n")
+print("{public.test(asked("/media/../secret")).status}")
 
 // A link to a private bucket's file: signed, and kept for less long than it
 // lasts.
 answer = signed.test(asked("/media/a/b c.png"))
 link = answer.header("location") ?? ""
-print("{answer.status} {answer.header("cache-control") ?? ""} {link.split("?").first() ?? ""}\n")
-print("{link.contains("X-Amz-Expires=600")} {link.contains("X-Amz-Signature=")}\n")
+print("{answer.status} {answer.header("cache-control") ?? ""} {link.split("?").first() ?? ""}")
+print("{link.contains("X-Amz-Expires=600")} {link.contains("X-Amz-Signature=")}")
 
 // The address to put in a page, wherever the files are.
 fun show(media: Media) {
-    print("{media_url(media, "a/b c.png")}\n")
+    print("{media_url(media, "a/b c.png")}")
 }
 show(bucket())
 show(bucket().with(public_url = ""))

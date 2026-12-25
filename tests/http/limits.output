@@ -1,0 +1,32 @@
+127.0.0.1: failed: the address is not a public one
+localhost: failed: the address is not a public one
+2130706433: failed: the address is not a public one
+127.1: failed: the address is not a public one
+10.0.0.1: failed: the address is not a public one
+172.16.0.1: failed: the address is not a public one
+192.168.1.1: failed: the address is not a public one
+169.254.169.254: failed: the address is not a public one
+100.64.0.1: failed: the address is not a public one
+0.0.0.0: failed: the address is not a public one
+[::1]: failed: the address is not a public one
+[::]: failed: the address is not a public one
+[::ffff:127.0.0.1]: failed: the address is not a public one
+[::ffff:93.184.215.14]: failed: the address is not a public one
+[fd00::1]: failed: the address is not a public one
+[fe80::1]: failed: the address is not a public one
+[64:ff9b::7f00:1]: failed: the address is not a public one
+[2002:7f00:1::]: failed: the address is not a public one
+a file: failed
+client: answered
+client: failed: the address is not a public one
+stream: failed: the address is not a public one
+public: 200 GET /hello accept=*/*
+public, moved: 200 GET /hello accept=*/*
+moved inside: failed: the address is not a public one
+followed: 200 GET /hello accept=*/*
+not followed: 302 /hello
+moved for ever: failed: Maximum (2) redirects followed
+small enough: 200 GET /hello accept=*/*
+too large: failed: the body is larger than 20 bytes
+empty: 204 
+no limit: 200 GET /hello accept=*/*

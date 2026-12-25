@@ -72,7 +72,7 @@ fun post(path: String, body: String) {
         .with_header("content-type", "application/x-www-form-urlencoded")
     answer = app.test(request)
     text = answer.text()
-    print("{answer.status} {text ! text : ""}\n")
+    print("{answer.status} {text ! text : ""}")
 }
 
 post("/signup", "email=ann%40example.com&age=31&height=1.7&tags=a&tags=b")

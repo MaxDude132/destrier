@@ -102,10 +102,19 @@ fn answer(stream: TcpStream, log: &Mutex<Vec<String>>) {
         let _ = stream.write_all(&raw);
         return;
     }
+    if let Some(port) = path.strip_prefix("/inside/") {
+        // To this machine, by its own address.
+        let _ = write!(
+            stream,
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/hello\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
     let body = String::from_utf8_lossy(&raw).to_string();
     let (status, extra, text) = match path.as_str() {
         "/missing" => ("404 Not Found", "", "no such thing".to_string()),
         "/broken" => ("500 Internal Server Error", "", "it broke".to_string()),
+        "/again" => ("302 Found", "Location: /again\r\n", String::new()),
         "/moved" => ("302 Found", "Location: /hello\r\n", String::new()),
         "/log" => {
             log.lock().expect("the log").push(body.clone());
@@ -175,6 +184,68 @@ fn requests() {
             assert_eq!(*server.log.lock().expect("the log"), ["1", "2", "3"]);
         }
     }
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// Public addresses only, redirects and the body's size (issue #470).
+#[test]
+fn a_request_keeps_to_its_limits() {
+    let server = serve();
+    let port = server.base.rsplit(':').next().unwrap();
+    let work = std::env::temp_dir().join(format!("destrier-http-limits-{}", std::process::id()));
+    std::fs::create_dir_all(&work).expect("a temporary directory");
+    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .arg("build")
+        .arg(cases().join("limits.dst"))
+        .current_dir(&work)
+        .output()
+        .expect("the dst binary runs");
+    assert!(
+        built.status.success(),
+        "limits.dst does not compile:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    // Where the system lets a library come first, one makes a public address
+    // answer from here.
+    let shim = work.join("public.so");
+    let public = cfg!(target_os = "linux")
+        && Command::new("cc")
+            .args(["-shared", "-fPIC", "-o"])
+            .arg(&shim)
+            .arg(cases().join("public.c"))
+            .status()
+            .is_ok_and(|status| status.success());
+    let mut command = Command::new(work.join("limits"));
+    command
+        .env("DESTRIER_CHECK_LEAKS", "1")
+        // (A proxy would be asked in place of the address.)
+        .env("http_proxy", "http://127.0.0.1:1")
+        .env("no_proxy", "127.0.0.1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if public {
+        command.env("LD_PRELOAD", &shim);
+    }
+    let mut child = command.spawn().expect("the program runs");
+    let kind = if public { "public" } else { "" };
+    writeln!(child.stdin.take().expect("stdin"), "{port}\n{kind}").expect("stdin");
+    let output = child.wait_with_output().expect("the program ends");
+    let expected = std::fs::read_to_string(cases().join("limits.output"))
+        .expect("limits.output")
+        .replace("PORT", port);
+    let expected: String = expected
+        .lines()
+        .filter(|line| public || !(line.starts_with("public") || line.starts_with("moved inside")))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        expected,
+        "errors:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success());
     let _ = std::fs::remove_dir_all(&work);
 }
 

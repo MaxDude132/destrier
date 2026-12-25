@@ -1,5 +1,4 @@
 200 ["cache-control" -> "private, no-store", "content-type" -> "text/html; charset=utf-8"]
-
 <!doctype html>
 <html lang="en">
 <head>
@@ -12,9 +11,7 @@
 </body>
 </html>
 
-
 422 ["cache-control" -> "private, no-store", "content-type" -> "text/html; charset=utf-8"]
-
 <!doctype html>
 <html lang="en">
 <head>
@@ -27,13 +24,9 @@
 </body>
 </html>
 
-
 303 ["location" -> "/gifts/3"]
 
-
-
 200 ["content-type" -> "text/html; charset=utf-8"]
-
 <!doctype html>
 <html lang="en">
 <head>
@@ -46,9 +39,7 @@
 </body>
 </html>
 
-
 404 ["content-type" -> "text/html; charset=utf-8"]
-
 <!doctype html>
 <html lang="en">
 <head>
@@ -60,5 +51,4 @@
 <div class="ui-root"></style><span class="ui-text">Nothing here</span></div>
 </body>
 </html>
-
 

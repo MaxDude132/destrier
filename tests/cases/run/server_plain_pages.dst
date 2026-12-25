@@ -72,8 +72,8 @@ fun show(answer: Response) {
     html = written ! written : "?"
     start = html.index_of("<style>") ?? 0
     end = html.index_of("</style>") ?? 0
-    print("{answer.status} {answer.headers.entries()}\n")
-    print("{html.slice(0, start)}{html.slice(end, html.length())}\n")
+    print("{answer.status} {answer.headers.entries()}")
+    print("{html.slice(0, start)}{html.slice(end, html.length())}")
 }
 
 show(app.test(Request.get("/gifts/new")))

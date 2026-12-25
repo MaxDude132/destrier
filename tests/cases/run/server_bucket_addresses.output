@@ -1,20 +1,10 @@
 302 ["cache-control" -> "public, max-age=86400", "location" -> "https://photos.example.com/site/a/b%20c.png"]
-
 302 ["cache-control" -> "public, max-age=86400", "location" -> "https://photos.example.com/site/a/b%20c.png"]
-
 302 ["cache-control" -> "no-cache", "location" -> "https://photos.example.com/site/old/x.png"]
-
 302 ["cache-control" -> "no-cache", "location" -> "https://photos.example.com/site/x.png"]
-
 404
-
 302 private, max-age=300 https://photos.s3.example.com/site/a/b%20c.png
-
 true true
-
 https://photos.example.com/site/a/b%20c.png
-
 /media/a/b%20c.png
-
 /media/a/b%20c.png
-
