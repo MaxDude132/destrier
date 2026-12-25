@@ -80,6 +80,13 @@ class Server {
     logger: Logger? = Logger(name = "server")
     // How many jobs run at the same time while serving.
     job_workers: Int = 4
+    // How many proxies stand before the server (1 on Railway, Fly.io or
+    // behind nginx). With one or more, `request.client` is the address the
+    // farthest of them was called from (`x-forwarded-for`), and the scheme
+    // the one it was called with (`x-forwarded-proto`): rate limits, `Secure`
+    // cookies, `strict-transport-security` and the log follow. With 0 those
+    // headers count for nothing, since any client can send them.
+    trusted_proxies: Int = 0
 }
 
 // A group of routes declared in a file of its own:
@@ -343,6 +350,63 @@ class Problem {
     message: String
     // Further problems found with the same body.
     also: List<Problem> = []
+
+    // What kind of problem it is, to say it in another language: "missing",
+    // "whole_number", "number", "too_large" (a file), "not_an_image",
+    // "too_many_pixels", or "invalid" for what a `validate` says and any
+    // other.
+    fun code() -> String {
+        message = self.message
+        if message == "missing" {
+            "missing"
+        } else if message.starts_with("expected a whole number") {
+            "whole_number"
+        } else if message.starts_with("expected a number") {
+            "number"
+        } else if message.starts_with("the file is larger than") {
+            "too_large"
+        } else if message.starts_with("expected an image") {
+            "not_an_image"
+        } else if message.starts_with("the image is larger than") {
+            "too_many_pixels"
+        } else {
+            "invalid"
+        }
+    }
+}
+
+// Why a form does not fit its class, for a handler that shows it again:
+// `form: Form<Signup> ! FormProblems` runs the handler either way, and
+// `match form { Failure(problems) => ..., form => ... }` tells which.
+class FormProblems {
+    problems: List<Problem>
+    // What was typed, by field; not the files.
+    values: Map<String, List<String>>
+
+    // What is wrong with a field, none when it fits. `problem("")` is about
+    // the whole form.
+    fun problem(field: String) -> Problem? {
+        fun about(problem: Problem) -> Bool {
+            problem.field == field
+        }
+        self.problems.find(about)
+    }
+
+    // The same as an English text, "" when the field fits.
+    fun message(field: String) -> String {
+        problem = self.problem(field)
+        problem? { problem.message } else { "" }
+    }
+
+    // What was typed in a field, "" when it was not sent.
+    fun value(field: String) -> String {
+        (self.values.get(field) ?? []).first() ?? ""
+    }
+
+    // (A handler can also pass it on, `form!`: a 422.)
+    fun status() -> Int {
+        422
+    }
 }
 
 // What a websocket's `on_open`, `on_message`, `on_topic` and `on_close` give:
@@ -495,6 +559,7 @@ class App {
             // Files are then answered through the middleware too.
             server_state("layered", "")
         }
+        server_state("proxies", field("{self.settings.trusted_proxies}"))
         use_for_requests(self.settings.logger)
         problem = server_run(
             host,
@@ -527,10 +592,27 @@ class App {
         }
         empty: Map<String, String> = Map()
         headers = request.headers.entries().fold(empty, lower)
-        client = if request.client.is_empty() { "127.0.0.1" } else { request.client }
+        caller = if request.client.is_empty() { "127.0.0.1" } else { request.client }
+        called = request.attributes.get("scheme") ?? "http"
+        // Who the trusted proxies say it is, as over the network.
+        behind = if self.settings.trusted_proxies > 0 {
+            told = fields(
+                server_state(
+                    "behind",
+                    field("{self.settings.trusted_proxies}") +
+                        field(headers.get("x-forwarded-for") ?? "") +
+                        field(headers.get("x-forwarded-proto") ?? "") +
+                        field(called),
+                ),
+            )
+            Pair(told.first() ?? "", told.last() ?? called)
+        } else {
+            Pair("", called)
+        }
+        client = if behind.first.is_empty() { caller } else { behind.first }
         attributes = request
             .attributes
-            .with("scheme", request.attributes.get("scheme") ?? "http")
+            .with("scheme", behind.second)
             .with("query", query_fields(query_of(query)))
         media_type = headers.get("content-type") ?? ""
         multipart = media_type.lowercase().starts_with("multipart/form-data")
@@ -1652,44 +1734,159 @@ fun cors(
     layer
 }
 
+// How often something may be done: at most `requests` times `per` duration
+// by each person. On one route:
+// `@app.post("/claim", limit = Limit(10, per = Duration.of_minutes(1)))`,
+// whose requests over it get a 429 before the handler runs. A handler can
+// also count itself, with `take` and `left`.
+class Limit {
+    requests: Int
+    per: Duration
+    // What is counted together: limits of the same name share their counts.
+    // On a route, the route's method and path when left out.
+    name: String = ""
+    // Who a request counts for: who is signed in, else the client's address.
+    key: (Request) -> String = who_asks
+    // The answer of a route over the limit, given the request (a redirect,
+    // a page): a 429 in JSON when left out. `retry-after` is added to it.
+    refused: ((Request) -> Response)? = none
+    // Where the counts are, when several servers share them: adds the
+    // number to the count of a key, which can be forgotten after the
+    // duration, and gives the new count. Without it they are in this
+    // server's memory, and the allowance comes back gradually; with it,
+    // all at once as each period of `per` ends.
+    count: ((String, Int, Duration) -> Int)? = none
+
+    // Counts `amount` more for who sent `request`, and gives how many are
+    // left; fails, counting nothing in the server's memory, when there are
+    // not as many. A handler that fails with it answers a 429.
+    fun take(request: Request, amount: Int = 1) -> Int ! LimitReached {
+        taken = allowance(self, request, amount)
+        if taken.allowed {
+            taken.left
+        } else {
+            fail LimitReached("too many requests: try again later", taken.again)
+        }
+    }
+
+    // How many are left for who sent `request`, without counting.
+    fun left(request: Request) -> Int {
+        allowance(self, request, 0).left
+    }
+}
+
+// Why `Limit.take` counted nothing.
+class LimitReached {
+    message: String
+    // The seconds until there is room for as many again.
+    retry_after: Int
+
+    fun status() -> Int {
+        429
+    }
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// Who a request is from: who is signed in (as `sessions(...)` tells), else
+// the client's address. `Limit`'s key.
+fun who_asks(request: Request) -> String {
+    signed = request.attributes.get("signed_in")
+    signed? { "user {signed}" } else { "client {request.client}" }
+}
+
+// What a limit has for someone.
+private class Allowance {
+    allowed: Bool
+    left: Int
+    // The seconds until it is full, and until what was asked has room.
+    full: Int
+    again: Int
+}
+
+private fun allowance(limit: Limit, request: Request, amount: Int) -> Allowance {
+    window = (limit.per.nanoseconds / 1000000).maximum(1)
+    key = if limit.name.is_empty() {
+        "{limit.requests}/{window}ms {limit.key(request)}"
+    } else {
+        "{limit.name} {limit.requests}/{window}ms {limit.key(request)}"
+    }
+    count = limit.count
+    count? {
+        // Periods of the same length for every server.
+        at = milliseconds(now())
+        period = match at / window {
+            Failure(_) => 0
+            whole => whole
+        }
+        again = ((period + 1) * window - at + 999) / 1000
+        taken = count("limit {key} {period}", amount, limit.per)
+        allowed = taken <= limit.requests
+        return Allowance(allowed, (limit.requests - taken).maximum(0), again, again)
+    }
+    state = fields(
+        server_state(
+            "rate",
+            field(key) + field("{limit.requests}") + field("{window}") + field("{amount}"),
+        ),
+    )
+    fun number(index: Int) -> Int {
+        (state.get(index) ?? "0").to_int() ?? 0
+    }
+    Allowance(state.get(0) ?? "" == "1", number(1), number(2), number(3))
+}
+
+// A route's limit, before its handler runs.
+fun limited(context: Context, limit: Limit, route: String) -> () ! Failed {
+    named = if limit.name.is_empty() { limit.with(name = route) } else { limit }
+    taken = allowance(named, context.request, 1)
+    if !taken.allowed {
+        refused = limit.refused
+        answer = refused? {
+            refused(context.request)
+        } else {
+            problem(429, "Too Many Requests", "too many requests: try again later")
+        }
+        fail Failed(answer.with(headers = answer.headers.with("retry-after", "{taken.again}")))
+    }
+}
+
 // At most `requests` requests `per` duration from each client (by its
-// address, or by what `key` gives: a user, an API key...). The allowance
-// comes back gradually (a token bucket). A request over it gets a 429 with
-// `retry-after`; others say what is left in `ratelimit-*` headers. Counted
-// in the server's memory.
-fun rate_limit(requests: Int, per: Duration, key: (Request) -> String = client_address) -> (
-    Request,
-    (Request) -> Response,
-) -> Response {
-    window = per.nanoseconds / 1000000
+// address, or by what `key` gives: a user, an API key...), for the whole
+// server; `Limit` is for one route. The allowance comes back gradually (a
+// token bucket). A request over it gets a 429 with `retry-after`, or what
+// `refused` answers; others say what is left in `ratelimit-*` headers.
+// Counted in the server's memory, or by `count` (see `Limit`).
+fun rate_limit(
+    requests: Int,
+    per: Duration,
+    key: (Request) -> String = client_address,
+    refused: ((Request) -> Response)? = none,
+    count: ((String, Int, Duration) -> Int)? = none,
+) -> (Request, (Request) -> Response) -> Response {
+    limit = Limit(requests, per, key = key, count = count)
     fun layer(request: Request, next: (Request) -> Response) -> Response {
-        state = fields(
-            server_state(
-                "rate",
-                field("{requests}/{window}ms {key(request)}") +
-                    field("{requests}") +
-                    field("{window}"),
-            ),
-        )
-        allowed = state.get(0) ?? "" == "1"
-        remaining = state.get(1) ?? "0"
-        reset = state.get(2) ?? "0"
+        taken = allowance(limit, request, 1)
         fun counted(response: Response) -> Response {
             response.with(
                 headers = response
                     .headers
                     .with("ratelimit-limit", "{requests}")
-                    .with("ratelimit-remaining", remaining)
-                    .with("ratelimit-reset", reset),
+                    .with("ratelimit-remaining", "{taken.left}")
+                    .with("ratelimit-reset", "{taken.full}"),
             )
         }
-        if allowed {
+        if taken.allowed {
             counted(next(request))
         } else {
-            refused = problem(429, "Too Many Requests", "too many requests: try again later")
-            counted(
-                refused.with(headers = refused.headers.with("retry-after", state.get(3) ?? "1")),
-            )
+            answer = refused? {
+                refused(request)
+            } else {
+                problem(429, "Too Many Requests", "too many requests: try again later")
+            }
+            counted(answer.with(headers = answer.headers.with("retry-after", "{taken.again}")))
         }
     }
     layer
@@ -1854,11 +2051,7 @@ fun form_json(context: Context, kinds: String) -> String {
     request = context.request
     multipart = request.attributes.get("form")
     // Texts and files, by name.
-    texts = multipart? {
-        part_texts(fields(multipart), "text")
-    } else {
-        pairs_of(fields(server_state("form", field_bytes(request.body))))
-    }
+    texts = form_texts(request)
     no_files: Map<String, List<String>> = Map()
     files = multipart? { part_texts(fields(multipart), "file") } else { no_files }
     fun entry(kind_of: String) -> String {
@@ -1880,7 +2073,8 @@ fun form_json(context: Context, kinds: String) -> String {
         written = if kind == "string" {
             first? { to_json(first) } else { "" }
         } else if kind == "number" {
-            first? { number_json(first) } else { "" }
+            // (An input left empty is sent as "": no number.)
+            first? { if first.trim().is_empty() { "" } else { number_json(first) } } else { "" }
         } else if kind == "bool" {
             first? { if bool_of(first) ?? false { "true" } else { "false" } } else { "false" }
         } else if kind == "strings" {
@@ -1903,6 +2097,33 @@ fun form_json(context: Context, kinds: String) -> String {
         if written.is_empty() { "" } else { "{to_json(name)}:{written}" }
     }
     "\{{kinds.split(",").map(entry).filter(not_empty).join(",")}}"
+}
+
+// A form's texts, by the name of their input.
+private fun form_texts(request: Request) -> Map<String, List<String>> {
+    multipart = request.attributes.get("form")
+    multipart? {
+        part_texts(fields(multipart), "text")
+    } else {
+        pairs_of(fields(server_state("form", field_bytes(request.body))))
+    }
+}
+
+// A form for a handler that takes `Form<T> ! FormProblems`.
+fun form_outcome<T>(context: Context, value: T ! Problem) -> T ! FormProblems {
+    match value {
+        Failure(_) => {
+            fun worded(problem: Problem) -> Problem {
+                if problem.message.ends_with(", found null or nothing") {
+                    problem.with(message = "missing")
+                } else {
+                    problem
+                }
+            }
+            fail FormProblems(problems_of(value).map(worded), form_texts(context.request))
+        }
+        fitting => fitting
+    }
 }
 
 private fun number_json(text: String) -> String {

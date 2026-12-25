@@ -2,7 +2,7 @@
 //! routes: each route's parameters, body and answers, and a schema for
 //! every class they use. The server gives it at `/openapi.json`.
 
-use super::generate::{Gathered, Source, string_literal};
+use super::generate::{Gathered, Source, form_class, string_literal};
 use crate::stable::HashMap;
 use crate::syntax::*;
 use crate::tree::type_text;
@@ -67,7 +67,7 @@ pub fn document(
                         }
                     }));
                 }
-                Source::Form(kinds) => {
+                Source::Form(kinds) | Source::FormOutcome(kinds) => {
                     let media = if kinds.contains(":upload") {
                         "multipart/form-data"
                     } else {
@@ -75,7 +75,7 @@ pub fn document(
                     };
                     body = Some(json!({
                         "required": true,
-                        "content": { media: { "schema": writer.schema(&input.type_expression) } }
+                        "content": { media: { "schema": writer.schema(form_class(&input.type_expression)) } }
                     }));
                 }
                 Source::SignedIn { optional } => {
@@ -206,6 +206,12 @@ pub fn document(
             responses.insert(
                 "401".to_string(),
                 json!({ "description": "Not signed in, or the credentials are wrong" }),
+            );
+        }
+        if placed.limit.is_some() {
+            responses.insert(
+                "429".to_string(),
+                json!({ "description": "Too many requests: try again later" }),
             );
         }
         // The handler's failure and its dependencies', each with the

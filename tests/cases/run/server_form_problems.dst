@@ -1,0 +1,90 @@
+// A handler that takes `Form<T> ! FormProblems` runs whether the form fits or
+// not, to show it again (issue #480).
+from http import Request, Response
+from server import Form, FormProblems, Image, Server
+from validation import Invalid
+
+class Signup {
+    email: String
+    age: Int
+    height: Float?
+    news: Bool = false
+    tags: List<String> = []
+
+    fun validate() -> Signup ! Invalid {
+        if !self.email.contains("@") {
+            fail Invalid("not an email address", field = "email")
+        }
+        self
+    }
+}
+
+class Photo {
+    title: String
+    picture: Image
+}
+
+app = Server()
+
+// The message in the reader's language, by the kind of problem.
+fun in_french(problems: FormProblems, field: String) -> String {
+    problem = problems.problem(field) ?? return ""
+    match problem.code() {
+        "missing" => "à remplir"
+        "whole_number" => "un nombre entier, s'il vous plaît"
+        "number" => "un nombre, s'il vous plaît"
+        code => "{code}: {problem.message}"
+    }
+}
+
+@app.post("/signup", status = 200)
+fun signup(form: Form<Signup> ! FormProblems) -> String {
+    match form {
+        Failure(problems) => {
+            fun line(field: String) -> String {
+                "{field}: \"{problems.value(field)}\" {in_french(problems, field)}"
+            }
+            ["email", "age", "height"].map(line).join("\n")
+        }
+        fits => "{fits.email}, {fits.age}, {fits.height ?? 0.0}, {fits.tags}"
+    }
+}
+
+@app.post("/passed-on")
+fun passed_on(form: Form<Signup> ! FormProblems) -> String ! FormProblems {
+    form!.email
+}
+
+@app.post("/photo", status = 200)
+fun photo(note: String, form: Form<Photo> ! FormProblems) -> String {
+    match form {
+        Failure(problems) => {
+            code = problems.problem("picture")? { "" } else { "fits" }
+            "{note}: {problems.message("title")} / {problems.message("picture")}{code}"
+        }
+        fits => "{note}: {fits.title}"
+    }
+}
+
+fun post(path: String, body: String) {
+    request = Request
+        .post(path, body)
+        .with_header("content-type", "application/x-www-form-urlencoded")
+    answer = app.test(request)
+    text = answer.text()
+    print("{answer.status} {text ! text : ""}\n")
+}
+
+post("/signup", "email=ann%40example.com&age=31&height=1.7&tags=a&tags=b")
+// (An empty number is one left out.)
+post("/signup", "email=ann%40example.com&age=31&height=")
+post("/signup", "email=a&age=old&height=tall")
+post("/signup", "email=a&age=")
+post("/signup", "email=a&age=3.5")
+post("/signup", "email=a&age=3")
+post("/signup", "")
+post("/passed-on", "email=a&age=old")
+post("/passed-on", "email=a%40b&age=3")
+// The other parameters are checked as always.
+post("/photo", "title=x")
+post("/photo?note=n", "picture=x")

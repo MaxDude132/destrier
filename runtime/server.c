@@ -470,6 +470,10 @@ typedef struct WebConnection {
     DestrierTls *tls;
     int64_t id;
     char address[64];
+    // The client of the request being answered and whether it came over
+    // HTTPS, as the trusted proxies before the server say (web_behind).
+    char client[64];
+    bool secure;
     // Received bytes, from `start` to `end`, not used yet.
     char *buffer;
     size_t start;
@@ -512,6 +516,10 @@ typedef struct WebConnection {
     bool armed;     // the poller will report it readable
     unsigned wanted;  // WEB_WANT_*: what the thread that has it must look at
 } WebConnection;
+
+// How many proxies before the server are trusted to say who the client is
+// (`Server(trusted_proxies = ...)`).
+static int web_proxies = 0;
 
 // The connection whose request this thread answers.
 static _Thread_local WebConnection *web_current = NULL;
@@ -1057,6 +1065,100 @@ static const char *web_header(WebRequest *request, const char *name) {
         }
     }
     return NULL;
+}
+
+// Item `from_last` (1 for the last) of a comma-separated list, or the first
+// one of a shorter list, without the spaces around it.
+static size_t web_list_item(const char *list, int from_last, const char **item) {
+    const char *end = list + strlen(list);
+    const char *start = end;
+    for (int number = 1;; number++) {
+        start = end;
+        while (start > list && start[-1] != ',') {
+            start--;
+        }
+        if (number >= from_last || start == list) {
+            break;
+        }
+        end = start - 1;
+    }
+    while (start < end && (*start == ' ' || *start == '\t')) {
+        start++;
+    }
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t')) {
+        end--;
+    }
+    *item = start;
+    return (size_t)(end - start);
+}
+
+// The client and the scheme that `proxies` trusted proxies tell with
+// `x-forwarded-for` and `x-forwarded-proto` (NULL when missing). Each adds
+// the address it was called from at the end, so the client is the one the
+// farthest trusted proxy added: what stands before it, anyone can write.
+// `client` stays as it is when the headers give no address.
+static void web_behind(const char *addresses, const char *schemes, int proxies, char client[64],
+                       bool *secure) {
+    const char *item;
+    if (addresses != NULL) {
+        size_t length = web_list_item(addresses, proxies, &item);
+        char address[64];
+        if (length > 0 && length < sizeof address) {
+            memcpy(address, item, length);
+            address[length] = '\0';
+            // "[2001:db8::1]:443" and "203.0.113.1:443" have a port.
+            char *start = address;
+            char *colon = strchr(address, ':');
+            if (address[0] == '[' && strchr(address, ']') != NULL) {
+                start = address + 1;
+                *strchr(address, ']') = '\0';
+            } else if (colon != NULL && strchr(colon + 1, ':') == NULL) {
+                *colon = '\0';
+            }
+            unsigned char number[16];
+            if (inet_pton(AF_INET, start, number) == 1 || inet_pton(AF_INET6, start, number) == 1) {
+                snprintf(client, 64, "%s", start);
+            }
+        }
+    }
+    if (schemes != NULL) {
+        size_t length = web_list_item(schemes, proxies, &item);
+        if (length > 0) {
+            *secure = (length == 5 && strncasecmp(item, "https", 5) == 0) ||
+                      (length == 3 && strncasecmp(item, "wss", 3) == 0);
+        }
+    }
+}
+
+// The values of a header, those of one sent several times joined by commas:
+// NULL when there is none, else to free.
+static char *web_header_joined(WebRequest *request, const char *name) {
+    WebText joined = {0};
+    for (size_t index = 0; index < request->header_count; index++) {
+        if (strcmp(request->names[index], name) == 0) {
+            if (joined.bytes != NULL) {
+                web_add(&joined, ",", 1);
+            }
+            web_add(&joined, request->values[index], strlen(request->values[index]));
+        }
+    }
+    if (joined.bytes != NULL) {
+        web_add(&joined, "", 1);
+    }
+    return joined.bytes;
+}
+
+// Sets the client and the scheme of the request being answered.
+static void web_known_client(WebConnection *connection, WebRequest *request) {
+    memcpy(connection->client, connection->address, sizeof connection->client);
+    connection->secure = web_tls != NULL;
+    if (web_proxies > 0) {
+        char *addresses = web_header_joined(request, "x-forwarded-for");
+        char *schemes = web_header_joined(request, "x-forwarded-proto");
+        web_behind(addresses, schemes, web_proxies, connection->client, &connection->secure);
+        free(addresses);
+        free(schemes);
+    }
 }
 
 // Whether a comma-separated header value holds `token` (any case).
@@ -1711,8 +1813,8 @@ static void web_request_text(WebConnection *connection, WebRequest *request, Web
     } else {
         web_field_bytes(text, request->body, request->body_length);
     }
-    web_field_c(text, connection->address);
-    web_field_c(text, web_tls != NULL ? "https" : "http");
+    web_field_c(text, connection->client);
+    web_field_c(text, connection->secure ? "https" : "http");
     web_field_c(text, multipart ? "1" : "");
     web_field(text, parts.bytes == NULL ? "" : parts.bytes, parts.length);
     free(parts.bytes);
@@ -2488,13 +2590,13 @@ static void web_delete_test_uploads(void) {
 static void web_state_file(char *call, bool pages, WebText *out);
 
 String *destrier_server_state(String *operation, String *arguments) {
-    char *items[3];
-    size_t lengths[3];
-    web_state_arguments(arguments, items, lengths, 3);
+    char *items[4];
+    size_t lengths[4];
+    web_state_arguments(arguments, items, lengths, 4);
     WebText out = {0};
     const char *name = operation->bytes;
     if (strncmp(name, "job_", 4) == 0) {
-        for (size_t index = 0; index < 3; index++) {
+        for (size_t index = 0; index < 4; index++) {
             free(items[index]);
         }
         return web_jobs_state(name, arguments);
@@ -2503,10 +2605,22 @@ String *destrier_server_state(String *operation, String *arguments) {
         web_state_file(items[0], items[1][0] == '1', &out);
     } else if (strcmp(name, "layered") == 0) {
         web_layered = true;
+    } else if (strcmp(name, "proxies") == 0) {
+        web_proxies = atoi(items[0]);
+    } else if (strcmp(name, "behind") == 0) {
+        // For `app.test`: the client and scheme told by trusted proxies.
+        char client[64] = "";
+        bool secure = strcmp(items[3], "https") == 0;
+        web_behind(items[1][0] == '\0' ? NULL : items[1], items[2][0] == '\0' ? NULL : items[2],
+                   atoi(items[0]), client, &secure);
+        web_field_c(&out, client);
+        web_field_c(&out, secure ? "https" : "http");
     } else if (strcmp(name, "rate") == 0) {
         // A bucket of `limit` requests, filling again over `window`
         // milliseconds. Gives whether this one may go, how many are left,
-        // the seconds until it is full and until the next may go.
+        // the seconds until it is full and until the next may go. A fourth
+        // argument is how many are taken at once (0: none, to look).
+        double amount = items[3][0] == '\0' ? 1 : atof(items[3]);
         double limit = atof(items[1]);
         int64_t window = (int64_t)(atof(items[2]) * 1e6);
         if (limit < 1) {
@@ -2533,9 +2647,9 @@ String *destrier_server_state(String *operation, String *arguments) {
             state->tokens = limit;
         }
         state->last = nanoseconds;
-        bool allowed = state->tokens >= 1;
+        bool allowed = state->tokens >= amount;
         if (allowed) {
-            state->tokens -= 1;
+            state->tokens -= amount;
         }
         double tokens = state->tokens;
         pthread_mutex_unlock(&web_state_lock);
@@ -2546,7 +2660,7 @@ String *destrier_server_state(String *operation, String *arguments) {
         snprintf(number, sizeof number, "%lld", (long long)ceil((limit - tokens) / rate / 1e9));
         web_field_c(&out, number);
         snprintf(number, sizeof number, "%lld",
-                 allowed ? 0LL : (long long)ceil((1 - tokens) / rate / 1e9));
+                 allowed ? 0LL : (long long)ceil((amount - tokens) / rate / 1e9));
         web_field_c(&out, number);
     } else if (strcmp(name, "store_get") == 0) {
         pthread_mutex_lock(&web_state_lock);
@@ -2682,7 +2796,7 @@ String *destrier_server_state(String *operation, String *arguments) {
         }
         free(decoded);
     }
-    for (size_t index = 0; index < 3; index++) {
+    for (size_t index = 0; index < 4; index++) {
         free(items[index]);
     }
     String *result = destrier_string_new(out.bytes == NULL ? "" : out.bytes, (int64_t)out.length);
@@ -4547,7 +4661,7 @@ String *destrier_server_request_text(int64_t word, int64_t part_word) {
     switch (small_value(part_word)) {
     case 0: text = call->request->method; break;
     case 1: text = call->request->path; break;
-    case 2: text = call->connection->address; break;
+    case 2: text = call->connection->client; break;
     }
     return web_string_clean(text, strlen(text));
 }
@@ -4662,8 +4776,9 @@ Map *destrier_server_request_attributes(int64_t word, String *languages, Map *ma
         web_add_length(&query, (size_t)call->query[index]->length);
         web_add(&query, call->query[index]->bytes, (size_t)call->query[index]->length);
     }
-    web_map_add(&map, "scheme", destrier_string_new(web_tls != NULL ? "https" : "http",
-                                                    web_tls != NULL ? 5 : 4));
+    bool secure = call->connection->secure;
+    web_map_add(&map, "scheme",
+                destrier_string_new(secure ? "https" : "http", secure ? 5 : 4));
     web_map_add(&map, "query", destrier_string_new(query.bytes == NULL ? "" : query.bytes,
                                                    (int64_t)query.length));
     free(query.bytes);
@@ -4867,7 +4982,7 @@ static void web_log(WebConnection *connection, const char *method, const char *p
     LogField fields[] = {
         {"status", status_text, true},
         {"milliseconds", duration_text, true},
-        {"client", connection->address, false},
+        {"client", connection->client, false},
     };
     log_server_line(status >= 500 ? LOG_ERROR : LOG_INFO, message, fields, 3);
     if (message != room) {
@@ -5002,6 +5117,7 @@ static bool web_http_serve(WebConnection *connection, unsigned wanted) {
             break;
         }
         int64_t started = now();
+        web_known_client(connection, &request);
         if (read != 1) {
             web_refuse(connection, read, web_reason(read));
             web_log(connection, request.method != NULL ? request.method : "-",

@@ -1,0 +1,145 @@
+// Limits of one route (issue #478), and who a client is behind trusted
+// proxies (issue #477).
+from http import Request, Response
+from server import Limit,
+    LimitReached,
+    Server,
+    SignIn,
+    client_address,
+    rate_limit,
+    security_headers,
+    sessions
+from time import Duration
+
+fun to_home(request: Request) -> Response {
+    Response.of(303, "See Other", Map("location" -> "/slow-down"), "")
+}
+
+fun previews() -> Limit {
+    Limit(5, per = Duration.of_minutes(1), name = "previews")
+}
+
+// Counts of its own, as a database shared by several servers would keep them.
+fun shared(key: String, amount: Int, per: Duration) -> Int {
+    print("  counted {amount} for {key.split(" ").slice(0, 3).join(" ")}")
+    if key.contains("9.9.9.9") { 3 } else { 1 }
+}
+
+app = Server(
+    trusted_proxies = 1,
+    middleware = [sessions("a secret long enough for a test, really"), security_headers()],
+)
+
+@app.post("/claim/{gift}", limit = Limit(2, per = Duration.of_minutes(1)), status = 200)
+fun claim(gift: Int) -> String {
+    "claimed {gift}"
+}
+
+@app.get("/export", limit = Limit(1, per = Duration.of_minutes(5), refused = to_home))
+fun export(request: Request) -> String {
+    "exported for {request.client}"
+}
+
+@app.get("/shared", limit = Limit(2, per = Duration.of_minutes(1), count = shared))
+fun with_shared_counts() -> String {
+    "shared"
+}
+
+@app.get("/preview/{count}")
+fun preview(count: Int, request: Request) -> String ! LimitReached {
+    left = previews().take(request, count)!
+    "{left} left, {previews().left(request)} left"
+}
+
+@app.get("/free")
+fun free(request: Request) -> String {
+    "{request.client} over {request.attributes.get("scheme") ?? ""}"
+}
+
+@app.post("/sign-in/{id}")
+fun sign_in(id: Int) -> SignIn<Int> {
+    SignIn(id)
+}
+
+fun from(request: Request, address: String) -> Request {
+    request.with_header("x-forwarded-for", address)
+}
+
+fun show(name: String, response: Response) {
+    again = if response.headers.contains_key("retry-after") { ", retry-after" } else { "" }
+    body = response.text()
+    print("{name}: {response.status} {body ! body : ""}{again}")
+}
+
+fun claimed(address: String, gift: Int) -> Request {
+    from(Request.post("/claim/{gift}", ""), address)
+}
+show("first", app.test(claimed("203.0.113.1", 1)))
+show("second", app.test(claimed("203.0.113.1", 2)))
+show("third", app.test(claimed("203.0.113.1", 3)))
+// (What a client writes itself stands before what the proxy adds.)
+show("forged", app.test(claimed("1.2.3.4, 203.0.113.1", 4)))
+show("someone else", app.test(claimed("203.0.113.2", 5)))
+show("another route", app.test(from(Request.get("/free"), "203.0.113.1")))
+
+show("export", app.test(from(Request.get("/export"), "203.0.113.1")))
+show("export", app.test(from(Request.get("/export"), "203.0.113.1")))
+show("shared", app.test(from(Request.get("/shared"), "203.0.113.1")))
+show("shared", app.test(from(Request.get("/shared"), "9.9.9.9")))
+
+show("preview", app.test(from(Request.get("/preview/3"), "203.0.113.1")))
+show("preview", app.test(from(Request.get("/preview/3"), "203.0.113.1")))
+show("preview", app.test(from(Request.get("/preview/2"), "203.0.113.1")))
+
+// Signed in, a person is counted wherever they are.
+signed = app.test(
+    from(Request.post("/sign-in/7", ""), "203.0.113.5").with_header("x-forwarded-proto", "https"),
+)
+cookie = signed.header("set-cookie") ?? ""
+print(
+    "Secure: {cookie.contains("Secure")}, HSTS: {signed.header("strict-transport-security") ?? ""}",
+)
+session = cookie.split(";").first() ?? ""
+fun as_seven(address: String, session: String) -> Request {
+    claimed(address, 9).with_header("cookie", session)
+}
+show("user", app.test(as_seven("198.51.100.1", session)))
+show("user", app.test(as_seven("198.51.100.2", session)))
+show("user", app.test(as_seven("198.51.100.3", session)))
+
+for address in [
+    "[2001:db8::1]:4711",
+    "2001:db8::2",
+    "203.0.113.9:1234",
+    "unknown",
+    "",
+    "203.0.113.3,",
+    "a, b, 203.0.113.4 ",
+] {
+    show("\"{address}\"", app.test(from(Request.get("/free"), address)))
+}
+show("https", app.test(Request.get("/free").with_header("x-forwarded-proto", "http, https")))
+
+// Not trusted by default.
+plain = Server(middleware = [rate_limit(1, per = Duration.of_minutes(1), refused = to_home)])
+
+@plain.get("/")
+fun home(request: Request) -> String {
+    "{client_address(request)} over {request.attributes.get("scheme") ?? ""}"
+}
+forwarded = from(Request.get("/"), "203.0.113.1").with_header("x-forwarded-proto", "https")
+show("not trusted", plain.test(forwarded))
+show("not trusted", plain.test(forwarded))
+
+// Two proxies: the second entry from the right.
+two = Server(trusted_proxies = 2)
+
+@two.get("/")
+fun home_of_two(request: Request) -> String {
+    "{request.client} over {request.attributes.get("scheme") ?? ""}"
+}
+show("two", two.test(from(Request.get("/"), "9.9.9.9, 203.0.113.1, 10.0.0.1")))
+show(
+    "two",
+    two.test(from(Request.get("/"), "203.0.113.1").with_header("x-forwarded-proto", "https")),
+)
