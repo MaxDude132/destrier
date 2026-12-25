@@ -3884,7 +3884,7 @@ fun head_tag(tag: String, attributes: List<Pair<String, String>>, text: String =
 }
 
 // The head's HTML, one tag a line, as the build writes it.
-private fun head_text(head: Head) -> String {
+fun head_text(head: Head) -> String {
     fun shown(found: String, each: Pair<String, String>) -> String {
         if each.second == "" {
             "{found} {each.first}"

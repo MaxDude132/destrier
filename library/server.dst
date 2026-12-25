@@ -1370,6 +1370,30 @@ fun typed_response(status: Int, media_type: String, body: Body) -> Response {
     Response.of(status, reason_for(status), Map("content-type" -> media_type), body)
 }
 
+// A page of widgets, as `ui`'s `PlainPage` is.
+type HtmlPage = {
+    status: Int?
+    headers: Map<String, String>
+    fun html() -> String
+}
+
+// The answer holding a `PlainPage`, for a handler that answers a page or
+// something else (`redirect(...)`): the page's own status, or `status`. A
+// handler that always answers a page returns the `PlainPage`.
+fun page_response(page: HtmlPage, status: Int = 200) -> Response {
+    answer = typed_response(page.status ?? status, "text/html; charset=utf-8", page.html())
+    fun headed(found: Map<String, String>, header: Pair<String, String>) -> Map<String, String> {
+        found.with(header.first.lowercase(), header.second)
+    }
+    answer.with(headers = page.headers.entries().fold(answer.headers, headed))
+}
+
+// Sends the browser to another address: after a form was sent (303, so that
+// loading the page again does not send it twice), or for good with 308.
+fun redirect(to: String, status: Int = 303) -> Response {
+    Response.of(status, reason_for(status), Map("location" -> to), "")
+}
+
 // A streamed answer: each text the generator gives is sent as it comes.
 // For `app.test`, the texts are joined into one body.
 fun stream(

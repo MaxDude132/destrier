@@ -78,7 +78,7 @@ from graphics import App as Window,
     KeyPress,
     Dropped
 from browser import Html, Attribute, Handler, Page, PageRoute, PageTest, Location, Head, HeadTag
-from browser import Step, Command, Fetched, FormProblem, PickedFile, url_for, html_text
+from browser import Step, Command, Fetched, FormProblem, PickedFile, url_for, html_text, head_text
 from browser import on_drop as drop_attribute
 from browser import SocketEvent, open_socket, send_socket, close_socket
 from browser import fetch,
@@ -151,6 +151,8 @@ enum Ui<M> {
         look: Look<M>
         item: MenuEntry? = none
         expanded: Bool? = none
+        // Sends the `form` it is in.
+        submit: Bool = false
     }
     // A link to another page, of the app or elsewhere; it looks like a
     // button when `button` is true.
@@ -190,6 +192,8 @@ enum Ui<M> {
         toggled: List<Toggle<M>>
         switch: Bool
         look: Look<M>
+        // What a `form` sends for it when ticked ("": "on").
+        value: String = ""
     }
     // One of several options (their values and the text shown for each),
     // `selected` the value chosen: round buttons, or a drop-down list when
@@ -321,6 +325,8 @@ enum Role {
     // Code shown as written, and a quotation.
     Code
     Quote
+    // What a page without a program sends to its server (see `form`).
+    Form { action: String, method: String }
 }
 
 // A piece of `rich_text`: its text and how it looks; `link` makes it a
@@ -357,6 +363,8 @@ class Look<M> {
     hidden: Bool = false
     label: String = ""
     clicked: List<Tap<M>> = []
+    // What an input is called in what its `form` sends.
+    name: String = ""
 }
 
 // A message a click sends.
@@ -389,6 +397,10 @@ enum FieldKind {
     Search
     Url
     Phone
+    // In a `form` only: files to choose (`placeholder` says of which types),
+    // and a value sent as it is, not shown.
+    File
+    Hidden
 }
 
 // An item of a menu: its text, the key that chooses it with Control (or
@@ -1413,7 +1425,7 @@ fun disclosure<M>(
 // the block is its content instead (an icon and a word). With `to`, it is a
 // link that looks like a button: it opens a page of the app or an address
 // elsewhere, as `link` does (in a new tab with `new_tab`), and sends nothing.
-// An email can show that one.
+// An email can show that one. With `submit`, it sends the `form` it is in.
 fun button<M>(
     value: String = "",
     on_click: M? = none,
@@ -1428,6 +1440,7 @@ fun button<M>(
     to: String? = none,
     items: List<Ui<M>> = [],
     new_tab: Bool = false,
+    submit: Bool = false,
 ) -> Ui<M> {
     plain: Ui<M> = Ui.Words(value, Role.Plain, Look())
     content = if items.is_empty() { [plain] } else { items }
@@ -1437,6 +1450,7 @@ fun button<M>(
         content,
         enabled,
         Look(style.merge(given), id, tooltip, hidden, label, clicked),
+        submit = submit,
     )
     match to {
         none => pressed
@@ -1470,12 +1484,154 @@ fun link<M>(
     Ui.Link(to, content, Look(style, id, tooltip, hidden, label), false, new_tab)
 }
 
+// ----- Pages without a program ------------------------------------------------
+//
+//     @app.get("/gifts/{id}")
+//     fun gift(id: Int) -> PlainPage {
+//         PlainPage(column {
+//             heading("A teapot")
+//             form("/gifts/{id}/take") {
+//                 text_field("", name = "note", label = "A word to the giver")
+//                 button("I'll bring it", submit = true)
+//             }
+//         })
+//     }
+
+// A page a server's handler answers with: its widgets as plain HTML, with no
+// program, so that it is whole when it arrives and works without scripts.
+// Whatever a text holds shows as text. Its forms are sent to the server
+// (`form`), its links followed; no message is ever sent, so what needs one
+// (a dialog closed, a `drawing`) shows and does nothing more.
+class PlainPage {
+    view: Ui<()>
+    // The page's title: its first heading unless set here or in `head`.
+    title: String = ""
+    // The status it is answered with, for one shown again with what is wrong
+    // (422) or for nothing found (404); the route's own when none.
+    status: Int? = none
+    theme: Theme = Theme()
+    // Used when the system is set to dark mode.
+    dark_theme: Theme? = none
+    // The language and tags of its head: an icon, a style sheet for the
+    // fonts (those in `theme.fonts` are not sent), a description.
+    head: Head = Head()
+    // More headers of the answer.
+    headers: Map<String, String> = Map()
+
+    // The whole page.
+    fun html() -> String {
+        title = if self.title != "" {
+            self.title
+        } else if self.head.title != "" {
+            self.head.title
+        } else {
+            first_heading(self.view) ?? ""
+        }
+        root = web_root(self.view, self.theme, self.dark_theme)
+        page_text(self.head.with(title = title), html_text(root))
+    }
+}
+
+// The page for a handler that answers its widgets alone.
+fun plain_page<M>(view: Ui<M>) -> String {
+    title = first_heading(view) ?? ""
+    page_text(Head(title = title), html_text(web_root(view, Theme(), none)))
+}
+
+private fun page_text(head: Head, body: String) -> String {
+    language: Html<()> = Html.Element("html", [Attribute.Property("lang", head.language)], [])
+    opened = html_text(language).replace("</html>", "")
+    "<!doctype html>\n{opened}\n<head>\n<meta charset=\"utf-8\">\n" +
+        "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n" +
+        "{head_text(head)}</head>\n<body>\n{body}\n</body>\n</html>\n"
+}
+
+private fun first_heading<M>(ui: Ui<M>) -> String? {
+    match ui {
+        Ui.Words { text, role: Role.Heading, .. } => text
+        Ui.Layout { items, .. } => {
+            fun found(before: String?, each: Ui<M>) -> String? {
+                before ?? first_heading(each)
+            }
+            none_yet: String? = none
+            items.fold(none_yet, found)
+        }
+        _ => none
+    }
+}
+
+// Inputs a page without a program sends to its server, at `action`, when a
+// `button(..., submit = true)` in it is pressed: each under its `name`, as a
+// handler's `Form<T>` reads them. With `method = "get"` they go in the
+// address instead, for a search. It lays out what it holds as a column does.
+fun form<M>(
+    action: String,
+    method: String = "post",
+    gap: Int? = none,
+    padding: Int? = none,
+    fill_width: Bool? = none,
+    style: Style = Style(),
+    id: String = "",
+    hidden: Bool = false,
+    items: List<Ui<M>> = [],
+) -> Ui<M> {
+    given = Style(gap = gap, padding = padding, fill_width = fill_width)
+    Ui.Layout(
+        Kind.Column,
+        Role.Form(action, method.lowercase()),
+        Look(given.merge(style), id, "", hidden),
+        items,
+    )
+}
+
+// Files to choose in a `form`, for a handler's `Upload` or `Image`: one, or
+// several with `multiple`. `accept` is what may be chosen ("image/*",
+// ".pdf"); the server checks what comes.
+fun file_field<M>(
+    name: String,
+    label: String = "",
+    accept: String = "",
+    multiple: Bool = false,
+    enabled: Bool = true,
+    error: String = "",
+    style: Style = Style(),
+    id: String = "",
+    tooltip: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    no_edit: List<Edit<M>> = []
+    no_tap: List<Tap<M>> = []
+    Ui.Field(
+        "",
+        FieldKind.File,
+        accept,
+        1,
+        label,
+        error,
+        enabled,
+        no_edit,
+        no_tap,
+        Look(style, id, tooltip, hidden, name = name),
+        if multiple { 0 } else { 1 },
+    )
+}
+
+// A value a `form` sends besides what is typed in it. It is not shown, but
+// anyone can read and change it: the server checks it like the others.
+fun hidden_field<M>(name: String, value: String) -> Ui<M> {
+    no_edit: List<Edit<M>> = []
+    no_tap: List<Tap<M>> = []
+    look: Look<M> = Look(hidden = true, name = name)
+    Ui.Field(value, FieldKind.Hidden, "", 1, "", "", true, no_edit, no_tap, look)
+}
+
 // ----- Inputs -------------------------------------------------------------------
 //
 // Inputs are controlled, as everything else is: `value` comes from the
 // state, and `on_change` sends the text, ticked state, option or number the
 // person gave, for `update` to keep. Without `on_change`, an input shows
-// its value and cannot be changed.
+// its value and cannot be changed, unless it has a `name`: in a `form`, it is
+// then changed freely and sent under that name.
 
 // A box to type a line of text in. `on_submit` is sent when Enter is
 // pressed in it; `error` shows under it, in the theme's error color.
@@ -1496,6 +1652,7 @@ fun text_field<M>(
     id: String = "",
     tooltip: String = "",
     hidden: Bool = false,
+    name: String = "",
 ) -> Ui<M> {
     // The most characters that can be typed in it.
 
@@ -1512,7 +1669,7 @@ fun text_field<M>(
         enabled,
         changed,
         submitted,
-        Look(style.merge(given), id, tooltip, hidden),
+        Look(style.merge(given), id, tooltip, hidden, name = name),
         max_length ?? 0,
     )
 }
@@ -1534,6 +1691,7 @@ fun text_area<M>(
     id: String = "",
     tooltip: String = "",
     hidden: Bool = false,
+    name: String = "",
 ) -> Ui<M> {
     given = Style(width = width, fill_width = fill_width, grow = grow)
     changed = if enabled { edits(on_change) } else { [] }
@@ -1548,7 +1706,7 @@ fun text_area<M>(
         enabled,
         changed,
         none_sent,
-        Look(style.merge(given), id, tooltip, hidden),
+        Look(style.merge(given), id, tooltip, hidden, name = name),
         max_length ?? 0,
     )
 }
@@ -1563,13 +1721,23 @@ fun checkbox<M>(
     id: String = "",
     tooltip: String = "",
     hidden: Bool = false,
+    name: String = "",
+    value: String = "",
 ) -> Ui<M> {
     toggled: List<Toggle<M>> = if enabled {
         on_change? { [Toggle(on_change)] } else { [] }
     } else {
         []
     }
-    Ui.Check(checked, label, enabled, toggled, false, Look(style, id, tooltip, hidden))
+    Ui.Check(
+        checked,
+        label,
+        enabled,
+        toggled,
+        false,
+        Look(style, id, tooltip, hidden, name = name),
+        value,
+    )
 }
 
 // How `choice` shows its options: round buttons one under the other, or a
@@ -1612,6 +1780,7 @@ fun choice<M>(
     chosen_style: Style = Style(),
     style_of: ((String) -> Style)? = none,
     label_style: Style = Style(),
+    name: String = "",
 ) -> Ui<M> {
     fun named(option: String) -> Pair<String, String> {
         option -> names.get(option) ?? option
@@ -1628,7 +1797,7 @@ fun choice<M>(
         changed,
         false,
         Faces(look == ChoiceLook.Buttons, options.map(styled_option), chosen_style, label_style),
-        Look(style, id, tooltip, hidden),
+        Look(style, id, tooltip, hidden, name = name),
     )
 }
 
@@ -1648,6 +1817,7 @@ fun slider<M>(
     id: String = "",
     tooltip: String = "",
     hidden: Bool = false,
+    name: String = "",
 ) -> Ui<M> {
     moved: List<Slide<M>> = if enabled {
         on_change? { [Slide(on_change)] } else { [] }
@@ -1663,7 +1833,7 @@ fun slider<M>(
         label,
         enabled,
         moved,
-        Look(style.merge(given), id, tooltip, hidden),
+        Look(style.merge(given), id, tooltip, hidden, name = name),
     )
 }
 
@@ -1678,13 +1848,14 @@ fun switch<M>(
     id: String = "",
     tooltip: String = "",
     hidden: Bool = false,
+    name: String = "",
 ) -> Ui<M> {
     toggled: List<Toggle<M>> = if enabled {
         on_change? { [Toggle(on_change)] } else { [] }
     } else {
         []
     }
-    Ui.Check(on, label, enabled, toggled, true, Look(style, id, tooltip, hidden))
+    Ui.Check(on, label, enabled, toggled, true, Look(style, id, tooltip, hidden, name = name))
 }
 
 // One of `options` in a drop-down list, `selected` the one chosen; `names`
@@ -1703,6 +1874,7 @@ fun select<M>(
     id: String = "",
     tooltip: String = "",
     hidden: Bool = false,
+    name: String = "",
 ) -> Ui<M> {
     fun named(option: String) -> Pair<String, String> {
         option -> names.get(option) ?? option
@@ -1717,7 +1889,7 @@ fun select<M>(
         changed,
         true,
         Faces(),
-        Look(style.merge(given), id, tooltip, hidden),
+        Look(style.merge(given), id, tooltip, hidden, name = name),
     )
 }
 
@@ -1740,6 +1912,7 @@ fun date_field<M>(
     id: String = "",
     tooltip: String = "",
     hidden: Bool = false,
+    name: String = "",
 ) -> Ui<M> {
     changed: List<Edit<M>> = if enabled {
         on_change? {
@@ -1762,7 +1935,7 @@ fun date_field<M>(
         error,
         enabled,
         changed,
-        Look(style.merge(given), id, tooltip, hidden),
+        Look(style.merge(given), id, tooltip, hidden, name = name),
     )
 }
 
@@ -3543,6 +3716,8 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
                 FieldKind.Search => " search"
                 FieldKind.Url => " url"
                 FieldKind.Phone => " phone"
+                FieldKind.File => " file"
+                FieldKind.Hidden => " hidden"
             }
             titled = if label != "" { " \"{label}\"" } else { "" }
             off = if enabled { "" } else { " (off)" }
@@ -3639,6 +3814,7 @@ private fun role_name(role: Role) -> String {
         Role.Cell => "cell"
         Role.Code => "code"
         Role.Quote => "quote"
+        Role.Form { action, method } => "form {method} {action}"
     }
 }
 
@@ -3842,6 +4018,19 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                     table_rows(all(items), look.style.columns ?? 1),
                 )
                 Role.Quote => element("blockquote", "quote", look, [], all(items))
+                Role.Form { action, method } => element(
+                    "form",
+                    kind_name,
+                    look,
+                    [
+                        Attribute.Property("action", safe_address(action)),
+                        Attribute.Property("method", method),
+                        if items.any(sends_files) {
+                            Attribute.Property("enctype", "multipart/form-data")
+                        },
+                    ],
+                    all(items),
+                )
                 _ => element(
                     role_tag(role, "div"),
                     kind_name,
@@ -3873,12 +4062,12 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                 if fitted != "" { ["&\{{fitted}}"] } else { [] },
             )
         }
-        Ui.Press { items, enabled, look, item, expanded } => element(
+        Ui.Press { items, enabled, look, item, expanded, submit } => element(
             "button",
             "button",
             look,
             [
-                Attribute.Property("type", "button"),
+                Attribute.Property("type", if submit { "submit" } else { "button" }),
                 Attribute.Flag("disabled", !enabled),
                 expanded? { Attribute.Property("aria-expanded", "{expanded}") },
             ] +
@@ -3889,7 +4078,7 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             "a",
             if button { "button" } else { "link" },
             look,
-            [Attribute.Property("href", to)] +
+            [Attribute.Property("href", safe_address(to))] +
                 (if new_tab {
                     // (The page opened is given no way back to this one.)
                     [Attribute.Property("target", "_blank"), Attribute.Property("rel", "noopener")]
@@ -3927,6 +4116,28 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                 FieldKind.Search => "search"
                 FieldKind.Url => "url"
                 FieldKind.Phone => "tel"
+                FieldKind.File => "file"
+                FieldKind.Hidden => "hidden"
+            }
+            called: List<Attribute<M>> = field_name(look)
+            if kind == FieldKind.Hidden {
+                own: List<Attribute<M>> = [
+                    Attribute.Property("type", kind_name),
+                    Attribute.Property("value", value),
+                ]
+                return Lowered(Html.Element("input", own + called, []), [])
+            }
+            if kind == FieldKind.File {
+                own: List<Attribute<M>> = [
+                    Attribute.Property("type", kind_name),
+                    Attribute.Property("class", "ui-input"),
+                    if placeholder != "" { Attribute.Property("accept", placeholder) },
+                    Attribute.Flag("multiple", limit != 1),
+                    Attribute.Flag("disabled", !enabled),
+                    if error != "" { Attribute.Property("aria-invalid", "true") },
+                ]
+                files: Html<M> = Html.Element("input", own + called, [])
+                return element("label", "field", look, [], field_parts(label, files, error))
             }
             shared: List<Attribute<M>> = [
                 Attribute.Property("class", "ui-input"),
@@ -3934,9 +4145,10 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                 if placeholder != "" { Attribute.Property("placeholder", placeholder) },
                 if limit > 0 { Attribute.Property("maxlength", "{limit}") },
                 Attribute.Flag("disabled", !enabled),
-                Attribute.Flag("readonly", enabled && changed.is_empty()),
+                Attribute.Flag("readonly", enabled && changed.is_empty() && look.name == ""),
                 if error != "" { Attribute.Property("aria-invalid", "true") },
             ] +
+                called +
                 changed.map(typed)
             box: Html<M> = if lines > 1 {
                 text: Html<M> = Html.Text(value)
@@ -3950,7 +4162,7 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             }
             element("label", "field", look, [], field_parts(label, box, error))
         }
-        Ui.Check { checked, label, enabled, toggled, switch, look } => {
+        Ui.Check { checked, label, enabled, toggled, switch, look, value } => {
             fun ticked(toggle: Toggle<M>) -> Attribute<M> {
                 Attribute.Event("change", Handler.Checked(toggle.make))
             }
@@ -3965,8 +4177,13 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                     shape +
                     [
                         Attribute.Flag("checked", checked),
-                        Attribute.Flag("disabled", !enabled || toggled.is_empty()),
+                        Attribute.Flag(
+                            "disabled",
+                            !enabled || toggled.is_empty() && look.name == "",
+                        ),
+                        if value != "" { Attribute.Property("value", value) },
                     ] +
+                    field_name(look) +
                     toggled.map(ticked),
                 [],
             )
@@ -3975,7 +4192,9 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             element("label", "check", look, [], [Lowered(box, []), Lowered(text, [])])
         }
         Ui.Choice { selected, options, label, enabled, changed, popup, faces, look } => {
-            group = if look.id != "" {
+            group = if look.name != "" {
+                look.name
+            } else if look.id != "" {
                 look.id
             } else {
                 "c" + digest(options.map(first_of).join("\n"))
@@ -3999,8 +4218,12 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                     "select",
                     [
                         Attribute.Property("class", "ui-input"),
-                        Attribute.Flag("disabled", !enabled || changed.is_empty()),
+                        Attribute.Flag(
+                            "disabled",
+                            !enabled || changed.is_empty() && look.name == "",
+                        ),
                     ] +
+                        field_name(look) +
                         changed.map(picked),
                     options.map(listed_option),
                 )
@@ -4016,7 +4239,10 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                         Attribute.Property("name", group),
                         Attribute.Property("value", each.first),
                         Attribute.Flag("checked", each.first == selected),
-                        Attribute.Flag("disabled", !enabled || changed.is_empty()),
+                        Attribute.Flag(
+                            "disabled",
+                            !enabled || changed.is_empty() && look.name == "",
+                        ),
                     ] +
                         changed.map(picked),
                     [],
@@ -4070,8 +4296,9 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                     Attribute.Property("max", "{maximum}"),
                     Attribute.Property("step", "{step}"),
                     Attribute.Property("value", "{value}"),
-                    Attribute.Flag("disabled", !enabled || moved.is_empty()),
+                    Attribute.Flag("disabled", !enabled || moved.is_empty() && look.name == ""),
                 ] +
+                    field_name(look) +
                     moved.map(slid),
                 [],
             )
@@ -4090,9 +4317,10 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                     if first != "" { Attribute.Property("min", first) },
                     if last != "" { Attribute.Property("max", last) },
                     Attribute.Flag("disabled", !enabled),
-                    Attribute.Flag("readonly", enabled && changed.is_empty()),
+                    Attribute.Flag("readonly", enabled && changed.is_empty() && look.name == ""),
                     if error != "" { Attribute.Property("aria-invalid", "true") },
                 ] +
+                    field_name(look) +
                     changed.map(picked),
                 [],
             )
@@ -4438,12 +4666,13 @@ private fun relooked<M>(ui: Ui<M>, look: Look<M>) -> Ui<M> {
             look,
             fitting,
         )
-        Ui.Press { items, enabled, item, expanded, .. } => Ui.Press(
+        Ui.Press { items, enabled, item, expanded, submit, .. } => Ui.Press(
             items,
             enabled,
             look,
             item,
             expanded,
+            submit,
         )
         Ui.Link { to, items, button, new_tab, .. } => Ui.Link(to, items, look, button, new_tab)
         Ui.Rule => Ui.Rule(look)
@@ -4473,13 +4702,14 @@ private fun relooked<M>(ui: Ui<M>, look: Look<M>) -> Ui<M> {
             look,
             limit,
         )
-        Ui.Check { checked, label, enabled, toggled, switch, .. } => Ui.Check(
+        Ui.Check { checked, label, enabled, toggled, switch, value, .. } => Ui.Check(
             checked,
             label,
             enabled,
             toggled,
             switch,
             look,
+            value,
         )
         Ui.Choice { selected, options, label, enabled, changed, popup, faces, .. } => Ui.Choice(
             selected,
@@ -4568,7 +4798,10 @@ private fun span_html<M>(span: Span) -> Lowered<M> {
     linked = if span.link != "" {
         Html.Element(
             "a",
-            [Attribute.Property("class", "ui-link"), Attribute.Property("href", span.link)],
+            [
+                Attribute.Property("class", "ui-link"),
+                Attribute.Property("href", safe_address(span.link)),
+            ],
             [struck],
         )
     } else {
@@ -4667,6 +4900,37 @@ private fun role_tag(role: Role, plain: String) -> String {
         Role.Cell => "td"
         Role.Code => "pre"
         Role.Quote => "blockquote"
+        Role.Form => "form"
+    }
+}
+
+// The name of an input in what its `form` sends.
+private fun field_name<M>(look: Look<M>) -> List<Attribute<M>> {
+    [if look.name != "" { Attribute.Property("name", look.name) }]
+}
+
+// Whether a file can be chosen in a widget: its form is then sent in parts.
+private fun sends_files<M>(ui: Ui<M>) -> Bool {
+    match ui {
+        Ui.Field { kind, .. } => kind == FieldKind.File
+        _ => children_of(ui).any(sends_files)
+    }
+}
+
+// Where a link goes, unless following it would run a script in the page
+// ("javascript:..."): an address may come from a visitor.
+private fun safe_address(to: String) -> String {
+    fun shown(character: String) -> Bool {
+        character > " "
+    }
+    // (Browsers pass over spaces and line ends in a scheme.)
+    plain = to.slice(0, 200).characters().filter(shown).join("").lowercase()
+    if plain.starts_with("javascript:") ||
+        plain.starts_with("vbscript:") ||
+        plain.starts_with("data:") {
+        "#"
+    } else {
+        to
     }
 }
 

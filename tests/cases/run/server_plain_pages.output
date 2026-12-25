@@ -1,0 +1,64 @@
+200 ["cache-control" -> "private, no-store", "content-type" -> "text/html; charset=utf-8"]
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A new gift</title>
+</head>
+<body>
+<div class="ui-root"></style><div class="ui-column"><h1 class="ui-h1">A new gift</h1><form class="ui-column" action="/gifts" method="post"><label class="ui-field"><span class="ui-field-label">Name</span><input type="text" class="ui-input" value="" name="name"></label><label class="ui-field"><span class="ui-field-label">Price</span><input type="text" class="ui-input" value="" name="price"></label><label class="ui-check"><input type="checkbox" class="ui-box" name="secret"><span>A secret</span></label><button class="ui-button" type="submit"><span class="ui-text">Add</span></button></form></div></div>
+</body>
+</html>
+
+
+422 ["cache-control" -> "private, no-store", "content-type" -> "text/html; charset=utf-8"]
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A new gift</title>
+</head>
+<body>
+<div class="ui-root"></style><div class="ui-column"><h1 class="ui-h1">A new gift</h1><form class="ui-column" action="/gifts" method="post"><label class="ui-field"><span class="ui-field-label">Name</span><input type="text" class="ui-input" value="&lt;script&gt;alert(1)&lt;/script&gt;" name="name"></label><label class="ui-field"><span class="ui-field-label">Price</span><input type="text" class="ui-input" value="cheap" aria-invalid="true" name="price"><span class="ui-field-error" role="alert">expected a whole number, found text</span></label><label class="ui-check"><input type="checkbox" class="ui-box" name="secret"><span>A secret</span></label><button class="ui-button" type="submit"><span class="ui-text">Add</span></button></form></div></div>
+</body>
+</html>
+
+
+303 ["location" -> "/gifts/3"]
+
+
+
+200 ["content-type" -> "text/html; charset=utf-8"]
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>&lt;b&gt;Tea &amp; cups</title>
+</head>
+<body>
+<div class="ui-root"></style><div class="ui-column"><h1 class="ui-h1">&lt;b&gt;Tea &amp; cups</h1><span class="ui-text">&lt;b&gt;Tea &amp; cups</span><a class="ui-link" href="#"><span class="ui-text">The shop</span></a></div></div>
+</body>
+</html>
+
+
+404 ["content-type" -> "text/html; charset=utf-8"]
+
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lost &amp; found</title>
+</head>
+<body>
+<div class="ui-root"></style><span class="ui-text">Nothing here</span></div>
+</body>
+</html>
+
+

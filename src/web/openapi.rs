@@ -141,6 +141,9 @@ pub fn document(
         let content = match success_text.as_str() {
             "()" | "http.Response" => None,
             _ if signs => None,
+            page if page == "ui.PlainPage" || page.starts_with("ui.Ui<") => Some(json!({
+                "text/html": { "schema": { "type": "string" } }
+            })),
             "String" | "Generator<String>" => Some(json!({
                 placed.media_type.clone().unwrap_or_else(|| "text/plain".to_string()): { "schema": { "type": "string" } }
             })),

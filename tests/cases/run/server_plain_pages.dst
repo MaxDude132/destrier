@@ -1,0 +1,85 @@
+// Handlers that answer `ui` widgets: whole pages of HTML, with no program
+// (issue #479), whose forms come back to the server (issue #480).
+from http import Request, Response
+from server import Form, FormProblems, Server, page_response, redirect
+from ui import PlainPage, Ui, button, checkbox, column, form, heading, link, text, text_field
+
+class Gift {
+    name: String
+    price: Int
+    tags: List<String> = []
+    secret: Bool = false
+}
+
+app = Server()
+
+fun gift_form(problems: FormProblems) -> PlainPage {
+    PlainPage(
+        column {
+            heading("A new gift")
+            form("/gifts") {
+                text_field(
+                    problems.value("name"),
+                    name = "name",
+                    label = "Name",
+                    error = problems.message("name"),
+                )
+                text_field(
+                    problems.value("price"),
+                    name = "price",
+                    label = "Price",
+                    error = problems.message("price"),
+                )
+                checkbox(false, name = "secret", label = "A secret")
+                button("Add", submit = true)
+            }
+        },
+        headers = Map("cache-control" -> "private, no-store"),
+    )
+}
+
+@app.get("/gifts/new")
+fun new_gift() -> PlainPage {
+    gift_form(FormProblems([], Map()))
+}
+
+@app.post("/gifts")
+fun add_gift(given: Form<Gift> ! FormProblems) -> Response {
+    match given {
+        Failure(problems) => page_response(gift_form(problems), status = 422)
+        gift => redirect("/gifts/{gift.price}")
+    }
+}
+
+// What a visitor typed shows as text, and its links run nothing.
+@app.get("/gifts/{name}")
+fun gift(name: String, site: String = "/") -> Ui<()> {
+    column {
+        heading(name)
+        text(name)
+        link("The shop", to = site)
+    }
+}
+
+@app.get("/lost")
+fun lost() -> PlainPage {
+    PlainPage(text("Nothing here"), title = "Lost & found", status = 404)
+}
+
+// (Without the style sheet.)
+fun show(answer: Response) {
+    written = answer.text()
+    html = written ! written : "?"
+    start = html.index_of("<style>") ?? 0
+    end = html.index_of("</style>") ?? 0
+    print("{answer.status} {answer.headers.entries()}\n")
+    print("{html.slice(0, start)}{html.slice(end, html.length())}\n")
+}
+
+show(app.test(Request.get("/gifts/new")))
+sent = Request.post("/gifts", "name=%3Cscript%3Ealert(1)%3C%2Fscript%3E&price=cheap")
+show(app.test(sent.with_header("content-type", "application/x-www-form-urlencoded")))
+fits = Request.post("/gifts", "name=Tea&price=3&secret=on")
+show(app.test(fits.with_header("content-type", "application/x-www-form-urlencoded")))
+show(app.test(Request.get("/gifts/<b>Tea & cups?site=JavaScript:alert(1)")))
+show(app.test(Request.get("/lost")))

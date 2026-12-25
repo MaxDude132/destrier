@@ -1594,6 +1594,17 @@ impl Generator {
                 format!("{}({status})", self.server("empty_response"))
             }
             "http.Response" => value.to_string(),
+            "ui.PlainPage" => {
+                format!("{}({value}, {status})", self.server("page_response"))
+            }
+            // Widgets alone: a page with nothing set.
+            view if view.starts_with("ui.Ui<") => {
+                let page = self.name("ui.plain_page");
+                format!(
+                    "{}({status}, \"text/html; charset=utf-8\", {page}({value}))",
+                    self.server("typed_response")
+                )
+            }
             "server.SignOut" => format!("{}({value})", self.server("sign_out_response")),
             sign_in if sign_in.starts_with("server.SignIn<") => {
                 let to_json = self.name("json.to_json");
