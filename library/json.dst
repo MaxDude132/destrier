@@ -392,6 +392,16 @@ private fun read_int(value: Json) -> Int ! JsonError {
     value.as_int() ?? fail mismatch(value, "a whole number")
 }
 
+// The key of a map with `Int` keys: only the text the number is written as,
+// so that two keys of the object never become one of the map.
+private fun read_int_key(key: String) -> Int ! JsonError {
+    number = key.to_int() ?? fail mismatch(Json.Text(key), "a whole number as the key")
+    if number.to_string() != key {
+        fail mismatch(Json.Text(key), "a whole number as the key")
+    }
+    number
+}
+
 private fun read_float(value: Json) -> Float ! JsonError {
     value.as_number() ?? fail mismatch(value, "a number")
 }

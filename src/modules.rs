@@ -136,6 +136,8 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 36] = [
             "sound_ready",
             "sound_record",
             "sound_encode",
+            "sound_encode_wav",
+            "sound_shape",
         ],
         true,
     ),

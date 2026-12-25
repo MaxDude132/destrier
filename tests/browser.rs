@@ -5554,3 +5554,56 @@ App(1, view, update).start()
     );
     let _ = std::fs::remove_dir_all(&work);
 }
+
+#[test]
+fn floats_have_the_same_digits_in_a_page_and_in_a_program() {
+    // Issue #465: each system's own sine and exponential differed in the
+    // last digit.
+    if !tools() {
+        return;
+    }
+    let work = work("digits");
+    let lines = r#"fun line(index: Int) -> String {
+    x = index.to_float() * 0.37
+    y = index.to_float() / 3000.0
+    first = "{x.sine()} {x.cosine()} {x.tangent()} {(0.0 - x / 1000.0).exponential()}"
+    second = "{2.0.power(x / 100.0)} {(x + 1.0).log()} {(x + 1.0).log10()} {y.arc_sine()}"
+    third = "{y.arc_cosine()} {x.arc_tangent()} {Float.arc_tangent2(y, x)} {(x * 1.0e9).sine()}"
+    "{first} {second} {third}"
+}
+
+fun digits() -> String {
+    fun add(sum: Int, byte: Int) -> Int { (sum * 31 + byte) % 1000000007 }
+    lines = (0..3000).to_list().map(line).join("\n")
+    "sum {lines.to_bytes().to_list().fold(7, add)}"
+}
+"#;
+    std::fs::write(work.join("digits.dst"), lines).unwrap();
+    std::fs::write(
+        work.join("program.dst"),
+        "from digits import digits\n\nprint(digits())\n",
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("shown.dst"),
+        r#"from digits import digits
+from ui import App, Step, Ui, text
+
+fun view(state: String) -> Ui<Int> { text(state) }
+
+fun update(state: String, message: Int) -> Step<String, Int> { Step(state) }
+
+App(digits(), view, update).start()
+"#,
+    )
+    .unwrap();
+    let ran = dst(&work, &["run", "program.dst"]);
+    let program = String::from_utf8_lossy(&ran.stdout).trim().to_string();
+    assert!(
+        program.starts_with("sum "),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let shown = page(&work, "shown.dst", "[]");
+    assert!(shown[0].contains(&program), "{program}: {}", shown[0]);
+}

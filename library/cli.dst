@@ -25,7 +25,8 @@
 // `option("C", heading = "Details")` starts a group of the help. The type
 // says what the option takes: text, an `Int`, a `Float`, an enum without
 // fields by a variant's name, a `Bool` (`--verbose`, `--no-verbose`), a list
-// of them for an option given several times. A field with a default value,
+// of them for an option given several times, a class for a group of options
+// of its own (`details: Details` gives those of `Details`). A field with a default value,
 // an optional one, a `Bool` or a list may be left out. A field
 // `arguments: List<String>` takes the arguments that are not options. The
 // comment lines above a field describe it in the help that `--help` and `-h`
@@ -74,6 +75,11 @@ class ArgumentOption {
     short: String
     // The heading of the help this option starts, "" when it follows on.
     heading: String
+    // The fields that lead to the class it is a field of: `["details"]` for
+    // one of `details: Details`.
+    groups: List<String>
+    // The fields whose options it may be given with, `none` for all.
+    only_with: List<String>?
 
     fun long() -> String {
         "--{self.field.replace("_", "-")}"
@@ -85,9 +91,11 @@ class ArgumentOption {
 }
 
 // The options of a class from what the compiler writes of each field:
-// `field:kind:flags:variants:short` (flags: `m` for a list, `o` when it may be
-// left out; `short` is the letter the field chose, `-` for none, empty when
-// it did not say), its default, its comment and the heading it starts.
+// `field:kind:variants:short:groups:flags:only` (`short` is the letter the
+// field chose, `-` for none, empty when it did not say; `groups` the fields
+// that lead to its class, with dots between them; flags: `m` for a list, `o`
+// when it may be left out; `only` is empty, or `+` and the fields it may be
+// given with), its default, its comment and the heading it starts.
 fun argument_options(
     kinds: List<String>,
     presets: List<String>,
@@ -98,15 +106,17 @@ fun argument_options(
         kind.split(":").first() ?? ""
     }
     fun chosen_by(kind: String) -> String {
-        kind.split(":").get(4) ?? ""
+        kind.split(":").get(3) ?? ""
     }
     fields = kinds.map(field_of)
     chosen = kinds.map(chosen_by)
     fun made(each: Pair<Int, String>) -> ArgumentOption {
         parts = each.second.split(":")
         field = parts.get(0) ?? ""
-        flags = parts.get(2) ?? ""
-        variants = parts.get(3) ?? ""
+        flags = parts.get(5) ?? ""
+        variants = parts.get(2) ?? ""
+        groups = parts.get(4) ?? ""
+        only = parts.get(6) ?? ""
         letter = field.slice(0, 1)
         // An earlier field that takes its first letter, the same as this one.
         fun taken(other: Pair<Int, String>) -> Bool {
@@ -125,20 +135,33 @@ fun argument_options(
         } else {
             letter
         }
-        no_variants: List<String> = []
+        nothing: List<String> = []
+        only_with: List<String>? = if only.is_empty() {
+            none
+        } else if only == "+" {
+            nothing
+        } else {
+            only.slice(1, only.length()).split(",")
+        }
         ArgumentOption(
             field,
             parts.get(1) ?? "string",
             flags.contains("m"),
             flags.contains("o"),
-            if variants.is_empty() { no_variants } else { variants.split("|") },
+            if variants.is_empty() { nothing } else { variants.split("|") },
             presets.get(each.first) ?? "",
             about.get(each.first) ?? "",
             short,
             headings.get(each.first) ?? "",
+            if groups.is_empty() { nothing } else { groups.split(".") },
+            only_with,
         )
     }
     kinds.with_index().map(made)
+}
+
+private fun is_option(option: ArgumentOption) -> Bool {
+    !option.positional()
 }
 
 private fun shown_variant(variant: String) -> String {
@@ -323,6 +346,44 @@ fun arguments_json(
             fail wrong("unexpected argument `{extra}`")
         }
     }
+    // An option given with one it does not go with.
+    fun was_given(option: ArgumentOption) -> Bool {
+        fun for_it(each: Pair<String, String>) -> Bool {
+            each.first == option.field
+        }
+        if option.positional() { !reading.rest.is_empty() } else { reading.given.any(for_it) }
+    }
+    given = options.filter(was_given)
+    for option in given {
+        allowed = option.only_with
+        allowed? {
+            fun refused(other: ArgumentOption) -> Bool {
+                other.field != option.field && !allowed.contains(other.field)
+            }
+            other = given.find(refused)
+            other? {
+                fun is_allowed(each: ArgumentOption) -> Bool {
+                    allowed.contains(each.field)
+                }
+                fun shown(each: ArgumentOption) -> String {
+                    "`{each.long()}`"
+                }
+                it = if other.positional() {
+                    "`{reading.rest.first() ?? ""}`"
+                } else {
+                    "`{other.long()}`"
+                }
+                names = options.filter(is_allowed).filter(is_option).map(shown).join(", ")
+                fail wrong(
+                    if names.is_empty() {
+                        "{it} does not go with `{option.long()}`, which takes no other option"
+                    } else {
+                        "{it} does not go with `{option.long()}`, which only takes {names}"
+                    },
+                )
+            }
+        }
+    }
     fun written(option: ArgumentOption, text: String) -> String ! ArgumentError {
         if option.kind == "string" {
             return to_json(text)
@@ -396,11 +457,31 @@ fun arguments_json(
         }
         fail wrong("`{option.long()}` is required")
     }
+    entries = options.map(entry).all_or_failure()!
+    fun groups_of(option: ArgumentOption) -> List<String> {
+        option.groups
+    }
+    object_json(options.map(groups_of).zip(entries), 0)
+}
+
+// The options of one class as an object, from the fields that lead to each,
+// `depth` of them to this class, and its entry (`"tempo":90`, or nothing).
+private fun object_json(inside: List<Pair<List<String>, String>>, depth: Int) -> String {
+    fun part(each: Pair<Int, Pair<List<String>, String>>) -> String {
+        group = each.second.first.get(depth) ?? return each.second.second
+        fun of_group(other: Pair<List<String>, String>) -> Bool {
+            other.first.get(depth) == group
+        }
+        // Written once, where its first option is.
+        if inside.take(each.first).any(of_group) {
+            return ""
+        }
+        "{to_json(group)}:{object_json(inside.filter(of_group), depth + 1)}"
+    }
     fun not_empty(text: String) -> Bool {
         !text.is_empty()
     }
-    entries = options.map(entry).all_or_failure()!
-    "\{{entries.filter(not_empty).join(",")}}"
+    "\{{inside.with_index().map(part).filter(not_empty).join(",")}}"
 }
 
 // The class read from the JSON `arguments_json` made.
@@ -421,7 +502,16 @@ fun arguments_read<T>(value: T ! JsonError, options: List<ArgumentOption>) -> T 
 // `heading = "Details"` puts it and the options after it under that heading in
 // the help, up to the next one. Without a default, as in
 // `bars: Int = option(short = "n")`, the option is required.
-fun option<T>(default: T, short: String = "", heading: String = "") -> T {
+//
+// `only_with = ["output", "verbose"]` names the fields whose options may be
+// given with this one: any other given with it is a mistake, even with its
+// default value, and `[]` lets it be given only alone.
+fun option<T>(
+    default: T,
+    short: String = "",
+    heading: String = "",
+    only_with: List<String> = [],
+) -> T {
     default
 }
 

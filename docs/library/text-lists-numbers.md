@@ -465,7 +465,7 @@ A 64-bit floating point number, written `2.5`, or with an exponent: `1.5e3`, `2e
 | `minimum(other)`, `maximum(other)` | `Float` | |
 | `to_short()`, `to_short_with(digits)` | `String` | Short enough to read at a glance: `digits` significant digits (3 by default), trailing zeros dropped, and a suffix for each thousand: `1.23K`, `45.6M`, `7.1B`, then `T`, `Qa`, `Qi`, `Sx`, `Sp`, `Oc`, `No` and `Dc` (10^33); past that, `1.23e36`. Rounding that reaches the next thousand takes its suffix: 999,999 is `1M`, never `1000K` |
 
-Three functions belong to `Float` itself: `Float.pi()`, `Float.tau()` (two pi, a full turn) and `Float.arc_tangent2(y, x)`, the angle of the point (x, y) from the x axis, from -pi to pi (C's `atan2`). They give the same results natively and in a page.
+Three functions belong to `Float` itself: `Float.pi()`, `Float.tau()` (two pi, a full turn) and `Float.arc_tangent2(y, x)`, the angle of the point (x, y) from the x axis, from -pi to pi (C's `atan2`). The functions of this table (sines, powers, logarithms and the others) give the same result, to the last digit, on every system and in a page, so what a program works out from a number can be worked out again elsewhere.
 
 ```destrier
 // A point on a circle of radius 100, a quarter of a turn on, and back.

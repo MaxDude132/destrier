@@ -189,13 +189,13 @@ On the desktop the inputs are drawn by Destrier and work as text boxes do elsewh
 
 | Widget | What it is | On the web |
 | --- | --- | --- |
-| `grid(columns = 2, gap)` | Its widgets in equal columns, row after row | `div` with a CSS grid |
+| `grid(columns = 2, gap)` | Its widgets in equal columns, row after row; see [Grids that share a height](#grids-that-share-a-height) | `div` with a CSS grid |
 | `table(headers, rows)` | A table: a header cell for each header, then each row, a list of one widget a column | `table`, `thead`, `tbody`, `th`, `td` |
 | `lazy_list(items, view, row_height = 40, height)` | A long list that scrolls, `view` making each item's row; every row is `row_height` pixels tall, so only the rows in sight are built and drawn in a window, and a page skips drawing the others | `div` of rows with `content-visibility: auto` |
 | `switch(on, on_change, label)` | A switch for a setting that takes effect at once | `input type="checkbox" role="switch"` |
 | `select(selected, options, on_change, label, names)` | One of `options` in a drop-down list | `select` |
 | `menu(label, style, content, list_style, align) { menu_item(text, on_click, style) ... }` | A button opening a list of items under it; choosing one, a click elsewhere or Escape closes it. `style` is the button's, as `button`'s; `content` is a widget it shows in place of the label (an icon, a row), the label then naming it for screen readers; the list takes `list_style`, and `align` says which of its sides is at the button's (`Align.Start` the left, `Align.End` the right, for a menu at the right of the window, `Align.Center`, `Align.Stretch`) | `details` and `summary` |
-| `disclosure(title, open, on_toggle) { ... }` | A button that shows and hides the widgets of its block: they are there while `open`, and a press sends `on_toggle`. Screen readers say whether it is open. `title_style` is the button's style | a `button` with `aria-expanded`, its content under it |
+| `disclosure(title, open, on_toggle) { ... }` | A button that shows and hides the widgets of its block: they are there while `open`, and a press sends `on_toggle`. Screen readers say whether it is open. `title_style` is the button's style; `id` is the whole's, and stands for the button in `focus(id)` and in a test's `click(id)` | a `button` with `aria-expanded`, its content under it |
 | `dialog(on_close, title) { ... }` | A dialog in the middle of the window, over a dimmed page that does nothing until it closes; `on_close` is sent on Escape or a click beside it. It takes the keyboard's focus when it is shown (a field with `autofocus` in it keeps it), Tab stays in it, and the focus goes back to what opened it when it closes | a fixed `div role="dialog"` over a backdrop |
 | `toast(on_close) { ... }` | A short note at the bottom of the window; the page under it still works, and a click sends `on_close` | a fixed `div role="status"` |
 
@@ -466,16 +466,19 @@ A `Style` sets how a widget looks and takes room. Every field is optional: a sty
 | `fill_width`, `fill_height`, `grow` | Take all the room, or a share of what is left (`grow = 1` on two widgets splits it evenly) |
 | `align`, `justify`, `wrap` | Where a layout puts its widgets across it (`Align.Center`), how it spreads them along it (`Justify.SpaceBetween`), and whether a row goes on to a next line |
 | `background`, `color`, `border`, `corner`, `shadow`, `opacity` | Colors, a `Border(width, color)`, round corners, a shadow from 0 to 3 |
-| `gradient`, `texture`, `shadows`, `outline` | Colors blending into each other (`Gradient(colors, angle, stops, radial, center_x, center_y)`), an image tiled behind the content (`Texture(source, size, tile)`), several shadows, inset ones too (`Shadow(color, x, y, blur, spread, inset)`, in the place of `shadow`), and a line around the widget that takes no room (`Outline(width, color, offset)`) |
+| `gradient`, `texture`, `frame`, `shadows`, `outline` | Colors blending into each other (`Gradient(colors, angle, stops, radial, center_x, center_y)`), an image behind the content, tiled, stretched or cut to fill the widget (`Texture(source, size, tile, fit, center_x, center_y)`), a painted frame over both (`Frame(source, slice, width)`), several shadows, inset ones too (`Shadow(color, x, y, blur, spread, inset)`, in the place of `shadow`), and a line around the widget that takes no room (`Outline(width, color, offset)`) |
 | `size`, `bold`, `italic`, `underline`, `strike`, `font`, `line_height`, `text_align`, `letter_spacing`, `text_case`, `text_shadows` | Text; `letter_spacing` adds pixels after each letter, `text_case` shows it `TextCase.Upper`, `Lower`, `Capitalize` or `AsWritten`, `text_shadows` puts shadows or glows under its letters (`Shadow`s; their `spread` and `inset` are not used) and passes on to the widgets inside |
 | `sticky` | Kept in sight while the page (or the `scroll` holding it) scrolls, that many pixels under the top, as long as the widget holding it shows |
+| `scroll_color`, `contain_scroll` | The color of the bar of a `scroll`, a `lazy_list` or a `dialog`, which is thin, and see-through in the color of the area's text when not set, so that it suits a dark panel; and whether a scroll that reaches the area's end stops there instead of going on to the page around it (in a window it always does) |
 | `saturation`, `accent` | How colorful the widget and all inside it are (1.0 as they are, 0.0 grey), and the color `theme().accent` stands for inside it |
 | `hover`, `pressed`, `focused`, `disabled` | Styles laid over this one in those states |
 | `columns`, `min_column` | A grid's number of columns, or as many columns at least `min_column` pixels wide as fit |
-| `window_height` | A share of the window's height (1.0 is all of it), whatever the widget holds; on a phone, what the browser's bars leave of it |
+| `window_height`, `max_window_height` | A share of the window's height (1.0 is all of it), whatever the widget holds; on a phone, what the browser's bars leave of it. `max_window_height` is the most it takes: `0.36` lets a picture have its own height in a tall window and give way in a low one; with `max_height` too, the smaller of the two counts |
 | `short` | A style laid over this one, and over `narrow` and `wide`, in windows lower than the theme's `short` height (500): a phone held sideways |
 | `narrow`, `wide` | Styles laid over this one on screens narrower than the theme's `narrow` width (600) or at least its `wide` width (1,024) |
-| `shift_x`, `shift_y`, `scale`, `rotate` | The widget drawn moved by so many pixels, scaled (1.0 as it is) and turned by so many degrees clockwise around its middle, without changing the room it takes or moving the widgets around it |
+| `under` | Styles for the width of the widget's own place, whatever the window's: `under = [440 -> Style(columns = 4)]`; see [Styles for a widget's own width](#styles-for-a-widgets-own-width) |
+| `zoom` | The widget and all inside it larger or smaller (1.0 as they are): sizes, text, gaps and borders are multiplied, and so is the room they take; see [Fitting a dense screen](#fitting-a-dense-screen) |
+| `shift_x`, `shift_y`, `scale`, `rotate` | The widget drawn moved by so many pixels, scaled (1.0 as it is) and turned by so many degrees clockwise around its middle, without changing the room it takes or moving the widgets around it (`zoom` changes both) |
 | `transition`, `appear`, `animation` | How it changes look, the look it starts from when it shows, and a look it goes to and back, over and over; see [Animations](#animations) |
 | `order`, `hidden` | Where the widget goes among its siblings (lowest first, 0 when not set, the order written among equals), and whether it is left out, taking no room. Set in `narrow` or `wide`, they move a widget or show it only at some widths: `Style(narrow = Style(order = 1))` puts it after the others on phones, `Style(hidden = true, narrow = Style(hidden = false))` shows it only there |
 
@@ -485,7 +488,7 @@ The fields used most are also arguments of the widgets themselves (`column(gap =
 from ui import Style, Border, Color, theme
 
 fun card() -> Style {
-    Style(padding = 16, background = theme().surface, border = Border(1, theme().outline), corner = 8, shadow = 1)
+    Style(padding = 16, background = theme().card, border = Border(1, theme().outline), corner = 8, shadow = 1)
 }
 
 hovered = card().merge(Style(hover = Style(shadow = 2), narrow = Style(padding = 8)))
@@ -499,6 +502,87 @@ print(card().with(padding = 4).padding ?? 0)
 ```
 
 Fields apply in one fixed order (margin, border, background, padding, content), so the order they are written in never changes the result. On the web each distinct style is one generated CSS class, written once in the page's stylesheet; `narrow` and `wide` are media queries, so a page rendered ahead is already right for the screen before its script runs.
+
+### Styles for a widget's own width
+
+`narrow` and `wide` follow the width of the window. A widget beside others, or over a `fitted_drawing`, may need to follow the width of its own place: `under` holds styles for when the widget is narrower than so many pixels, and the narrowest one that fits wins. Here a score has 16 bars a line, 8 when it is narrower than 840 pixels, and 4 when it is narrower than 440:
+
+```destrier
+from ui import App, Style, Step, Ui, button, grid
+
+fun score(state: Int) -> Ui<Int> {
+    grid(
+        style = Style(columns = 16, under = [840 -> Style(columns = 8), 440 -> Style(columns = 4)]),
+    ) {
+        for bar in 1..=16 { button("{bar}", on_click = bar, id = "bar-{bar}") }
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(message)
+}
+
+print(App(0, score, update).test().click("bar-7").state)
+```
+
+```text output
+7
+```
+
+Such a widget takes the width of its place, as with `fill_width` (up to its `max_width`). What places it among its neighbours is its own: `width`, `min_width`, `max_width`, `margin`, `grow`, `fill_width`, `fill_height`, `order`, `hidden` and `sticky` are not read from the styles of `under`. `narrow`, `wide` and `short` win over them. A dialog, a toast and a menu do not take `under`. On the web these are container queries.
+
+### Grids that share a height
+
+A grid that is taller than its rows shares what is left between them. Given a height (`height`, `window_height`, `fill_height`, or a `grow` of its own), it shares it by the `grow` of its widgets, as a column does: a row's share is the largest `grow` in it, and no row is less tall than what it holds, `min_height` included. The widgets then fill their rows, unless the grid's `align` says else. Since `columns` can change with the window, parts one under the other can go two by two in a short window, and still fill it:
+
+```destrier
+from ui import App, Color, Step, Style, Ui, column, grid, text
+
+fun part(name: String, share: Int) -> Ui<Int> {
+    column(style = Style(grow = share, min_height = 100, background = Color.hex("#ddddff"))) { text(name) }
+}
+
+fun board(state: Int) -> Ui<Int> {
+    grid(style = Style(columns = 1, window_height = 1.0, short = Style(columns = 2))) {
+        part("rivals", 1)
+        part("market", 1)
+        part("side", 1)
+        part("hand", 2)
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+fun boxes(width: Float, height: Float) -> String {
+    fun is_box(line: String) -> Bool {
+        line.contains("rectangle")
+    }
+    shown = App(0, board, update).test().window(width, height).text()
+    shown.split("\n").filter(is_box).join("\n")
+}
+
+print(boxes(844.0, 900.0))
+print(boxes(844.0, 390.0))
+```
+
+```text output
+  rectangle 0,0 844x180 fill #ddddff
+  rectangle 0,180 844x180 fill #ddddff
+  rectangle 0,360 844x180 fill #ddddff
+  rectangle 0,540 844x360 fill #ddddff
+  rectangle 0,0 422x130 fill #ddddff
+  rectangle 422,0 422x130 fill #ddddff
+  rectangle 0,130 422x260 fill #ddddff
+  rectangle 422,130 422x260 fill #ddddff
+```
+
+In a grid with `min_column`, whose columns depend on the room, all rows take the same share. For rows of the same height in the short window above, the last part would have `short = Style(grow = 1)`.
+
+### Fitting a dense screen
+
+`zoom` draws a widget and all inside it larger or smaller, and lays them out for it, so a screen made for a tall window can fit a low one without giving every size twice: `Style(window_height = 1.0, fill_width = true, short = Style(zoom = 0.8))` fills an 844 by 320 window with a layout made for 1055 by 400. `window_height` stays a share of the window, for the widget and those inside it. `scale` is for effects: it changes the drawing alone, and the widget keeps the room and the layout it had.
 
 ### Animations
 
@@ -582,7 +666,44 @@ print(match merged.gradient {
 true
 ```
 
-In a window the texture must be a PNG or JPEG file (an SVG texture shows on the web only), blurred shadows are drawn as a few soft layers, and a blurred text shadow as faint copies of the text around it. In a window `saturation` changes the colors drawn, but pictures keep theirs.
+### Pictures and painted frames
+
+A picture in a box of another shape is stretched to it. With `fit = Fit.Cover` it fills the box and keeps its proportions, what goes over being cut; with `Fit.Contain` it shows whole, with room around it. `center_x` and `center_y` say which part is kept, as shares of the picture: 0.0 the left or the top, 0.5 (the default) the middle, 1.0 the right or the bottom. An `image` takes them, and so does a `Texture`, which is then drawn once over the widget.
+
+A `Frame` is a painted edge: a picture of a frame, whose corners keep their size while its sides stretch between them (a nine-slice picture). `slice` is how many pixels of the picture its edges take, and `width` how thick they are drawn, 8 for both when not given. It lies over the background, the gradient and the texture, in place of the `border`'s line, and its middle is left out. It takes no room, so a `padding` keeps the content off it.
+
+```destrier
+from ui import App, Fit, Frame, Step, Style, Texture, Ui, column, image, text
+
+fun card(state: Int) -> Ui<Int> {
+    column(
+        style = Style(
+            width = 200,
+            height = 300,
+            padding = 16,
+            texture = Texture("/jarl.jpg", fit = Fit.Cover, center_y = 0.2),
+            frame = Frame("/oak.png", slice = 8, width = 12),
+            // Thinner on small screens.
+            narrow = Style(frame = Frame("/oak.png", slice = 8, width = 6)),
+        ),
+    ) {
+        text("Harald")
+        image("/crest.png", "His crest", width = 40, height = 40, fit = Fit.Contain)
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(state)
+}
+
+print(App(0, card, update).test().html().contains("border-image"))
+```
+
+```text output
+true
+```
+
+In a window, the pictures of a texture and a frame must be PNG or JPEG files (an SVG shows on the web only), blurred shadows are drawn as a few soft layers, and a blurred text shadow as faint copies of the text around it. In a window `saturation` changes the colors drawn, but pictures keep theirs.
 
 A bar kept in sight (`sticky = 8`), a grid of cards with as many columns as fit (`grid(min_column = 168)`), and cards greyed out when they cannot be bought (`saturation = 0.7` with `opacity`) need no style sheet either.
 
@@ -590,7 +711,7 @@ A page keeps no style sheet of its own for its widgets: they carry no class name
 
 ## Themes
 
-A `Theme` holds the colors, font and shapes every widget starts from: `primary` and `on_primary` (buttons, links), `surface` and `on_surface` (the page and its text), `muted`, `outline`, `error`, `font`, `size`, `corner`, the `narrow` and `wide` widths and the `short` height. Give one to the app, and another for dark mode:
+A `Theme` holds the colors, font and shapes every widget starts from: `primary` and `on_primary` (buttons, links), `surface` and `on_surface` (the page and its text), `card` (what lies on the page: cards, panels, sheets; the color of `surface` unless given), `muted`, `outline`, `error`, `font`, `size`, `corner`, the `narrow` and `wide` widths and the `short` height. Give one to the app, and another for dark mode:
 
 ```destrier check
 from ui import App, Ui, Step, Theme, Color, theme, column, text

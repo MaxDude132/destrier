@@ -1,0 +1,53 @@
+// Options kept in classes of their own, and options that do not go with
+// others (item 402).
+from cli import option, parse_arguments
+
+enum Mode {
+    Major
+    HarmonicMinor
+}
+
+class Swing {
+    // How far the second note is late.
+    swing: Float = 0.0
+}
+
+class Details {
+    // Tonic, such as C.
+    key: String? = none
+    // Beats per minute.
+    tempo: Int? = option(none, short = "b")
+    modes: List<Mode> = []
+    feel: Swing = Swing()
+}
+
+class Options {
+    seed: Int = 1
+    // A saved project.
+    project: String? = option(none, only_with = ["output", "feel"])
+    // The details.
+    details: Details = option(Details(), heading = "Details")
+    // Where it goes.
+    output: String = option("song.mid", heading = "Files")
+    version: Bool = option(false, only_with = [])
+    arguments: List<String> = []
+}
+
+fun shown(given: List<String>) -> String {
+    match parse_arguments<Options>(given) {
+        Failure(problem) => if problem.help { problem.usage } else { problem.message }
+        options => {
+            details = options.details
+            "{options.seed} {options.project ?? "-"} {details.key ?? "-"} {details.tempo ?? 0} {details.modes.length()} {details.feel.swing} {options.output}"
+        }
+    }
+}
+
+print(shown([]))
+print(shown(["--key", "C", "-b", "90", "--modes=major", "--swing", "0.5", "--seed", "3"]))
+print(shown(["--project", "a.json", "--output", "b.mid", "--swing", "0.1"]))
+print(shown(["--project", "a.json", "--seed", "1"]))
+print(shown(["--project", "a.json", "more"]))
+print(shown(["--version"]))
+print(shown(["--version", "-k", "C"]))
+print(shown(["--help"]))

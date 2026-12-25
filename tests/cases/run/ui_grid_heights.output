@@ -1,0 +1,53 @@
+by grow, 844.0 by 900.0:
+scene #ffffff
+  rectangle 0,0 844x180 fill #ddddff
+  rectangle 0,180 844x180 fill #ddddff
+  rectangle 0,360 844x180 fill #ddddff
+  rectangle 0,540 844x360 fill #ddddff
+
+by grow, 844.0 by 390.0:
+scene #ffffff
+  rectangle 0,0 422x130 fill #ddddff
+  rectangle 422,0 422x130 fill #ddddff
+  rectangle 0,130 422x260 fill #ddddff
+  rectangle 422,130 422x260 fill #ddddff
+
+no room for all, 844.0 by 300.0:
+scene #ffffff
+  rectangle 0,0 422x100 fill #ddddff
+  rectangle 422,0 422x100 fill #ddddff
+  rectangle 0,100 422x200 fill #ddddff
+  rectangle 422,100 422x200 fill #ddddff
+
+.s{align-items:stretch;grid-template-rows:1fr 1fr 1fr 2fr;}
+@media (max-height: 499px){.s{align-items:stretch;grid-template-rows:1fr 2fr;
+in order, 700.0 by 700.0:
+scene #ffffff
+  rectangle 0,0 350x120 fill #ddddff
+  rectangle 350,0 350x120 fill #ddddff
+  rectangle 0,120 350x120 fill #ffdddd
+  text "x" at 350,120 width 350 size 16 line height 1.5 color #1d2030
+  rectangle 0,240 350x360 fill #ddddff
+
+.s{align-items:stretch;grid-template-rows:1fr 1fr 3fr;}
+@media (max-width: 599px){.s{align-items:stretch;grid-template-rows:1fr 2fr 3fr;}
+@media (min-width: 1024px){.s{align-items:stretch;grid-template-rows:5fr 1fr 3fr;
+as many columns as fit, 500.0 by 700.0:
+scene #ffffff
+  rectangle 0,0 250x150 fill #ddddff
+  rectangle 250,0 250x150 fill #ddddff
+  rectangle 0,150 250x150 fill #ddddff
+
+.s{align-items:stretch;grid-template-rows:none;grid-auto-rows:1fr;
+no grow, 400.0 by 700.0:
+scene #ffffff
+  text "one" at 0,26 width 200 size 16 line height 1.5 color #1d2030
+  rectangle 200,0 200x50 fill #ddddff
+  text "two" at 0,76 width 200 size 16 line height 1.5 color #1d2030
+
+no height, 400.0 by 700.0:
+scene #ffffff
+  rectangle 0,0 400x100 fill #ddddff
+  rectangle 0,100 400x100 fill #ddddff
+
+false

@@ -1,0 +1,45 @@
+// The name of a variant, and the variant of a name (item 400).
+enum Mood {
+    Happy
+    VeryDark
+}
+
+// An enum whose names are its own.
+enum Key {
+    C
+    CSharp
+
+    fun name() -> String {
+        match self {
+            Key.C => "C"
+            Key.CSharp => "C#"
+        }
+    }
+}
+
+// `name` stays a field of a class.
+class Song {
+    name: String
+    mood: Mood
+
+    fun line() -> String { "{self.name}, {self.mood.name()}" }
+}
+
+fun shown(mood: Mood?) -> String {
+    mood? { mood.name() } else { "no such mood" }
+}
+
+fun title(thing: { fun name() -> String }) -> String { thing.name().uppercase() }
+
+print(Mood.VeryDark.name())
+print(Song("Night", Mood.VeryDark).line())
+print(Mood.variants().map(Mood.name).join(", "))
+for text in ["very-dark", "VeryDark", "very_dark", "HAPPY", "glad", ""] {
+    print(shown(Mood.named(text)))
+}
+for mood in Mood.variants() {
+    print(Mood.named(mood.name()) ?? Mood.Happy is Mood.VeryDark)
+}
+print(title(Mood.VeryDark))
+print(Key.named("C#")? { "found" } else { "nothing" })
+print(Key.named("c-sharp")? { "found" } else { "nothing" })

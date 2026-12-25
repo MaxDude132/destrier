@@ -321,18 +321,32 @@ impl Generator<'_> {
                     "    items = {items}(value)!\n    empty: List<{item_text}> = []\n    read = {each}(items, 0, empty)!\n    read{finish}"
                 )
             }
-            Type::Map(_, item) => {
+            Type::Map(key_type, item) => {
                 let fields = self.helper("read_fields");
                 let prefixed = self.helper("prefixed");
                 let each = self.function("entries");
                 let read = self.reader(item);
                 let item_text = self.type_text(item);
+                let key_text = self.type_text(key_type);
+                // A key that is not text is read from it: a problem with it
+                // has the path of its entry.
+                let (key_read, key) = if **key_type == Type::Int {
+                    let read_key = self.helper("read_int_key");
+                    (
+                        format!(
+                            "    key = match {read_key}(field.first) {{\n        Failure(problem) => fail {prefixed}(problem, \".{{field.first}}\")\n        got => got\n    }}\n"
+                        ),
+                        "key",
+                    )
+                } else {
+                    (String::new(), "field.first")
+                };
                 let _ = writeln!(
                     self.source,
-                    "fun {each}(fields: List<Pair<String, {json}>>, index: Int, done: Map<String, {item_text}>) -> Map<String, {item_text}> ! {error} {{\n    field = fields.get(index) ?? return done\n    read = match {read}(field.second) {{\n        Failure(problem) => fail {prefixed}(problem, \".{{field.first}}\")\n        got => got\n    }}\n    {each}(fields, index + 1, done.with(field.first, read))\n}}\n"
+                    "fun {each}(fields: List<Pair<String, {json}>>, index: Int, done: Map<{key_text}, {item_text}>) -> Map<{key_text}, {item_text}> ! {error} {{\n    field = fields.get(index) ?? return done\n{key_read}    read = match {read}(field.second) {{\n        Failure(problem) => fail {prefixed}(problem, \".{{field.first}}\")\n        got => got\n    }}\n    {each}(fields, index + 1, done.with({key}, read))\n}}\n"
                 );
                 format!(
-                    "    fields = {fields}(value)!\n    empty: Map<String, {item_text}> = Map()\n    {each}(fields, 0, empty)"
+                    "    fields = {fields}(value)!\n    empty: Map<{key_text}, {item_text}> = Map()\n    {each}(fields, 0, empty)"
                 )
             }
             // A variant without fields is its name; one with fields, an
@@ -538,17 +552,23 @@ impl Generator<'_> {
                     "    items = {list}\n    match items.get(0) {{\n        none => \"{{out}}[]\"\n        first => {each}({write}(\"{{out}}[\", first), items, 1)\n    }}"
                 )
             }
-            Type::Map(_, item) => {
+            Type::Map(key_type, item) => {
                 let write = self.writer(item);
-                let quoted = self.helper("quoted");
                 let each = self.function("entries");
                 let item_text = self.type_text(item);
+                let key_text = self.type_text(key_type);
+                let quoted = self.helper("quoted");
+                let text = if **key_type == Type::Int {
+                    ".to_string()"
+                } else {
+                    ""
+                };
                 let _ = writeln!(
                     self.source,
-                    "fun {each}(out: String, entries: List<Pair<String, {item_text}>>, index: Int) -> String {{\n    match entries.get(index) {{\n        none => \"{{out}}}}\"\n        entry => {each}({write}(\"{{out}},{{{quoted}(entry.first)}}:\", entry.second), entries, index + 1)\n    }}\n}}\n"
+                    "fun {each}(out: String, entries: List<Pair<{key_text}, {item_text}>>, index: Int) -> String {{\n    match entries.get(index) {{\n        none => \"{{out}}}}\"\n        entry => {each}({write}(\"{{out}},{{{quoted}(entry.first{text})}}:\", entry.second), entries, index + 1)\n    }}\n}}\n"
                 );
                 format!(
-                    "    entries = value.entries()\n    match entries.get(0) {{\n        none => \"{{out}}\\{{}}\"\n        first => {each}({write}(\"{{out}}\\{{{{{quoted}(first.first)}}:\", first.second), entries, 1)\n    }}"
+                    "    entries = value.entries()\n    match entries.get(0) {{\n        none => \"{{out}}\\{{}}\"\n        first => {each}({write}(\"{{out}}\\{{{{{quoted}(first.first{text})}}:\", first.second), entries, 1)\n    }}"
                 )
             }
             Type::Enum(id) => {
@@ -706,7 +726,7 @@ impl Generator<'_> {
 /// the `time` module's in ISO 8601 form (`"2026-12-14"`, `"09:30:00"`,
 /// `"2026-12-14T09:30:00"`, `"2026-12-14T09:30:00Z"`) `uuid.Uuid`
 /// (spec item 147) and `decimal.Decimal`.
-fn is_time_text(name: &str) -> bool {
+pub fn is_time_text(name: &str) -> bool {
     matches!(
         name,
         "time.Date"

@@ -3,14 +3,14 @@ error: `(Int) -> Int` cannot be read from or written as JSON
    |
 22 | print(to_json(twice))
    |               ^^^^^ not JSON
-   = help: JSON holds numbers, text, true and false, lists, maps with `String` keys, optional values, and classes and enums made of those, not `(Int) -> Int`
+   = help: JSON holds numbers, text, true and false, lists, maps with `String` or `Int` keys, optional values, and classes and enums made of those, not `(Int) -> Int`
 
 error: `Scores` cannot be read from or written as JSON
   --> check/errors/json_types.dst:23:16
    |
 23 | scores = parse<Scores>("\{}")!
    |                ^^^^^^ not JSON
-   = help: field `by_player`: JSON object keys are text, so a map needs `String` keys, not `Int`
+   = help: field `by_player`: JSON object keys are text, so a map needs `String` or `Int` keys, not `Float`
 
 error: `parse` takes one type argument
   --> check/errors/json_types.dst:24:8

@@ -57,7 +57,7 @@ What can be read and written:
 | `String` | String |
 | `T?` | The value, or `null`; a missing key reads as `none`, and `none` writes `null` |
 | `List<T>`, `Set<T>` | Array |
-| `Map<String, T>` | Object |
+| `Map<String, T>`, `Map<Int, T>` | Object; an `Int` key is written as text, `{"3": true}`, and read back from it (`-3`, not `03` or `3.0`) |
 | A class made of these, generic and recursive ones included | Object, field by field in declaration order; a field with a default value may be left out |
 | A shape made of these (`type Problem = { message: String  fun status() -> Int }`) | Written only: an object of the fields the shape requires |
 | An enum made of these (not generic) | When no variant has fields, the variant's name: `"Open"`. Otherwise an object with the variant's name under `"type"` and its fields: `{"type": "Circle", "radius": 1.5}`, `{"type": "Empty"}`. Reading takes either form |

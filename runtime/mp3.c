@@ -452,7 +452,7 @@ static void mp3_prepare(Mp3 *mp3, int rate, int channels, int bitrate) {
 
 // The next 18 times 32 samples of `channel`, cut into 32 bands. `total`
 // samples a channel are there; past them, silence.
-static void mp3_split(Mp3 *mp3, const double *samples, int64_t from, int64_t total, int channel,
+static void mp3_split(Mp3 *mp3, const SoundSamples *samples, int64_t from, int64_t total, int channel,
                       float out[18][32]) {
     float *recent = mp3->recent[channel];
     int at = mp3->recent_at;
@@ -461,7 +461,7 @@ static void mp3_split(Mp3 *mp3, const double *samples, int64_t from, int64_t tot
         for (int index = 0; index < 32; index++) {
             int64_t frame = from + slot * 32 + index;
             double sample =
-                frame >= 0 && frame < total ? samples[frame * mp3->channels + channel] : 0.0;
+                frame >= 0 && frame < total ? sound_sample(samples, frame, channel) : 0.0;
             at = (at - 1) & 511;
             // Not a number: silence, as for the other formats.
             recent[at] = sample > 1.0 ? 1.0f : sample < -1.0 ? -1.0f : sample == sample ? (float)sample : 0.0f;
@@ -1241,7 +1241,7 @@ static void mp3_write_side(const Mp3 *mp3, SoundBits *out, Mp3Granule *granules[
 // the noise they may have. Two channels are also taken as their middle and
 // difference, which are smaller when they are alike; gives how much smaller
 // (below 0: larger).
-static float mp3_read_granule(Mp3 *mp3, const double *samples, int64_t from, int64_t total,
+static float mp3_read_granule(Mp3 *mp3, const SoundSamples *samples, int64_t from, int64_t total,
                               int part) {
     for (int channel = 0; channel < mp3->channels; channel++) {
         memmove(mp3->split[channel][0], mp3->split[channel][1], 2 * sizeof mp3->split[channel][0]);
@@ -1287,7 +1287,7 @@ static float mp3_read_granule(Mp3 *mp3, const double *samples, int64_t from, int
 
 // `length` samples as an MP3 file of about `bitrate` thousand bits a second.
 // The library checked that MP3 has the rate and the channels.
-static void sound_mp3(SoundBits *out, const double *samples, int64_t length, int rate, int channels,
+static void sound_mp3(SoundBits *out, const SoundSamples *samples, int64_t length, int rate, int channels,
                       int bitrate) {
     Mp3 *mp3 = calloc(1, sizeof *mp3);
     if (mp3 == NULL) {

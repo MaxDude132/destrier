@@ -1905,7 +1905,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_graphics_run" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_graphics_images" => void.fn_type(&[pointer], false),
             "destrier_graphics_requests" => void.fn_type(&[pointer], false),
-            "destrier_sound_kind" => self.context.i64_type().fn_type(&[pointer], false),
+            "destrier_sound_kind" | "destrier_sound_shape" => {
+                self.context.i64_type().fn_type(&[pointer], false)
+            }
             "destrier_ui_kept" => pointer_return.fn_type(&[pointer; 5], false),
             "destrier_ui_target" => self.context.i64_type().fn_type(&[], false),
             "destrier_sound_run" => void.fn_type(&[pointer, pointer, pointer], false),
@@ -1913,6 +1915,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_sound_record" => {
                 pointer_return.fn_type(&[self.context.f64_type().into()], false)
             }
+            "destrier_sound_encode_wav" => pointer_return.fn_type(&[pointer, i64_type], false),
             "destrier_sound_encode" => {
                 pointer_return.fn_type(&[pointer, i64_type, i64_type, i64_type], false)
             }

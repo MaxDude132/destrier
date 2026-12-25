@@ -1,0 +1,81 @@
+// Styles for the width of the widget's own place, whatever the window's.
+from ui import App, Color, Step, Style, Ui, button, column, grid, row, text
+
+// The rules of a page's CSS that say `part`, one a line.
+fun rules(html: String, part: String) -> String {
+    fun said(rule: String) -> Bool {
+        rule.contains(part) && !rule.contains(".ui-") && !rule.contains("<")
+    }
+    fun unnamed(rule: String) -> String {
+        match rule.index_of(".s") {
+            none => rule
+            at => rule.slice(0, at) + ".s" + rule.slice(at + 14, rule.length())
+        }
+    }
+    html.split("}").filter(said).map(unnamed).join("}\n")
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(message)
+}
+
+fun score(state: Int) -> Ui<Int> {
+    grid(
+        id = "score",
+        style = Style(
+            columns = 8,
+            max_width = 700,
+            min_height = 20,
+            under = [300 -> Style(columns = 2), 440 -> Style(columns = 4, gap = 4)],
+        ),
+    ) {
+        for bar in 1..=8 {
+            button("{bar}", on_click = bar, style = Style(fill_width = true))
+        }
+    }
+}
+
+fun view(state: Int) -> Ui<Int> {
+    column(padding = 32, style = Style(fill_width = true)) { score(state) }
+}
+
+fun boxes(app: App<Int, Int>, width: Float) {
+    fun box(line: String) -> Bool {
+        line.contains("rectangle")
+    }
+    print("{width}:")
+    print(app.test().window(width, 600.0).text().split("\n").filter(box).join("\n"))
+}
+
+app = App(0, view, update)
+boxes(app, 900.0)
+boxes(app, 500.0)
+boxes(app, 340.0)
+print(app.test().window(340.0, 600.0).tap(200.0, 100.0).state())
+print(rules(app.test().html(), "container"))
+print(app.test().html().contains("ui-place"))
+
+// In a row, each by the width it gets, and as tall as it is then.
+fun shared(state: Int) -> Ui<Int> {
+    fun side(share: Int) -> Ui<Int> {
+        column(
+            style = Style(
+                grow = share,
+                margin = 5,
+                min_height = 20,
+                background = Color.hex("#ddddff"),
+                under = [200 -> Style(min_height = 60, margin = 50)],
+            ),
+        ) {}
+    }
+    column(style = Style(fill_width = true)) {
+        row(fill_width = true) {
+            side(1)
+            side(3)
+        }
+        text("after")
+    }
+}
+boxes(App(0, shared, update), 500.0)
+print(App(0, shared, update).test().window(500.0, 600.0).text().split("\n").get(3) ?? "")
+print(App(0, view, update).test().html().contains("ui-place"))

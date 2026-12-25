@@ -1,7 +1,7 @@
 # Sound
 
 ```destrier check
-from sound import SoundCommand, play, queue, tune, stop, volume, tone, Wave, ready, perform, wait, sound_role, SoundRole, encode, AudioFormat
+from sound import SoundCommand, play, queue, tune, stop, volume, tone, Wave, ready, perform, wait, sound_role, SoundRole, encode, encode_wav, AudioFormat
 ```
 
 The `sound` module plays short sounds and music: in [graphics](graphics.md) apps, in [pages](browser.md), and in programs of their own. Files are **WAV** or **Ogg Vorbis**, given as bytes, usually embedded in the program with `asset` (see [graphics](graphics.md#images)). The runtime decodes and mixes them itself, the same way on the desktop (through SDL3) and in a browser (through Web Audio).
@@ -207,6 +207,28 @@ print(encode(samples, format = AudioFormat.Ogg, bitrate = 128).length() < 20000)
 ```text output
 true
 true
+```
+
+`encode_wav(wav, format = AudioFormat.Flac, bitrate = 192)` makes the same files from the bytes of a WAV file. A long sound made a piece at a time into such a file is then never a list of `Float`s, which take several times more room. The file keeps its rate and its channels. It fails with a `SoundError` when the bytes are not a WAV file of 8, 16, 24 or 32 bits a sample, or when the format does not take its rate or its channels.
+
+```destrier
+from sound import AudioFormat, encode, encode_wav
+
+wav = encode([0.0, 0.5, -0.5, 0.0], format = AudioFormat.Wav)
+fun described(wav: Bytes) -> String {
+    match encode_wav(wav, AudioFormat.Mp3) {
+        Failure(problem) => problem.message
+        _ => "an MP3 file"
+    }
+}
+
+print(described(wav))
+print(described("not a sound".to_bytes()))
+```
+
+```text output
+an MP3 file
+not a WAV file that can be read
 ```
 
 There is no AAC.

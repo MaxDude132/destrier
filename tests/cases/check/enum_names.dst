@@ -1,0 +1,6 @@
+enum Shape {
+    Circle { radius: Float }
+    Square
+}
+
+print(Shape.named("square"))

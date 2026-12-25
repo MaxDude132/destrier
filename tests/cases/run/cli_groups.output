@@ -1,0 +1,25 @@
+1 - - 0 0 0.0 song.mid
+3 - C 90 1 0.5 song.mid
+1 a.json - 0 0 0.1 b.mid
+`--seed` does not go with `--project`, which only takes `--swing`, `--output`
+`more` does not go with `--project`, which only takes `--swing`, `--output`
+1 - - 0 0 0.0 song.mid
+`--key` does not go with `--version`, which takes no other option
+Options:
+  -s, --seed <number>   (default: 1)
+  -p, --project <text>  A saved project.
+  -h, --help            Shows this help
+
+Details:
+  -k, --key <text>      Tonic, such as C.
+  -b, --tempo <number>  Beats per minute.
+  -m, --modes <major|harmonic-minor>
+                        (may be given several times)
+      --swing <number>  How far the second note is late. (default: 0.0)
+
+Files:
+  -o, --output <text>   Where it goes. (default: song.mid)
+  -v, --version
+
+Arguments:
+  <arguments...>

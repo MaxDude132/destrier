@@ -1,6 +1,17 @@
 // The CSS a page gets: the base rules of the kinds of widgets it shows, and
 // a rule for every field of `Style`, given on its own.
-from ui import App, Ui, Step, Style, Gradient, Texture, Shadow, Outline, TextCase, Color, Border
+from ui import App,
+    Ui,
+    Step,
+    Style,
+    Frame,
+    Gradient,
+    Texture,
+    Shadow,
+    Outline,
+    TextCase,
+    Color,
+    Border
 from ui import Align, Justify, TextAlign, Transition, Animation
 from ui import column, text, button, switch, text_field, choice, ChoiceLook
 
@@ -105,6 +116,12 @@ styles = [
     "appear" -> Style(appear = Style(bold = true)),
     "window_height" -> Style(window_height = 0.5),
     "short" -> Style(short = Style(bold = true)),
+    "max_window_height" -> Style(max_window_height = 0.5),
+    "zoom" -> Style(zoom = 0.5),
+    "scroll_color" -> Style(scroll_color = Color.hex("#102030")),
+    "contain_scroll" -> Style(contain_scroll = true),
+    "frame" -> Style(frame = Frame("/f.png")),
+    "under" -> Style(under = [400 -> Style(bold = true)]),
     "animation" -> Style(animation = Animation(Style(opacity = 0.5))),
 ]
 fun unseen(each: Pair<String, Style>) -> Bool {

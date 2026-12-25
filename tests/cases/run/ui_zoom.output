@@ -1,0 +1,55 @@
+scene #ffffff
+  group at 0,0 scale 0.8
+    group at 0,0
+      rectangle 0,0 1055x133.333 fill #ddddff
+      rectangle 0,46.667 61.773x40 corners 6 fill #3b5bdb
+      text "one" at 16,54.667 width 29.773 size 16 line height 1.5 color #ffffff
+      rectangle 0,133.333 1055x133.333 fill #ddddff
+      rectangle 0,180 61.148x40 corners 6 fill #3b5bdb
+      text "two" at 16,188 width 29.148 size 16 line height 1.5 color #ffffff
+      rectangle 0,266.667 1055x133.333 fill #ddddff
+      rectangle 0,313.333 74.328x40 corners 6 fill #3b5bdb
+      text "three" at 16,321.333 width 42.328 size 16 line height 1.5 color #ffffff
+
+false
+one
+three
+none
+Map()
+.s{height:calc(100.0vh / var(--ui-zoom, 1));height:calc(100.0dvh / var(--ui-zoom, 1));width:100%;align-self:stretch;}
+@media (max-height: 499px){.s{zoom:0.8;--ui-zoom:0.8;
+scene #ffffff
+  text "before" at 0,118 width 51.492 size 16 line height 1.5 color #1d2030
+  group at 0,0 scale 2
+    group at 0,0
+      rectangle 45.746,20 62.391x40 corners 6 fill #3b5bdb
+      text "in it" at 61.746,28 width 30.391 size 16 line height 1.5 color #ffffff
+      clip 45.746,60 50x30
+        rectangle 45.746,60 50x30 fill #334455
+        group at 45.746,60
+          circle 25,15 radius 5 fill #ffffff
+      group at 0,0 scale 0.5
+        group at 0,0
+          clip 91.492,180 44.141x40
+            text "line 1" at 91.492,180 width 44.141 size 16 line height 1.5 color #1d2030
+            text "line 2" at 91.492,204 width 44.141 size 16 line height 1.5 color #1d2030
+            text "line 3" at 91.492,228 width 44.141 size 16 line height 1.5 color #1d2030
+            text "line 4" at 91.492,252 width 44.141 size 16 line height 1.5 color #1d2030
+            text "line 5" at 91.492,276 width 44.141 size 16 line height 1.5 color #1d2030
+            text "line 6" at 91.492,300 width 44.141 size 16 line height 1.5 color #1d2030
+            text "line 7" at 91.492,324 width 44.141 size 16 line height 1.5 color #1d2030
+            text "line 8" at 91.492,348 width 44.141 size 16 line height 1.5 color #1d2030
+            text "line 9" at 91.492,372 width 44.141 size 16 line height 1.5 color #1d2030
+          rectangle 127.633,182 6x20 corners 3 fill #1d203059
+  text "after" at 256.273,118 width 37.852 size 16 line height 1.5 color #1d2030
+
+in it
+4.0 15.0
+Map("/1/2/0" -> 30.0)
+      rectangle 0,0 300x300 fill #00000066
+        rectangle 16,106 268x88 corners 6 fill #00000000
+        rectangle 16,106 268x88 corners 6 fill #00000000
+      rectangle 16,106 268x88 corners 6 fill #ffffff
+      text "yes" at 56,138 width 27.648 size 16 line height 1.5 color #ffffff
+yes
+closed

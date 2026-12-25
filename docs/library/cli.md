@@ -172,6 +172,50 @@ Files:
   -o, --output <text>   Where the file goes. (default: song.mid)
 ```
 
+## Options several commands share
+
+A field whose type is a class made of such fields is not an option itself: its fields are, beside the others. The class is written once, and each command that takes these options has a field of it. In the options read, they are together, ready to be passed on. The field takes a `heading`, for the options of the class and those after it, and is given the class with its own defaults, `Details()`, or nothing.
+
+`only_with` says which options may be given with one that stands apart: `only_with = ["output"]` refuses all others but `output`, and `only_with = []` refuses every other. It names fields, and a field of a class stands for all of its options.
+
+```destrier
+from cli import parse_arguments, option
+
+class Details {
+    // Tonic, such as C.
+    key: String? = none
+    // Beats per minute.
+    tempo: Int? = option(none, short = "b")
+}
+
+class Options {
+    // Composes a saved project again.
+    project: String? = option(none, only_with = ["output"])
+    details: Details = option(Details(), heading = "Details")
+    // Where the file goes.
+    output: String = option("song.mid", heading = "Files")
+}
+
+fun run(given: List<String>) {
+    match parse_arguments<Options>(given) {
+        Failure(problem) => print(problem.message)
+        options => print("{options.details.key ?? "any key"}, {options.output}")
+    }
+}
+
+run(["--key", "C", "-b", "90"])
+run(["--project", "a.json", "--output", "a.mid"])
+run(["--project", "a.json", "--key", "C"])
+```
+
+```text output
+C, song.mid
+any key, a.mid
+`--key` does not go with `--project`, which only takes `--output`
+```
+
+Two options with the same name, or a short name given twice, are compile errors, whichever classes they come from.
+
 ## `ArgumentError`
 
 | Member | Type | |

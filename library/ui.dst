@@ -134,7 +134,12 @@ enum Ui<M> {
     // Text: plain, a heading of a level, a paragraph.
     Words { text: String, role: Role, look: Look<M> }
     // An image from a URL or a path of the site.
-    Picture { source: String, description: String, look: Look<M> }
+    Picture {
+        source: String
+        description: String
+        look: Look<M>
+        fitting: Fitting = Fitting()
+    }
     // A button: its content, the message a press sends (none when it is
     // turned off), and whether it is turned on.
     // `item` is what makes it an item of a menu. `expanded` says whether
@@ -549,6 +554,32 @@ class Style {
     // A style laid over this one, and over `narrow` and `wide`, in short
     // windows (under the theme's `short` height): a phone held sideways.
     short: Style? = none
+    // At most this share of the window's height: 0.36 lets a picture be as
+    // tall as it is in a tall window, and give way in a low one. With
+    // `max_height` too, the smaller of the two counts.
+    max_window_height: Float? = none
+    // The widget and all inside it drawn larger or smaller (1.0 as they
+    // are) and laid out for it: their sizes, text, gaps and borders are
+    // multiplied, and the room they take with them. (`scale` changes only
+    // the drawing, not the room.) `window_height` stays a share of the
+    // window.
+    zoom: Float? = none
+    // The color of the bar of a `scroll`, a `lazy_list` or a `dialog`: the
+    // color of its text, see-through, when none.
+    scroll_color: Color? = none
+    // A scroll that reaches the end of the area stops there, instead of
+    // going on to the page around it. (In a window it always does.)
+    contain_scroll: Bool? = none
+    // A painted frame, over the background, the gradient and the texture,
+    // in place of the `border`'s line.
+    frame: Frame? = none
+    // Styles laid over this one when the widget is narrower than so many
+    // pixels, whatever the window's width: `under = [440 -> Style(columns =
+    // 4)]`. The narrowest one that fits wins, and `narrow`, `wide` and
+    // `short` win over them. The widget then takes the width of its place,
+    // as with `fill_width`. What places it (`width`, `margin`, `grow`,
+    // `order`, `hidden`, `sticky`) is not read from them.
+    under: List<Pair<Int, Style>>? = none
 
     // This style with `other` laid over it: what `other` sets wins.
     fun merge(other: Style) -> Style {
@@ -616,6 +647,12 @@ class Style {
             other.animation ?? self.animation,
             other.window_height ?? self.window_height,
             merged(self.short, other.short),
+            other.max_window_height ?? self.max_window_height,
+            other.zoom ?? self.zoom,
+            other.scroll_color ?? self.scroll_color,
+            other.contain_scroll ?? self.contain_scroll,
+            other.frame ?? self.frame,
+            other.under ?? self.under,
         )
     }
 }
@@ -683,7 +720,13 @@ private fun is_plain(style: Style) -> Bool {
         is_none(style.appear) &&
         is_none(style.animation) &&
         is_none(style.window_height) &&
-        is_none(style.short)
+        is_none(style.short) &&
+        is_none(style.max_window_height) &&
+        is_none(style.zoom) &&
+        is_none(style.scroll_color) &&
+        is_none(style.contain_scroll) &&
+        is_none(style.frame) &&
+        is_none(style.under)
 }
 
 private fun merged(under: Style?, over: Style?) -> Style? {
@@ -731,10 +774,48 @@ class Gradient {
 // none), or stretched over the whole widget once when `tile` is false. In
 // a window it is a PNG or JPEG file; other images (SVG) show on the web
 // only.
+//
+// With a `fit`, it is drawn once whatever `tile` says: `Fit.Cover` fills
+// the widget with it, cut where it goes over, keeping the part around
+// `center_x` and `center_y` (0.0 the left or the top, 1.0 the right or the
+// bottom).
 class Texture {
     source: String
     size: Int? = none
     tile: Bool = true
+    fit: Fit? = none
+    center_x: Float = 0.5
+    center_y: Float = 0.5
+}
+
+// How a picture fills a box of another shape.
+enum Fit {
+    // Stretched to it.
+    Stretch
+    // Keeping its proportions, over all of the box: what goes over is cut.
+    Cover
+    // Keeping its proportions, whole, with room around it.
+    Contain
+}
+
+// A picture's `Fit`, and which part of it stays when it is cut.
+class Fitting {
+    fit: Fit = Fit.Stretch
+    center_x: Float = 0.5
+    center_y: Float = 0.5
+}
+
+// A painted frame around a widget (wooden beams, a carved edge): a picture
+// of one, whose corners keep their size while its sides stretch. `slice` is
+// how many pixels of the picture its edges take, `width` how thick they are
+// drawn. The picture's middle is left out. The frame takes no room: a
+// `padding` keeps the content off it. `source` is as a `Texture`'s.
+//
+//     Style(padding = 12, frame = Frame("/oak.png", slice = 8, width = 8))
+class Frame {
+    source: String
+    slice: Int = 8
+    width: Int = 8
 }
 
 // A shadow: moved `x` and `y` pixels, blurred over `blur` pixels, grown by
@@ -888,6 +969,9 @@ class Theme {
     short: Int = 500
     // Fonts of the app's own, for `font` and a style's `font` to name.
     fonts: List<Font> = []
+    // What lies on the page: cards, panels, sheets. The page's color
+    // unless set; text over it is `on_surface`.
+    card: Color = token(2)
 
     fun light() -> Theme {
         Theme()
@@ -918,6 +1002,7 @@ fun theme() -> Theme {
         outline = token(5),
         error = token(6),
         accent = token(7),
+        card = token(8),
     )
 }
 
@@ -927,7 +1012,17 @@ private fun token(index: Int) -> Color {
 }
 
 private fun token_names() -> List<String> {
-    ["primary", "on-primary", "surface", "on-surface", "muted", "outline", "error", "accent"]
+    [
+        "primary",
+        "on-primary",
+        "surface",
+        "on-surface",
+        "muted",
+        "outline",
+        "error",
+        "accent",
+        "card",
+    ]
 }
 
 // ----- Layout widgets -------------------------------------------------------------
@@ -1244,7 +1339,10 @@ fun paragraph<M>(
 
 // An image from `source` (a URL, or a path of the site), described for
 // screen readers and search engines by `description` (empty for an image
-// that is only decoration).
+// that is only decoration). In a box of another shape (a `width` and a
+// `height`), it is stretched, or with `fit = Fit.Cover` cut to fill it,
+// keeping the part around `center_x` and `center_y` (shares of the picture:
+// 0.0 the left or the top, 1.0 the right or the bottom).
 fun image<M>(
     source: String,
     description: String = "",
@@ -1256,19 +1354,24 @@ fun image<M>(
     tooltip: String = "",
     hidden: Bool = false,
     on_click: M? = none,
+    fit: Fit = Fit.Stretch,
+    center_x: Float = 0.5,
+    center_y: Float = 0.5,
 ) -> Ui<M> {
     given = Style(width = width, height = height, corner = corner)
     Ui.Picture(
         source,
         description,
         Look(style.merge(given), id, tooltip, hidden, "", listed(on_click)),
+        Fitting(fit, center_x, center_y),
     )
 }
 
 // A part of the page that opens and closes: a button showing `title`, which
 // sends `on_toggle` when pressed, and under it the block, shown while `open`.
 // Screen readers say whether it is open. `style` is that of the whole;
-// `title_style` that of the button.
+// `title_style` that of the button. `id` is the whole's, and stands for its
+// button in `focus(id)` and in a test's `click(id)`.
 fun disclosure<M>(
     title: String,
     open: Bool,
@@ -3299,7 +3402,20 @@ private fun clicked_by<M>(ui: Ui<M>, target: String) -> M? {
     own? {
         if named { own.message } else { deeper }
     } else {
-        deeper
+        if look.id == target { opener_of(ui) ?? deeper } else { deeper }
+    }
+}
+
+// The message of a `disclosure`'s button, for the `id` of the whole.
+private fun opener_of<M>(ui: Ui<M>) -> M? {
+    match children_of(ui).first() {
+        Ui.Press { look, expanded, .. } => if is_set(expanded) {
+            tap = look.clicked.first()
+            tap? { tap.message } else { none }
+        } else {
+            none
+        }
+        _ => none
     }
 }
 
@@ -3307,7 +3423,7 @@ private fun look_of<M>(ui: Ui<M>) -> Look<M> {
     match ui {
         Ui.Layout { kind, role, look, items } => look
         Ui.Words { text, role, look } => look
-        Ui.Picture { source, description, look } => look
+        Ui.Picture { source, description, look, .. } => look
         Ui.Press { items, enabled, look, .. } => look
         Ui.Link { look, .. } => look
         Ui.Rule { look } => look
@@ -3343,7 +3459,7 @@ private fun children_of<M>(ui: Ui<M>) -> List<Ui<M>> {
 private fun words_of<M>(ui: Ui<M>) -> String {
     match ui {
         Ui.Words { text, role, look } => text
-        Ui.Picture { source, description, look } => description
+        Ui.Picture { source, description, look, .. } => description
         Ui.Field { label, .. } => label
         Ui.Check { label, .. } => label
         Ui.Choice { label, .. } => label
@@ -3401,7 +3517,7 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
             }
             ["{indent}{name} \"{text}\"{look_text(look)}"]
         }
-        Ui.Picture { source, description, look } => ["{indent}image {source}{look_text(look)}"]
+        Ui.Picture { source, description, look, .. } => ["{indent}image {source}{look_text(look)}"]
         Ui.Press { items, enabled, look, expanded, .. } => {
             state = if enabled { "" } else { " (off)" }
             part = expanded? {
@@ -3664,6 +3780,21 @@ fun web_base_css() -> String {
 }
 
 private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
+    look = look_of(ui)
+    if is_none(look.style.under) || floats(ui) || is_menu(ui) || is_target(ui) {
+        return lower_here(ui, theme)
+    }
+    // CSS tells a widget the width of what holds it, not its own: it goes
+    // in an element that takes its place, as wide as it.
+    outer: Look<M> = Look(place_around(look.style), hidden = look.hidden)
+    inner = lower_here(relooked(ui, look.with(style = inside_place(look.style))), theme)
+    css = style_css(outer.style, theme)
+    name = "s" + digest(css.join(""))
+    attributes = [Attribute.Property("class", "ui-place {name}")] + look_attributes(outer)
+    Lowered(Html.Element("div", attributes, [inner.html]), css.map(scoped(name)) + inner.rules)
+}
+
+private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
     fun all(items: List<Ui<M>>) -> List<Lowered<M>> {
         fun one(each: Ui<M>) -> Lowered<M> {
             lower(each, theme)
@@ -3676,8 +3807,11 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
         look: Look<M>,
         own: List<Attribute<M>>,
         inner: List<Lowered<M>>,
+        extra: List<String> = [],
     ) -> Lowered<M> {
-        css = style_css(look.style, theme)
+        // Rules the widget has besides its style's, which win over them.
+
+        css = extra + style_css(look.style, theme)
         name = if css.is_empty() { "" } else { "s" + digest(css.join("")) }
         classes = if name == "" { "ui-{kind}" } else { "ui-{kind} {name}" }
         attributes = [Attribute.Property("class", classes)] + look_attributes(look) + own
@@ -3708,7 +3842,14 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                     table_rows(all(items), look.style.columns ?? 1),
                 )
                 Role.Quote => element("blockquote", "quote", look, [], all(items))
-                _ => element(role_tag(role, "div"), kind_name, look, [], all(items))
+                _ => element(
+                    role_tag(role, "div"),
+                    kind_name,
+                    look,
+                    [],
+                    all(items),
+                    if kind == Kind.Grid { grid_rows_css(look.style, items, theme) } else { [] },
+                )
             }
         }
         Ui.Words { text, role, look } => {
@@ -3721,13 +3862,17 @@ private fun lower<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             words: Html<M> = Html.Text(text)
             element(role_tag(role, "span"), kind_name, look, [], [Lowered(words, [])])
         }
-        Ui.Picture { source, description, look } => element(
-            "img",
-            "image",
-            look,
-            [Attribute.Property("src", source), Attribute.Property("alt", description)],
-            [],
-        )
+        Ui.Picture { source, description, look, fitting } => {
+            fitted = fitting_css(fitting)
+            element(
+                "img",
+                "image",
+                look,
+                [Attribute.Property("src", source), Attribute.Property("alt", description)],
+                [],
+                if fitted != "" { ["&\{{fitted}}"] } else { [] },
+            )
+        }
         Ui.Press { items, enabled, look, item, expanded } => element(
             "button",
             "button",
@@ -4124,6 +4269,257 @@ private fun menu_place(style: Style) -> Style {
     )
 }
 
+// The style of the element around a widget with styles for its own width
+// (`under`), and that of the widget in it, which fills it: what places the
+// widget among its neighbours goes to the first, all else to the second.
+private fun place_around(style: Style) -> Style {
+    fun sized(place: Style?, of: Style?) -> Style? {
+        place? {
+            of? {
+                place.with(width = of.width, min_width = of.min_width, max_width = of.max_width)
+            } else {
+                place
+            }
+        } else {
+            none
+        }
+    }
+    place = menu_place(style)
+    place.with(
+        width = style.width,
+        min_width = style.min_width,
+        max_width = style.max_width,
+        fill_width = none,
+        narrow = sized(place.narrow, style.narrow),
+        wide = sized(place.wide, style.wide),
+        short = sized(place.short, style.short),
+    )
+}
+
+private fun inside_place(style: Style) -> Style {
+    fun rest(of: Style) -> Style {
+        of.with(
+            margin = none,
+            grow = none,
+            fill_width = none,
+            fill_height = none,
+            order = none,
+            hidden = none,
+            sticky = none,
+            width = none,
+            min_width = none,
+            max_width = none,
+        )
+    }
+    fun part(of: Style?) -> Style? {
+        of? { rest(of) } else { none }
+    }
+    rest(style).with(
+        narrow = part(style.narrow),
+        wide = part(style.wide),
+        short = part(style.short),
+    )
+}
+
+// Whether a grid is given a height, at some size of the window, for its
+// rows to share.
+private fun is_tall(style: Style) -> Bool {
+    fun given(part: Style?) -> Bool {
+        part? { is_tall(part) } else { false }
+    }
+    is_set(style.height) ||
+        is_set(style.window_height) ||
+        is_set(style.grow) ||
+        style.fill_height == true ||
+        given(style.narrow) ||
+        given(style.wide) ||
+        given(style.short)
+}
+
+// The shares of a grid's height its rows take, each the largest `grow` of
+// its widgets (0 for a row with none); empty when none grows.
+private fun row_shares(growth: List<Int>, columns: Int) -> List<Int> {
+    fun largest(row: List<Int>) -> Int {
+        row.fold(0, larger)
+    }
+    shares = chunked(growth, columns).map(largest)
+    if shares.any(grows) { shares } else { [] }
+}
+
+private fun larger(one: Int, other: Int) -> Int {
+    one.maximum(other)
+}
+
+private fun grows(share: Int) -> Bool {
+    share > 0
+}
+
+// The rows of a grid sharing its height by its widgets' `grow`: how many
+// widgets a row holds, which are shown, their order and what they grow by
+// all change with the window, so the rows are written for each of its sizes
+// where they do. In a grid of as many columns as fit, whose rows can't be
+// told, they all take the same share.
+private fun grid_rows_css<M>(style: Style, items: List<Ui<M>>, theme: Theme) -> List<String> {
+    if !is_tall(style) {
+        return []
+    }
+    fun rows_at(narrow: Bool, wide: Bool, short: Bool) -> String {
+        own = at_size(style, narrow, wide, short)
+        fun shown(found: List<Pair<Int, Int>>, item: Ui<M>) -> List<Pair<Int, Int>> {
+            look = look_of(item)
+            at = at_size(look.style, narrow, wide, short)
+            if look.hidden || at.hidden ?? false || floats(item) {
+                found
+            } else {
+                found.append(at.order ?? 0 -> at.grow ?? 0)
+            }
+        }
+        fun order_in(each: Pair<Int, Int>) -> Int {
+            each.first
+        }
+        fun growth_in(each: Pair<Int, Int>) -> Int {
+            each.second
+        }
+        none_yet: List<Pair<Int, Int>> = []
+        growth = items.fold(none_yet, shown).sorted_by(order_in).map(growth_in)
+        fun track(share: Int) -> String {
+            if share > 0 { "{share}fr" } else { "auto" }
+        }
+        shares = row_shares(growth, (own.columns ?? 2).maximum(1))
+        if shares.is_empty() {
+            ""
+        } else if is_set(own.min_column) {
+            "grid-template-rows:none;grid-auto-rows:1fr;"
+        } else {
+            "grid-template-rows:{shares.map(track).join(" ")};"
+        }
+    }
+    plain = rows_at(false, false, false)
+    narrow = rows_at(true, false, false)
+    wide = rows_at(false, true, false)
+    short = rows_at(false, false, true)
+    // What shows at a size no rule is written for yet.
+    fun kept(rows: String) -> String {
+        if short == plain { rows } else { short }
+    }
+    on_narrow = "@media (max-width: {theme.narrow - 1}px)"
+    on_wide = "@media (min-width: {theme.wide}px)"
+    on_short = "(max-height: {theme.short - 1}px)"
+    // Growing widgets fill their row, unless the grid's `align` says else.
+    fun rule(size: String, rows: String, already: String) -> String? {
+        written = if rows == "" { "grid-template-rows:none;" } else { "align-items:stretch;{rows}" }
+        if rows == already { none } else { "{size}\{&\{{written}}}" }
+    }
+    first: String? = if plain == "" { none } else { "&\{align-items:stretch;{plain}}" }
+    [
+        first,
+        rule(on_narrow, narrow, plain),
+        rule(on_wide, wide, plain),
+        rule("@media {on_short}", short, plain),
+        rule("{on_narrow} and {on_short}", rows_at(true, false, true), kept(narrow)),
+        rule("{on_wide} and {on_short}", rows_at(false, true, true), kept(wide)),
+    ].present()
+}
+
+// The same widget with another look.
+private fun relooked<M>(ui: Ui<M>, look: Look<M>) -> Ui<M> {
+    match ui {
+        Ui.Layout { kind, role, items, .. } => Ui.Layout(kind, role, look, items)
+        Ui.Words { text, role, .. } => Ui.Words(text, role, look)
+        Ui.Picture { source, description, fitting, .. } => Ui.Picture(
+            source,
+            description,
+            look,
+            fitting,
+        )
+        Ui.Press { items, enabled, item, expanded, .. } => Ui.Press(
+            items,
+            enabled,
+            look,
+            item,
+            expanded,
+        )
+        Ui.Link { to, items, button, new_tab, .. } => Ui.Link(to, items, look, button, new_tab)
+        Ui.Rule => Ui.Rule(look)
+        Ui.Space { grow, .. } => Ui.Space(grow, look)
+        Ui.Field {
+            value,
+            kind,
+            placeholder,
+            lines,
+            label,
+            error,
+            enabled,
+            changed,
+            submitted,
+            limit,
+            ..
+        } => Ui.Field(
+            value,
+            kind,
+            placeholder,
+            lines,
+            label,
+            error,
+            enabled,
+            changed,
+            submitted,
+            look,
+            limit,
+        )
+        Ui.Check { checked, label, enabled, toggled, switch, .. } => Ui.Check(
+            checked,
+            label,
+            enabled,
+            toggled,
+            switch,
+            look,
+        )
+        Ui.Choice { selected, options, label, enabled, changed, popup, faces, .. } => Ui.Choice(
+            selected,
+            options,
+            label,
+            enabled,
+            changed,
+            popup,
+            faces,
+            look,
+        )
+        Ui.Slider { value, minimum, maximum, step, label, enabled, moved, .. } => Ui.Slider(
+            value,
+            minimum,
+            maximum,
+            step,
+            label,
+            enabled,
+            moved,
+            look,
+        )
+        Ui.Day { value, first, last, label, error, enabled, changed, .. } => Ui.Day(
+            value,
+            first,
+            last,
+            label,
+            error,
+            enabled,
+            changed,
+            look,
+        )
+        Ui.Lazy { count, row_height, build, .. } => Ui.Lazy(count, row_height, build, look)
+        Ui.Rich { spans, role, .. } => Ui.Rich(spans, role, look)
+        Ui.Drawn { scene, width, height, events, .. } => Ui.Drawn(
+            scene,
+            width,
+            height,
+            look,
+            events,
+        )
+        Ui.Fitted { paint, height, events, .. } => Ui.Fitted(paint, height, look, events)
+        Ui.Media { video, source, description, .. } => Ui.Media(video, source, description, look)
+        _ => ui
+    }
+}
+
 // The rest of a menu's style: its button's look.
 private fun menu_face(style: Style) -> Style {
     fun face(of: Style) -> Style {
@@ -4306,19 +4702,27 @@ private fun style_css(style: Style, theme: Theme) -> List<String> {
     fun nested(part: Style?, opening: String, closing: String) -> String? {
         part? {
             // A `min_width` set under it still holds against `grow`.
-            text = declarations(part, style.min_width? { true } else { false })
+            text = declarations(completed(part, style), style.min_width? { true } else { false })
             if text == "" { none } else { "{opening}\{{text}}{closing}" }
         } else {
             none
         }
+    }
+    fun narrowest_last(each: Pair<Int, Style>) -> Int {
+        -each.first
+    }
+    // (Its place is the element around it: see `lower`.)
+    fun placed(each: Pair<Int, Style>) -> String? {
+        nested(inside_place(each.second), "@container (width < {each.first}px)\{&", "}")
     }
     motion = motion_css(style)
     own = declarations(style) + motion.first
     first: String? = if own != "" { "&\{{own}}" } else { none }
     frames: List<String?> = motion.second.map(present_text)
     parts: List<String?> = frames +
+        [first] +
+        (style.under ?? []).sorted_by(narrowest_last).map(placed) +
         [
-            first,
             nested(style.hover, "&:hover", ""),
             nested(style.focused, "&:focus-visible", ""),
             nested(style.pressed, "&:active", ""),
@@ -4328,6 +4732,23 @@ private fun style_css(style: Style, theme: Theme) -> List<String> {
             nested(style.short, "@media (max-height: {theme.short - 1}px)\{&", "}"),
         ]
     parts.present()
+}
+
+// `part`, laid over `style`, with what its CSS would otherwise undo or
+// leave out: a border keeps the frame drawn over it, a frame knows whether
+// there is a border, and the two limits of the height go together.
+private fun completed(part: Style, style: Style) -> Style {
+    limited = is_set(part.max_height) || is_set(part.max_window_height)
+    part.with(
+        border = if is_set(part.frame) { part.border ?? style.border } else { part.border },
+        frame = if is_set(part.border) { part.frame ?? style.frame } else { part.frame },
+        max_height = if limited { part.max_height ?? style.max_height } else { none },
+        max_window_height = if limited {
+            part.max_window_height ?? style.max_window_height
+        } else {
+            none
+        },
+    )
 }
 
 private fun is_none<T>(value: T?) -> Bool {
@@ -4408,14 +4829,14 @@ private fun declarations(style: Style, held_width: Bool = false) -> String {
         pixels("height", style.height) +
         (style.window_height? {
             share = style.window_height * 100.0
-            "height:{share}vh;height:{share}dvh;"
+            "height:{unzoomed("{share}vh")};height:{unzoomed("{share}dvh")};"
         } else {
             ""
         }) +
         pixels("min-width", style.min_width) +
         pixels("max-width", style.max_width) +
         pixels("min-height", style.min_height) +
-        pixels("max-height", style.max_height) +
+        most_css(style.max_height, style.max_window_height) +
         flag(
             style.fill_width,
             if is_none(
@@ -4492,7 +4913,60 @@ private fun declarations(style: Style, held_width: Bool = false) -> String {
             ""
         }) +
         (style.scale? { "scale:{style.scale};" } else { "" }) +
+        (style.zoom? { "zoom:{style.zoom};--ui-zoom:{style.zoom};" } else { "" }) +
+        (style.scroll_color? {
+            "scrollbar-color:{color_css(style.scroll_color)} transparent;"
+        } else {
+            ""
+        }) +
+        flag(style.contain_scroll, "overscroll-behavior:contain;", "overscroll-behavior:auto;") +
+        (style.frame? { frame_css(style.frame, is_set(style.border)) } else { "" }) +
         (style.rotate? { "rotate:{style.rotate}deg;" } else { "" })
+}
+
+// A part of the window's height, undoing the widget's `zoom` (its own, or
+// that of the widget around it).
+private fun unzoomed(length: String) -> String {
+    "calc({length} / var(--ui-zoom, 1))"
+}
+
+// The most height a widget takes: in pixels, as a share of the window, or
+// the smaller of both.
+private fun most_css(height: Int?, share: Float?) -> String {
+    share? {
+        fun limit(unit: String) -> String {
+            part = unzoomed("{share * 100.0}{unit}")
+            most = height? { "min({height}px,{part})" } else { part }
+            "max-height:{most};"
+        }
+        limit("vh") + limit("dvh")
+    } else {
+        height? { "max-height:{height}px;" } else { "" }
+    }
+}
+
+// A painted frame: an image border over the widget's edges. (CSS draws it
+// only around a border, which may be 0 wide.)
+private fun frame_css(frame: Frame, bordered: Bool) -> String {
+    (if bordered { "" } else { "border:0 solid;" }) +
+        "border-image:url(\"{css_string(frame.source)}\") {frame.slice} / {frame.width}px stretch;"
+}
+
+// How a picture fits its box, as CSS (nothing for one stretched, as
+// browsers do); for emails too.
+fun fitting_css(fitting: Fitting) -> String {
+    match fitting.fit {
+        Fit.Stretch => ""
+        _ => "object-fit:{fit_css(fitting.fit)};object-position:{percent(fitting.center_x)}% {percent(fitting.center_y)}%;"
+    }
+}
+
+private fun fit_css(fit: Fit) -> String {
+    match fit {
+        Fit.Stretch => "fill"
+        Fit.Cover => "cover"
+        Fit.Contain => "contain"
+    }
 }
 
 // A style's transition and animations as CSS: its declarations, and the
@@ -4595,16 +5069,26 @@ private fun backdrop_css(gradient: Gradient?, texture: Texture?) -> String {
         return ""
     }
     sizes = texture? {
-        size = if !texture.tile {
+        fit = texture.fit ?? Fit.Stretch
+        once = !texture.tile || is_set(texture.fit)
+        size = if !once {
+            texture.size? { "{texture.size}px auto" } else { "auto" }
+        } else if fit == Fit.Stretch {
             "100% 100%"
         } else {
-            texture.size? { "{texture.size}px auto" } else { "auto" }
+            fit_css(fit)
         }
-        repeat = if texture.tile { "repeat" } else { "no-repeat" }
-        shade? {
-            "background-size:{size},auto;background-repeat:{repeat},no-repeat;"
+        repeat = if once { "no-repeat" } else { "repeat" }
+        // (The gradient under it fills the widget: where it is says nothing.)
+        place = if fit == Fit.Stretch {
+            ""
         } else {
-            "background-size:{size};background-repeat:{repeat};"
+            "background-position:{percent(texture.center_x)}% {percent(texture.center_y)}%;"
+        }
+        shade? {
+            "background-size:{size},auto;background-repeat:{repeat},no-repeat;{place}"
+        } else {
+            "background-size:{size};background-repeat:{repeat};{place}"
         }
     } else {
         ""
@@ -4793,6 +5277,19 @@ private fun base_rules() -> List<BaseRule> {
         ),
         BaseRule(["stack"], ".ui-stack\{display:grid;margin:0}.ui-stack>*\{grid-area:1/1}"),
         BaseRule(["scroll"], ".ui-scroll\{overflow:auto}"),
+        // Thin bars, in the text's color over what is behind: the browser's
+        // own are wide, and light on a dark panel.
+        BaseRule(
+            ["scroll", "lazy", "dialog", "pre"],
+            ".ui-scroll,.ui-lazy,.ui-dialog,.ui-pre\{scrollbar-width:thin;" +
+                "scrollbar-color:color-mix(in srgb,currentColor 35%,transparent) transparent}",
+        ),
+        // The place of a widget with styles for its own width (`under`).
+        BaseRule(
+            ["place"],
+            ".ui-place\{container-type:inline-size;width:100%;display:flex;flex-direction:column}" +
+                ".ui-place>*\{flex:1 0 auto}",
+        ),
         BaseRule(
             ["column"],
             "ul.ui-column,ol.ui-column\{padding-left:1.5em}li.ui-column\{display:list-item}",
@@ -4922,7 +5419,7 @@ private fun base_rules() -> List<BaseRule> {
             ".ui-dialog\{display:flex;flex-direction:column;align-items:flex-start;gap:12px;" +
                 "background:var(--ui-surface);color:var(--ui-on-surface);" +
                 "border-radius:var(--ui-corner);padding:24px;width:480px;max-width:100%;" +
-                "max-height:100%;overflow:auto;box-shadow:{shadow_css(3)}}" +
+                "max-height:100%;overflow:auto;overscroll-behavior:contain;box-shadow:{shadow_css(3)}}" +
                 ".ui-dialog:focus\{outline:none}",
         ),
         BaseRule(
@@ -4984,6 +5481,7 @@ private fun theme_variables(theme: Theme) -> String {
         theme.outline,
         theme.error,
         accent_of(theme),
+        card_of(theme),
     ]
     fun variable(found: String, index: Int) -> String {
         name = token_names().get(index) ?? ""
@@ -5408,7 +5906,13 @@ private fun shown_in<S, M>(app: App<S, M>, desk: Desk<S>) -> Ui<M> {
     }
     kept = ui_kept(app, desk.state, desk.location, like, make)
     ui = kept.first() ?? view_at(app, desk.state, desk.location)
-    if desk.system_menus { ui } else { barred(app, desk.state, ui) }
+    grounded(if desk.system_menus { ui } else { barred(app, desk.state, ui) })
+}
+
+// A view that is a dialog or a toast alone, in a column that holds it: they
+// are drawn over what holds them.
+private fun grounded<M>(ui: Ui<M>) -> Ui<M> {
+    if floats(ui) { Ui.Layout(Kind.Column, Role.Plain, Look(), [ui]) } else { ui }
 }
 
 // The menus for the system's menu bar, a line for each menu, item and
@@ -6050,6 +6554,7 @@ private fun blend(from: Style, to: Style, part: Float, theme: Theme, onto: Style
         shift_x = whole_value(from.shift_x, to.shift_x, 0, onto.shift_x),
         shift_y = whole_value(from.shift_y, to.shift_y, 0, onto.shift_y),
         scale = float(from.scale, to.scale, 1.0, onto.scale),
+        zoom = float(from.zoom, to.zoom, 1.0, onto.zoom),
         rotate = float(from.rotate, to.rotate, 0.0, onto.rotate),
         saturation = float(from.saturation, to.saturation, 1.0, onto.saturation),
         letter_spacing = float(from.letter_spacing, to.letter_spacing, 0.0, onto.letter_spacing),
@@ -6523,17 +7028,37 @@ private fun picture_read<S, M>(app: App<S, M>, source: String) -> (Bytes?) -> Fe
     read
 }
 
-// The sources of the images in `ui` (pictures and textures), in order.
+// The sources of the images in `ui` (pictures, textures and frames), in order.
 private fun picture_sources<M>(ui: Ui<M>) -> List<String> {
     picture: List<String> = match ui {
         Ui.Picture { source, .. } => [source]
         _ => []
     }
     style = look_of(ui).style
-    fun textures(each: Style?) -> List<String> {
-        each? { each.texture? { [each.texture.source] } else { [] } } else { [] }
+    fun painted_by(each: Style?) -> List<String> {
+        each? {
+            (each.texture? { [each.texture.source] } else { [] }) +
+                (each.frame? { [each.frame.source] } else { [] })
+        } else {
+            []
+        }
     }
-    own = picture + textures(style) + textures(style.hover) + textures(style.pressed)
+    fun under(each: Pair<Int, Style>) -> List<String> {
+        painted_by(each.second)
+    }
+    laid_over = [
+        style.hover,
+        style.pressed,
+        style.focused,
+        style.disabled,
+        style.narrow,
+        style.wide,
+        style.short,
+    ]
+    own = picture +
+        painted_by(style) +
+        laid_over.flat_map(painted_by) +
+        (style.under ?? []).flat_map(under)
     fun add(sofar: List<String>, each: Ui<M>) -> List<String> {
         sofar + picture_sources(each)
     }
@@ -7928,14 +8453,27 @@ private fun bar_at<M>(hits: List<Hit<M>>, point: Point) -> Hit<M>? {
 
 // The bar of a scrolling area that does not show all it holds: a thin
 // rounded thumb, wider and darker under the pointer or dragged.
-private fun bar_drawings<M>(hit: Hit<M>, offset: Float, scope: Scope) -> List<Drawing<Felt<M>>> {
+//
+// In `color`, or else see-through in the color of the text around it
+// (`ink`).
+private fun bar_drawings<M>(
+    hit: Hit<M>,
+    offset: Float,
+    scope: Scope,
+    ink: Color,
+    color: Color? = none,
+) -> List<Drawing<Felt<M>>> {
     if hit.scroll <= 0.0 || hit.height <= 0.0 {
         return []
     }
     thumb = bar_thumb(hit, offset)
     lit = on_bar(hit, scope.pointer) || scope.dragging == hit.path
     across = if lit { 8.0 } else { 6.0 }
-    color = painted(scope.theme.on_surface, scope.theme, if lit { 0.55 } else { 0.35 })
+    shade = color? {
+        painted(color, scope.theme, 1.0)
+    } else {
+        painted(ink, scope.theme, if lit { 0.55 } else { 0.35 })
+    }
     [
         plain_rectangle(
             thumb.x + thumb.width - across - 2.0,
@@ -7943,7 +8481,7 @@ private fun bar_drawings<M>(hit: Hit<M>, offset: Float, scope: Scope) -> List<Dr
             across,
             (thumb.height - 4.0).maximum(0.0),
             across / 2.0,
-            color,
+            shade,
         ),
     ]
 }
@@ -8024,6 +8562,42 @@ private class Scope {
     today: String = ""
     turned: Int = 0
     language: String = ""
+    // How much larger the widgets here are drawn than they are laid out
+    // (their styles' `zoom`), and the last widget that set it: all but
+    // `window` is in their own pixels.
+    zoom: Float = 1.0
+    zoomed: String? = none
+
+    // The window, in the pixels of the widgets here.
+    fun room() -> Size {
+        self.window.with(
+            width = self.window.width / self.zoom,
+            height = self.window.height / self.zoom,
+        )
+    }
+
+    // For the widget at `path`, drawn `zoom` times as large, and all in it.
+    fun zoomed_in(zoom: Float, path: String) -> Scope {
+        self.with(
+            pointer = Point(self.pointer.x / zoom, self.pointer.y / zoom),
+            view = Area(
+                self.view.x / zoom,
+                self.view.y / zoom,
+                self.view.width / zoom,
+                self.view.height / zoom,
+            ),
+            holder_bottom = self.holder_bottom / zoom,
+            zoom = self.zoom * zoom,
+            zoomed = path,
+        )
+    }
+}
+
+// How many times larger a widget is drawn than laid out: 1.0 when its style
+// has no `zoom`, or once it is in the scope that has it.
+private fun zoom_of(style: Style, path: String, scope: Scope) -> Float {
+    zoom = style.zoom ?? 1.0
+    if scope.zoomed == path || zoom <= 0.0 { 1.0 } else { zoom }
 }
 
 // What a widget passes on to the widgets inside it: its text's look, and
@@ -8162,10 +8736,15 @@ private fun lay_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
     inner_width = (window.width - safe.left - safe.right).maximum(0.0)
     inner_height = (window.height - safe.top - safe.bottom).maximum(0.0)
     style = styled(ui, pen, scope)
-    margin = pixels(style.margin, 0.0)
+    zoom = zoom_of(style, "", scope)
+    margin = pixels(style.margin, 0.0) * zoom
     // As a block of a page: as wide as the window (or its own width).
-    own = floated(style.width) ??
-        (floated(style.max_width) ?? inner_width).minimum(inner_width - 2.0 * margin)
+    most = style.max_width? { style.max_width.to_float() * zoom } else { inner_width }
+    own = style.width? {
+        style.width.to_float() * zoom
+    } else {
+        most.minimum(inner_width - 2.0 * margin)
+    }
     measured = measure(ui, pen, scope, "", own + 2.0 * margin)
     width = own + 2.0 * margin
     height = if style.fill_height ?? false {
@@ -8180,20 +8759,53 @@ private fun lay_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
     window_hit = Hit("", 0.0, 0.0, window.width, window.height, [], "", room, blank)
     laid = place(ui, pen, scope, "", safe.left, safe.top - offset, width, height)
     fun float(found: Laid<M>, entry: Pair<String, Ui<M>>) -> Laid<M> {
-        found.then(layer_laid(entry.second, pen, scope, entry.first))
+        // (As large as what holds it is drawn.)
+        around = zoom_around(ui, entry.first, "", pen, scope)
+        if around == 1.0 {
+            return found.then(layer_laid(entry.second, pen, scope, entry.first))
+        }
+        inside = scope.zoomed_in(around, "")
+        found.then(enlarged(layer_laid(entry.second, pen, inside, entry.first), around))
     }
     floating = layers_in(ui, "").fold(laid, float)
     under: List<Hit<M>> = if floating.modal { [] } else { [window_hit] + floating.hits }
     all_hits = under + floating.over_hits
     Laid(
         floating.drawings +
-            bar_drawings(window_hit, offset, scope) +
+            bar_drawings(window_hit, offset, scope, theme.on_surface) +
             floating.over +
             tip_drawings(all_hits, desk, pen, theme),
         all_hits,
         boxes = [window_hit] + floating.boxes,
         looks = floating.looks,
     )
+}
+
+// How much larger than laid out what holds the widget at `target` is
+// drawn: the `zoom` of `ui`, at `path`, and of all between them.
+private fun zoom_around<M>(
+    ui: Ui<M>,
+    target: String,
+    path: String,
+    pen: Pen,
+    scope: Scope,
+) -> Float {
+    if !target.starts_with("{path}/") {
+        return 1.0
+    }
+    items = children_of(ui)
+    fun inner(found: Float, index: Int) -> Float {
+        match items.get(index) {
+            none => found
+            item => {
+                id = look_of(item).id
+                name = if id != "" { id } else { "{index}" }
+                found * zoom_around(item, target, "{path}/{name}", pen, scope)
+            }
+        }
+    }
+    zoom = (0..items.length()).fold(1.0, inner)
+    zoom * (at_width(look_of(ui).style, scope).zoom ?? 1.0)
 }
 
 // The tooltip showing, if one does: a small dark box under the pointer
@@ -8273,6 +8885,8 @@ private fun painted(color: Color, theme: Theme, opacity: Float) -> Color {
             theme.outline
         } else if index == 6.0 {
             theme.error
+        } else if index == 8.0 {
+            card_of(theme)
         } else {
             accent_of(theme)
         }
@@ -8289,6 +8903,15 @@ private fun accent_of(theme: Theme) -> Color {
     } else {
         painted(accent, theme, 1.0)
     }
+}
+
+// A theme's color for cards, as a color: its page's color when it is
+// `theme().card` itself, or an accent that is.
+private fun card_of(theme: Theme) -> Color {
+    card = theme.card
+    circular = card.alpha < 0.0 &&
+        (card.red == 8.0 || card.red == 7.0 && theme.accent.alpha < 0.0 && theme.accent.red == 8.0)
+    if circular { painted(theme.surface, theme, 1.0) } else { painted(card, theme, 1.0) }
 }
 
 // `color` moved toward white (`amount` above 0) or black (below), as the
@@ -8319,6 +8942,8 @@ private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
         )
         Ui.Layout { kind, role, .. } => match kind {
             Kind.Row => Style(align = Align.Center)
+            // (At the top of their rows, or filling them: see `grid_items`.)
+            Kind.Grid => Style()
             _ => Style(align = Align.Start)
         }
         Ui.Press => button_look(own, theme, pen.size)
@@ -8366,10 +8991,22 @@ private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
     } else {
         wide
     }
-    found = short.window_height? {
-        short.with(height = whole(scope.window.height * short.window_height, 0))
+    // (In whole pixels, under the window's own height when zoomed: the page
+    // must not scroll for a part of a pixel.)
+    fun part_of_window(share: Float) -> Int {
+        part = scope.window.height * share / scope.zoom
+        whole(if scope.zoom == 1.0 { part } else { (part + 0.001).floor() }, 0)
+    }
+    tall = short.window_height? {
+        short.with(height = part_of_window(short.window_height))
     } else {
         short
+    }
+    found = tall.max_window_height? {
+        limit = part_of_window(tall.max_window_height)
+        tall.with(max_height = limit.minimum(tall.max_height ?? limit))
+    } else {
+        tall
     }
     match ui {
         Ui.Press { enabled, .. } => if enabled {
@@ -8413,11 +9050,45 @@ private fun room_style<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
         _ => false
     }
     changes = is_set(own.narrow) || is_set(own.wide) || is_set(own.short)
-    if code || changes || is_set(own.disabled) {
-        styled(ui, pen, scope)
+    found = if code || changes || is_set(own.disabled) { styled(ui, pen, scope) } else { own }
+    // One with styles for its own width takes that of its place.
+    filling = if is_set(own.under) && is_none(found.width) {
+        found.with(fill_width = true)
     } else {
-        own
+        found
     }
+    filling.zoom? {
+        zoom = filling.zoom
+        fun larger(value: Int?) -> Int? {
+            value? { whole(value.to_float() * zoom, value) } else { none }
+        }
+        filling.with(max_width = larger(filling.max_width), margin = larger(filling.margin))
+    } else {
+        filling
+    }
+}
+
+// The widget in the style it has where it is `width` wide: with those of
+// `under` that are for wider ones laid over its own, the widest first.
+private fun at_place<M>(ui: Ui<M>, width: Float) -> Ui<M> {
+    look = look_of(ui)
+    style = look.style
+    limits = style.under ?? []
+    if limits.is_empty() || floats(ui) || is_menu(ui) || is_target(ui) {
+        return ui
+    }
+    fun fits(each: Pair<Int, Style>) -> Bool {
+        width < each.first.to_float()
+    }
+    fun narrowest_last(each: Pair<Int, Style>) -> Int {
+        -each.first
+    }
+    fun laid(found: Style, each: Pair<Int, Style>) -> Style {
+        found.merge(inside_place(each.second))
+    }
+    filling = if is_set(style.width) { style } else { style.with(fill_width = true) }
+    found = limits.filter(fits).sorted_by(narrowest_last).fold(filling, laid)
+    relooked(ui, look.with(style = found.with(under = none)))
 }
 
 // The pen a widget writes with and passes on.
@@ -8526,21 +9197,20 @@ private class Placed<M> {
 // A style with its narrow, wide or short part laid over it, for the window's
 // size.
 private fun at_width(style: Style, scope: Scope) -> Style {
-    narrow = if scope.window.width < scope.theme.narrow.to_float() {
-        laid_over(style, style.narrow)
-    } else {
-        style
-    }
-    wide = if scope.window.width >= scope.theme.wide.to_float() {
-        laid_over(narrow, style.wide)
-    } else {
-        narrow
-    }
-    if scope.window.height < scope.theme.short.to_float() {
-        laid_over(wide, style.short)
-    } else {
-        wide
-    }
+    window = scope.window
+    theme = scope.theme
+    at_size(
+        style,
+        window.width < theme.narrow.to_float(),
+        window.width >= theme.wide.to_float(),
+        window.height < theme.short.to_float(),
+    )
+}
+
+private fun at_size(style: Style, narrow: Bool, wide: Bool, short: Bool) -> Style {
+    first = if narrow { laid_over(style, style.narrow) } else { style }
+    second = if wide { laid_over(first, style.wide) } else { first }
+    if short { laid_over(second, style.short) } else { second }
 }
 
 // Whether a widget is drawn over the window rather than in its place: a
@@ -8659,10 +9329,23 @@ private fun measure<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, room: Fl
         return measure(fallback_of(ui), pen, scope, path, room)
     }
     style = moving(styled(ui, pen, scope), path, scope)
-    inner_pen = pen_of(ui, style, pen)
-    edges = edges_of(ui, style, inner_pen)
+    zoom = zoom_of(style, path, scope)
+    if zoom != 1.0 {
+        size = measure(ui, pen, scope.zoomed_in(zoom, path), path, room / zoom)
+        return Size(size.width * zoom, size.height * zoom)
+    }
     margin = pixels(style.margin, 0.0)
     box_room = (room - 2.0 * margin).maximum(0.0)
+    if is_set(style.under) {
+        own = clamped(
+            floated(style.width) ?? box_room,
+            floated(style.min_width),
+            floated(style.max_width),
+        )
+        return measure(at_place(ui, own), pen, scope, path, room)
+    }
+    inner_pen = pen_of(ui, style, pen)
+    edges = edges_of(ui, style, inner_pen)
     fixed = floated(style.width)
     across = fixed ?? clamped(box_room, none, floated(style.max_width))
     content = content_size(
@@ -8715,7 +9398,12 @@ private fun content_size<M>(
                 match floated(style.width) {
                     none => match floated(style.height) {
                         none => {
-                            wide = natural.width.minimum(room)
+                            // (Less wide too where its height is limited.)
+                            limit = floated(style.max_height) ?? natural.height
+                            wide = natural
+                                .width
+                                .minimum(room)
+                                .minimum(if ratio > 0.0 { limit / ratio } else { room })
                             Size(wide, wide * ratio)
                         }
                         tall => Size(if ratio > 0.0 { tall / ratio } else { 0.0 }, tall)
@@ -8820,13 +9508,39 @@ private fun content_size<M>(
                                 found + (if growing { 0.0 } else { size.width })
                             }
                         }
-                        Size((0..sizes.length()).fold(0.0, across) + gaps, sizes.fold(0.0, tallest))
+                        own_widths = entries.any(has_own_widths)
+                        heights = if own_widths {
+                            widths = row_widths(entries, sizes, pen, scope, room, gap).first
+                            fun at(index: Int) -> Size {
+                                size = sizes.get(index) ?? Size(0.0, 0.0)
+                                entry = entries.get(index)
+                                wide = widths.get(index) ?? size.width
+                                entry? {
+                                    measure(entry.second, pen, scope, entry.first, wide)
+                                } else {
+                                    size
+                                }
+                            }
+                            (0..sizes.length()).map(at).to_list()
+                        } else {
+                            sizes
+                        }
+                        Size(
+                            (0..sizes.length()).fold(0.0, across) + gaps,
+                            heights.fold(0.0, tallest),
+                        )
                     }
                 }
                 _ => Size(sizes.fold(0.0, widest), sizes.fold(0.0, downward) + gaps)
             }
         }
     }
+}
+
+// Whether a widget has styles for its own width: as tall as it is in the
+// width its row gives it.
+private fun has_own_widths<M>(entry: Pair<String, Ui<M>>) -> Bool {
+    is_set(look_of(entry.second).style.under)
 }
 
 private fun along(line: List<Size>, gap: Float) -> Float {
@@ -8945,7 +9659,20 @@ private fun place<M>(
     }
     // As it shows now, partway through a transition or an animation.
     base = moving(unmoved, path, scope)
+    zoom = zoom_of(base, path, scope)
+    if zoom != 1.0 {
+        // Laid out in its own pixels, then drawn larger or smaller.
+        inside = scope.zoomed_in(zoom, path)
+        return enlarged(
+            place(ui, pen, inside, path, x / zoom, y / zoom, width / zoom, height / zoom),
+            zoom,
+        )
+    }
     margin = pixels(base.margin, 0.0)
+    if is_set(base.under) {
+        own = at_place(ui, (width - 2.0 * margin).maximum(0.0))
+        return place(own, pen, scope, path, x, y, width, height)
+    }
     left = x + margin
     top = y + margin
     across = (width - 2.0 * margin).maximum(0.0)
@@ -9001,10 +9728,18 @@ private fun place<M>(
     } else {
         shadow_drawings(style.shadow ?? 0, left, top, across, down, corner, opacity)
     }
-    border = style.border? {
+    no_line = Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0)
+    line = style.border? {
         Stroke(painted(style.border.color, theme, opacity), style.border.width.to_float())
     } else {
-        Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0)
+        no_line
+    }
+    // (A painted frame takes the place of the border's line.)
+    border = if is_set(style.frame) { no_line } else { line }
+    framed: List<Drawing<Felt<M>>> = style.frame? {
+        frame_drawings(style.frame, scope, Area(left, top, across, down))
+    } else {
+        []
     }
     no_clicks: List<Click<Felt<M>>> = []
     fill = style.background? {
@@ -9037,9 +9772,9 @@ private fun place<M>(
         []
     }
     outlined: List<Drawing<Felt<M>>> = style.outline? {
-        line = style.outline.width.to_float()
-        out = style.outline.offset.to_float() + line / 2.0
-        if line > 0.0 {
+        thick = style.outline.width.to_float()
+        out = style.outline.offset.to_float() + thick / 2.0
+        if thick > 0.0 {
             [
                 Drawing.Rectangle(
                     left - out,
@@ -9048,7 +9783,7 @@ private fun place<M>(
                     down + 2.0 * out,
                     (corner + out).maximum(0.0),
                     clear,
-                    Stroke(painted(style.outline.color, theme, opacity), line),
+                    Stroke(painted(style.outline.color, theme, opacity), thick),
                     no_clicks,
                 ),
             ]
@@ -9107,7 +9842,7 @@ private fun place<M>(
         hit.with(text_x = inner_x, text_y = inner_y)
     }
     own = Laid(
-        shadow + boxed + outlined + ring,
+        shadow + boxed + framed + outlined + ring,
         hits.map(starting),
         boxes = boxes,
         looks = followed,
@@ -9168,22 +9903,12 @@ private fun place<M>(
             inner_width,
             inner_height,
         )
-        Ui.Picture { source, description, .. } => {
+        Ui.Picture { source, description, fitting, .. } => {
             match scope.pictures.get(source) {
                 none => {}
                 read => {
-                    white = Color(1.0, 1.0, 1.0)
-                    image = Drawing.Sprite(
-                        read,
-                        inner_x,
-                        inner_y,
-                        inner_width,
-                        inner_height,
-                        none,
-                        white,
-                        no_clicks,
-                    )
-                    return Laid([image], [])
+                    room = Area(inner_x, inner_y, inner_width, inner_height)
+                    return Laid([fitted_sprite(read, room, fitting)], [])
                 }
             }
             // An image not read (yet): its box, outlined, with the
@@ -9364,6 +10089,12 @@ private fun transformed<M>(
         laid.boxes.map(moved),
         laid.looks,
     )
+}
+
+// What is laid out in pixels `zoom` times as large as the window's, drawn
+// in the window's.
+private fun enlarged<M>(laid: Laid<M>, zoom: Float) -> Laid<M> {
+    transformed(laid, Style(scale = zoom), 0.0, 0.0, 0.0, 0.0)
 }
 
 // Drawings with their colors made more or less colorful (`amount`: 0.0
@@ -9601,6 +10332,90 @@ private fun backdrop_drawings<M>(
     shaded + textured + inset
 }
 
+// A picture in the box `area`, as its `fitting` says.
+private fun fitted_sprite<M>(image: Bytes, area: Area, fitting: Fitting) -> Drawing<Felt<M>> {
+    no_clicks: List<Click<Felt<M>>> = []
+    fun drawn(at: Area, part: Area?) -> Drawing<Felt<M>> {
+        white = Color(1.0, 1.0, 1.0)
+        Drawing.Sprite(image, at.x, at.y, at.width, at.height, part, white, no_clicks)
+    }
+    natural = image_size(image) ?? Size(0.0, 0.0)
+    if fitting.fit == Fit.Stretch ||
+        natural.width <= 0.0 ||
+        natural.height <= 0.0 ||
+        area.width <= 0.0 ||
+        area.height <= 0.0 {
+        return drawn(area, none)
+    }
+    across = area.width / natural.width
+    down = area.height / natural.height
+    if fitting.fit == Fit.Cover {
+        scale = across.maximum(down)
+        width = area.width / scale
+        height = area.height / scale
+        x = (natural.width - width) * fitting.center_x
+        y = (natural.height - height) * fitting.center_y
+        drawn(area, Area(x, y, width, height))
+    } else {
+        scale = across.minimum(down)
+        width = natural.width * scale
+        height = natural.height * scale
+        x = area.x + (area.width - width) * fitting.center_x
+        y = area.y + (area.height - height) * fitting.center_y
+        drawn(Area(x, y, width, height), none)
+    }
+}
+
+// A painted frame over the box `area` (once its picture is read): the four
+// corners as they are, the four sides stretched between them. In a box too
+// small for it, the frame is made thinner.
+private fun frame_drawings<M>(frame: Frame, scope: Scope, area: Area) -> List<Drawing<Felt<M>>> {
+    image = match scope.pictures.get(frame.source) {
+        none => return []
+        read => read
+    }
+    natural = image_size(image) ?? Size(0.0, 0.0)
+    cut = frame.slice.to_float().minimum(natural.width / 2.0).minimum(natural.height / 2.0)
+    thick = frame.width.to_float().minimum(area.width / 2.0).minimum(area.height / 2.0)
+    if cut <= 0.0 || thick <= 0.0 {
+        return []
+    }
+    no_clicks: List<Click<Felt<M>>> = []
+    // Where each of the three columns (or rows) starts and how long it is.
+    fun bands(start: Float, length: Float, edge: Float) -> List<Pair<Float, Float>> {
+        [start -> edge, start + edge -> length - 2.0 * edge, start + length - edge -> edge]
+    }
+    to_x = bands(area.x, area.width, thick)
+    to_y = bands(area.y, area.height, thick)
+    from_x = bands(0.0, natural.width, cut)
+    from_y = bands(0.0, natural.height, cut)
+    fun piece(found: List<Drawing<Felt<M>>>, index: Int) -> List<Drawing<Felt<M>>> {
+        nothing = 0.0 -> 0.0
+        across = to_x.get(index % 3) ?? nothing
+        down = to_y.get(index / 3) ?? nothing
+        of_x = from_x.get(index % 3) ?? nothing
+        of_y = from_y.get(index / 3) ?? nothing
+        seen = across.second > 0.0 && down.second > 0.0 && of_x.second > 0.0 && of_y.second > 0.0
+        if index == 4 || !seen {
+            return found
+        }
+        found.append(
+            Drawing.Sprite(
+                image,
+                across.first,
+                down.first,
+                across.second,
+                down.second,
+                Area(of_x.first, of_y.first, of_x.second, of_y.second),
+                Color(1.0, 1.0, 1.0),
+                no_clicks,
+            ),
+        )
+    }
+    none_yet: List<Drawing<Felt<M>>> = []
+    (0..9).fold(none_yet, piece)
+}
+
 // A texture's image tiled over a box (at most 400 tiles), or stretched
 // over it, cut to its round corners.
 private fun texture_drawings<M>(
@@ -9622,18 +10437,10 @@ private fun texture_drawings<M>(
     if natural.width <= 0.0 || natural.height <= 0.0 || width <= 0.0 || height <= 0.0 {
         return []
     }
-    if !texture.tile {
-        stretched: Drawing<Felt<M>> = Drawing.Sprite(
-            image,
-            x,
-            y,
-            width,
-            height,
-            none,
-            white,
-            no_clicks,
-        )
-        return [Drawing.Clip(Area(x, y, width, height), [stretched], corner)]
+    if !texture.tile || is_set(texture.fit) {
+        fitting = Fitting(texture.fit ?? Fit.Stretch, texture.center_x, texture.center_y)
+        once: Drawing<Felt<M>> = fitted_sprite(image, Area(x, y, width, height), fitting)
+        return [Drawing.Clip(Area(x, y, width, height), [once], corner)]
     }
     tile_width = floated(texture.size) ?? natural.width
     tile_height = tile_width * natural.height / natural.width
@@ -9937,7 +10744,7 @@ private fun laid_items<M>(
             scroller = Hit(path, x, y, width, height, [], "", room, ui)
             Laid(
                 [Drawing.Clip(Area(x, y, width, height), laid.drawings)] +
-                    bar_drawings(scroller, offset, scope),
+                    bar_drawings(scroller, offset, scope, pen.color, style.scroll_color),
                 [scroller] + laid.hits,
                 laid.over,
                 laid.over_hits,
@@ -9946,7 +10753,7 @@ private fun laid_items<M>(
                 laid.looks,
             )
         }
-        Kind.Grid => grid_items(ui, entries, style, pen, scope, x, y, width, gap)
+        Kind.Grid => grid_items(ui, entries, style, pen, scope, x, y, width, height, gap)
         _ => column_items(entries, pen, scope, x, y, width, height, gap, align, justify, marker)
     }
 }
@@ -10020,29 +10827,10 @@ private fun column_items<M>(
     total_growth = growth.fold(0, summed)
     used = sizes.fold(0.0, downward) + gap * (entries.length() - 1).maximum(0).to_float()
     left_over = (height - used).maximum(0.0)
-    // What each share of growth is worth: growing widgets have the same
-    // height for the same `grow`, whatever they hold, but none is less tall
-    // than what it holds.
-    fun share_of(held: Int, last: Float) -> Float {
-        fun kept(found: Pair<Float, Int>, index: Int) -> Pair<Float, Int> {
-            grow = growth.get(index) ?? 0
-            size = sizes.get(index) ?? Size(0.0, 0.0)
-            if grow == 0 {
-                found
-            } else if size.height > last * grow.to_float() {
-                found
-            } else {
-                found.first + size.height -> found.second + grow
-            }
-        }
-        sharing = (0..sizes.length()).fold(0.0 -> 0, kept)
-        if sharing.second == 0 {
-            return last
-        }
-        share = (left_over + sharing.first) / sharing.second.to_float()
-        if held == 0 || sharing.second == held { share } else { share_of(sharing.second, share) }
+    fun height_of(size: Size) -> Float {
+        size.height
     }
-    share = if total_growth > 0 && left_over > 0.0 { share_of(0, height) } else { 0.0 }
+    share = share_of(growth, sizes.map(height_of), left_over, height)
     spacing = if total_growth > 0 {
         0.0 -> 0.0
     } else {
@@ -10097,6 +10885,39 @@ private fun column_items<M>(
     (0..entries.length()).fold(y + spacing.first -> start, add).second
 }
 
+// What each share of growth is worth in a height, with `left_over` of it
+// free over what the widgets (or a grid's rows) hold, `heights`: those that
+// grow have the same height for the same share, whatever they hold, but none
+// is less tall than what it holds. 0.0 when none grows.
+private fun share_of(
+    growth: List<Int>,
+    heights: List<Float>,
+    left_over: Float,
+    height: Float,
+) -> Float {
+    if left_over <= 0.0 || !growth.any(grows) {
+        return 0.0
+    }
+    fun fitted(held: Int, last: Float) -> Float {
+        fun kept(found: Pair<Float, Int>, index: Int) -> Pair<Float, Int> {
+            grow = growth.get(index) ?? 0
+            own = heights.get(index) ?? 0.0
+            if grow == 0 || own > last * grow.to_float() {
+                found
+            } else {
+                found.first + own -> found.second + grow
+            }
+        }
+        sharing = (0..heights.length()).fold(0.0 -> 0, kept)
+        if sharing.second == 0 {
+            return last
+        }
+        share = (left_over + sharing.first) / sharing.second.to_float()
+        if held == 0 || sharing.second == held { share } else { fitted(sharing.second, share) }
+    }
+    fitted(0, height)
+}
+
 // A row's widgets: side by side, growing widgets sharing the room left,
 // the others shrunk in proportion when they do not fit.
 private fun row_items<M>(
@@ -10115,10 +10936,61 @@ private fun row_items<M>(
         measure(entry.second, pen, scope, entry.first, width)
     }
     sizes = entries.map(measured)
-    fun grows(entry: Pair<String, Ui<M>>) -> Int {
+    fun grow_in(entry: Pair<String, Ui<M>>) -> Int {
         grow_of(entry.second, pen, scope)
     }
-    growth = entries.map(grows)
+    growth = entries.map(grow_in)
+    total_growth = growth.sum()
+    shared = row_widths(entries, sizes, pen, scope, width, gap)
+    widths = shared.first
+    unused = shared.second
+    // (Something is left when all that grow are as wide as they may be.)
+    spacing = if total_growth > 0 && unused < 0.01 {
+        0.0 -> 0.0
+    } else {
+        spread(justify, unused, entries.length())
+    }
+    fun add(found: Pair<Float, Laid<M>>, index: Int) -> Pair<Float, Laid<M>> {
+        match entries.get(index) {
+            none => found
+            entry => {
+                child = entry.second
+                child_style = room_style(child, pen, scope)
+                size = sizes.get(index) ?? Size(0.0, 0.0)
+                grow = growth.get(index) ?? 0
+                w = widths.get(index) ?? 0.0
+                // Its height for the width it got.
+                tall = if w < size.width || grow > 0 {
+                    measure(child, pen, scope, entry.first, w).height
+                } else {
+                    size.height
+                }
+                stretched = align == Align.Stretch || child_style.fill_height ?? false
+                h = if stretched { height } else { tall }
+                at_y = y + offset_for(align, height - h)
+                laid = place(child, pen, scope, entry.first, found.first, at_y, w, h)
+                found.first + w + gap + spacing.second -> found.second.then(laid)
+            }
+        }
+    }
+    start = nothing_laid(entries)
+    (0..entries.length()).fold(x + spacing.first -> start, add).second
+}
+
+// How wide each of a row's widgets is, and the room left over: those that
+// grow share what the others leave, and these shrink when they do not fit.
+private fun row_widths<M>(
+    entries: List<Pair<String, Ui<M>>>,
+    sizes: List<Size>,
+    pen: Pen,
+    scope: Scope,
+    width: Float,
+    gap: Float,
+) -> Pair<List<Float>, Float> {
+    fun grow_in(entry: Pair<String, Ui<M>>) -> Int {
+        grow_of(entry.second, pen, scope)
+    }
+    growth = entries.map(grow_in)
     fun summed(found: Int, each: Int) -> Int {
         found + each
     }
@@ -10140,42 +11012,15 @@ private fun row_items<M>(
     }
     unset: List<Float?> = growth.map(no_width)
     grown = grown_widths(growth, entries.map(most), unset, left_over.maximum(0.0))
-    // (Something is left when all that grow are as wide as they may be.)
-    unused = if total_growth > 0 { left_over - grown.fold(0.0, added) } else { left_over }
-    spacing = if total_growth > 0 && unused < 0.01 {
-        0.0 -> 0.0
-    } else {
-        spread(justify, unused, entries.length())
-    }
-    fun add(found: Pair<Float, Laid<M>>, index: Int) -> Pair<Float, Laid<M>> {
-        match entries.get(index) {
-            none => found
-            entry => {
-                child = entry.second
-                child_style = room_style(child, pen, scope)
-                size = sizes.get(index) ?? Size(0.0, 0.0)
-                grow = growth.get(index) ?? 0
-                w = if grow > 0 {
-                    grown.get(index) ?? 0.0
-                } else {
-                    size.width * shrink
-                }
-                // Its height for the width it got.
-                tall = if w < size.width || grow > 0 {
-                    measure(child, pen, scope, entry.first, w).height
-                } else {
-                    size.height
-                }
-                stretched = align == Align.Stretch || child_style.fill_height ?? false
-                h = if stretched { height } else { tall }
-                at_y = y + offset_for(align, height - h)
-                laid = place(child, pen, scope, entry.first, found.first, at_y, w, h)
-                found.first + w + gap + spacing.second -> found.second.then(laid)
-            }
+    fun width_of(index: Int) -> Float {
+        if growth.get(index) ?? 0 > 0 {
+            grown.get(index) ?? 0.0
+        } else {
+            (sizes.get(index) ?? Size(0.0, 0.0)).width * shrink
         }
     }
-    start = nothing_laid(entries)
-    (0..entries.length()).fold(x + spacing.first -> start, add).second
+    unused = if total_growth > 0 { left_over - grown.fold(0.0, added) } else { left_over }
+    (0..entries.length()).map(width_of).to_list() -> unused
 }
 
 private fun no_width(grow: Int) -> Float? {
@@ -10366,7 +11211,9 @@ private fun grid_size<M>(
 }
 
 // A grid's widgets, row after row; a table's cells take their row's height
-// and a line under each row.
+// and a line under each row. A grid taller than its rows shares its height
+// between them: by their widgets' `grow` when it was given one, else each
+// gets as much more, as on the web.
 private fun grid_items<M>(
     ui: Ui<M>,
     entries: List<Pair<String, Ui<M>>>,
@@ -10376,6 +11223,7 @@ private fun grid_items<M>(
     x: Float,
     y: Float,
     width: Float,
+    height: Float,
     gap: Float,
 ) -> Laid<M> {
     columns = grid_columns(style, width, gap)
@@ -10389,15 +11237,54 @@ private fun grid_items<M>(
     fun tallest(found: Float, entry: Pair<String, Ui<M>>) -> Float {
         found.maximum(measure(entry.second, pen, scope, entry.first, cell).height)
     }
-    fun line(found: Pair<Float, Laid<M>>, row: List<Pair<String, Ui<M>>>) -> Pair<Float, Laid<M>> {
+    rows = chunked(entries, columns)
+    fun natural(row: List<Pair<String, Ui<M>>>) -> Float {
+        row.fold(0.0, tallest)
+    }
+    heights = rows.map(natural)
+    gaps = gap * (rows.length() - 1).maximum(0).to_float()
+    left_over = (height - gaps - heights.fold(0.0, added)).maximum(0.0)
+    fun growth(entry: Pair<String, Ui<M>>) -> Int {
+        room_style(entry.second, pen, scope).grow ?? 0
+    }
+    plain_shares = if table || !is_tall(style) {
+        []
+    } else {
+        row_shares(entries.map(growth), columns)
+    }
+    // (A grid of as many columns as fit: its rows share alike.)
+    fun alike(share: Int) -> Int {
+        1
+    }
+    shares = if is_set(style.min_column) { plain_shares.map(alike) } else { plain_shares }
+    share = share_of(shares, heights, left_over, height)
+    align = style.align ?? (if shares.is_empty() { Align.Start } else { Align.Stretch })
+    more = if shares.is_empty() && !rows.is_empty() {
+        left_over / rows.length().to_float()
+    } else {
+        0.0
+    }
+    fun height_at(index: Int) -> Float {
+        own = heights.get(index) ?? 0.0
+        own.maximum(share * (shares.get(index) ?? 0).to_float()) + more
+    }
+    fun line(found: Pair<Float, Laid<M>>, number: Int) -> Pair<Float, Laid<M>> {
         top = found.first
-        height = row.fold(0.0, tallest)
+        tall = height_at(number)
+        row = rows.get(number) ?? []
         fun one(laid: Laid<M>, index: Int) -> Laid<M> {
             match row.get(index) {
                 none => laid
                 entry => {
-                    own = if table {
-                        height
+                    placing = room_style(entry.second, pen, scope)
+                    // (On the web, `fill_width` fills the row's height too.)
+                    fills = placing.fill_height ?? false ||
+                        is_none(placing.height) &&
+                            is_none(placing.window_height) &&
+                            (align == Align.Stretch ||
+                                placing.fill_width ?? false && is_none(placing.max_width))
+                    own = if table || fills {
+                        tall
                     } else {
                         measure(entry.second, pen, scope, entry.first, cell).height
                     }
@@ -10408,7 +11295,7 @@ private fun grid_items<M>(
                             scope,
                             entry.first,
                             x + index.to_float() * (cell + gap),
-                            top,
+                            top + offset_for(align, tall - own),
                             cell,
                             own,
                         ),
@@ -10420,7 +11307,7 @@ private fun grid_items<M>(
             [
                 plain_rectangle(
                     x,
-                    top + height - 1.0,
+                    top + tall - 1.0,
                     width,
                     1.0,
                     0.0,
@@ -10431,10 +11318,10 @@ private fun grid_items<M>(
             []
         }
         placed = (0..row.length()).fold(found.second, one).then(Laid(rule, []))
-        top + height + gap -> placed
+        top + tall + gap -> placed
     }
     start = nothing_laid(entries)
-    chunked(entries, columns).fold(y -> start, line).second
+    (0..rows.length()).fold(y -> start, line).second
 }
 
 // A lazy list: only the rows in sight, scrolled.
@@ -10475,7 +11362,7 @@ private fun lazy_laid<M>(
             scroller = Hit(path, x, y, width, height, [], "", room, ui)
             Laid(
                 [Drawing.Clip(Area(x, y, width, height), laid.drawings)] +
-                    bar_drawings(scroller, offset, scope),
+                    bar_drawings(scroller, offset, scope, pen.color, style.scroll_color),
                 [scroller] + laid.hits,
                 laid.over,
                 laid.over_hits,
@@ -10800,12 +11687,12 @@ private fun day_laid<M>(
             down = 8.0 * cell + 12.0
             below = box_y + parts.box + 4.0
             // Over the field when there is no room under it.
-            top = if below + down > scope.window.height && box_y - 4.0 - down >= 0.0 {
+            top = if below + down > scope.room().height && box_y - 4.0 - down >= 0.0 {
                 box_y - 4.0 - down
             } else {
                 below
             }
-            left = x.minimum(scope.window.width - across - 4.0).maximum(0.0)
+            left = x.minimum(scope.room().width - across - 4.0).maximum(0.0)
             month = calendar_month(value, scope.today, scope.turned)
             names = names_for(scope.language)
             fun centered(
@@ -11056,7 +11943,7 @@ private fun layer_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String) -> La
     match ui {
         Ui.Layer { kind, items, closed, look, .. } => {
             theme = scope.theme
-            window = scope.window
+            window = scope.room()
             no_taps: List<Tap<M>> = []
             match kind {
                 Layer.Dialog => {
@@ -11068,17 +11955,20 @@ private fun layer_laid<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String) -> La
                         shadow = 3,
                     )
                     style = plain.merge(look.style)
-                    across = (floated(style.width) ?? 480.0)
+                    zoom = at_width(style, scope).zoom ?? 1.0
+                    across = ((floated(style.width) ?? 480.0) * zoom)
                         .minimum(window.width - 32.0)
                         .maximum(0.0)
-                    panel: Ui<M> = Ui.Layout(
-                        Kind.Column,
-                        Role.Plain,
-                        Look(style.with(width = none, margin = none)),
-                        items,
-                    )
-                    size = measure(panel, pen, scope, path, across)
-                    down = size.height.minimum(window.height - 32.0)
+                    box: Look<M> = Look(style.with(width = none, margin = none))
+                    whole_panel: Ui<M> = Ui.Layout(Kind.Column, Role.Plain, box, items)
+                    size = measure(whole_panel, pen, scope, path, across)
+                    down = size.height.minimum(window.height - 32.0).maximum(0.0)
+                    // Too tall for the window, it scrolls.
+                    panel: Ui<M> = if size.height > down {
+                        Ui.Layout(Kind.Scroll, Role.Plain, box, items)
+                    } else {
+                        whole_panel
+                    }
                     left = (window.width - across) / 2.0
                     top = ((window.height - down) / 2.0).maximum(16.0)
                     laid = place(panel, pen, scope, path, left, top, across, down)

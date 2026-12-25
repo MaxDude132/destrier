@@ -31,6 +31,6 @@ scene #ffffff
 in a page:
 .ui-root{font-family:var(--ui-font);font-size:var(--ui-size);line-height:1.5;color:var(--ui-on-surface);background:var(--ui-surface);min-height:100vh}
 .ui-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));align-items:start;min-width:0;margin:0;padding:0}
-.saeb9b4c72664{height:50.0vh;height:50.0dvh;background:#eeeeff;}
-@media (max-height: 499px){.saeb9b4c72664{gap:2px;height:100.0vh;height:100.0dvh;}
+.s5b062a2fb900{height:calc(50.0vh / var(--ui-zoom, 1));height:calc(50.0dvh / var(--ui-zoom, 1));background:#eeeeff;}
+@media (max-height: 499px){.s5b062a2fb900{gap:2px;height:calc(100.0vh / var(--ui-zoom, 1));height:calc(100.0dvh / var(--ui-zoom, 1));}
 .sa11c48c49937{grid-template-columns:repeat(3,minmax(0,1fr));

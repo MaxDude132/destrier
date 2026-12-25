@@ -1,0 +1,63 @@
+scene #ffffff
+  sprite image 160x80 at 0,0 width 100 height 150
+  sprite image 160x80 at 100,0 width 100 height 150 part 53.333,0 53.333x80
+  sprite image 160x80 at 200,0 width 100 height 150 part 0,0 53.333x80
+  sprite image 160x80 at 300,100 width 100 height 50
+  clip 400,0 100x150
+    sprite image 160x80 at 400,0 width 100 height 150 part 21.333,0 53.333x80
+  clip 500,0 100x150
+    sprite image 160x80 at 500,50 width 100 height 50
+  clip 600,0 100x150
+    sprite image 160x80 at 600,0 width 100 height 150
+
+.s{object-fit:cover;object-position:50% 50%;}
+.s{object-fit:cover;object-position:0% 50%;}
+.s{object-fit:contain;object-position:50% 100%;
+.s{width:100px;height:150px;background-image:url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAABQCAIAAAARP+ljAAAAt0lEQVR42u3RMQ0AIAwAwcqpfwHMLPVSCUjoSCCXvIK/WNX6uLAAsAALsAALsAALMGABFmABFmABFmDAAizAAizAQzvzSoABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABC7AACzBgARZgARZgARZgwAIswAIswAIswIAFWA92ABC2Yf60/VXIAAAAAElFTkSuQmCC");background-size:cover;background-repeat:no-repeat;background-position:20% 50%;}
+.s{width:100px;height:150px;background-image:url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAABQCAIAAAARP+ljAAAAt0lEQVR42u3RMQ0AIAwAwcqpfwHMLPVSCUjoSCCXvIK/WNX6uLAAsAALsAALsAALMGABFmABFmABFmDAAizAAizAQzvzSoABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABC7AACzBgARZgARZgARZgwAIswAIswAIswIAFWA92ABC2Yf60/VXIAAAAAElFTkSuQmCC");background-size:contain;background-repeat:no-repeat;background-position:50% 50%;}
+.s{width:100px;height:150px;background-image:url("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAABQCAIAAAARP+ljAAAAt0lEQVR42u3RMQ0AIAwAwcqpfwHMLPVSCUjoSCCXvIK/WNX6uLAAsAALsAALsAALMGABFmABFmABFmDAAizAAizAQzvzSoABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABAwYMGDBgwIABC7AACzBgARZgARZgARZgwAIswAIswAIswIAFWA92ABC2Yf60/VXIAAAAAElFTkSuQmCC");background-size:100% 100%;background-repeat:no-repeat;
+frames:
+scene #ffffff
+  rectangle 0,0 400x120 fill #eeeeee
+  gradient 0,0 400x120 angle 1.571 colors #ffffff #cccccc
+  sprite image 24x24 at 0,0 width 8 height 8 part 0,0 8x8
+  sprite image 24x24 at 8,0 width 384 height 8 part 8,0 8x8
+  sprite image 24x24 at 392,0 width 8 height 8 part 16,0 8x8
+  sprite image 24x24 at 0,8 width 8 height 104 part 0,8 8x8
+  sprite image 24x24 at 392,8 width 8 height 104 part 16,8 8x8
+  sprite image 24x24 at 0,112 width 8 height 8 part 0,16 8x8
+  sprite image 24x24 at 8,112 width 384 height 8 part 8,16 8x8
+  sprite image 24x24 at 392,112 width 8 height 8 part 16,16 8x8
+  sprite image 24x24 at 0,120 width 5 height 5 part 0,0 12x12
+  sprite image 24x24 at 5,120 width 5 height 5 part 12,0 12x12
+  sprite image 24x24 at 0,155 width 5 height 5 part 0,12 12x12
+  sprite image 24x24 at 5,155 width 5 height 5 part 12,12 12x12
+
+scene #ffffff
+  rectangle 0,0 400x120 fill #eeeeee
+  gradient 0,0 400x120 angle 1.571 colors #ffffff #cccccc
+  sprite image 24x24 at 0,0 width 4 height 4 part 0,0 8x8
+  sprite image 24x24 at 4,0 width 392 height 4 part 8,0 8x8
+  sprite image 24x24 at 396,0 width 4 height 4 part 16,0 8x8
+.s{padding:12px;width:400px;height:120px;background:#eeeeee;background-image:linear-gradient(180deg,#ffffff,#cccccc);border:0 solid;border-image:url("oak.png") 8 / 8px stretch;}
+@media (max-width: 599px){.s{border:0 solid;border-image:url("oak.png") 8 / 4px stretch;}
+.s{width:10px;height:40px;border:2px solid var(--ui-outline);border-image:url("oak.png") 20 / 8px stretch;}
+.s:hover{border:3px solid var(--ui-outline);border-image:url("oak.png") 20 / 8px stretch;
+at most a share of the window:
+scene #ffffff
+  sprite image 160x80 at 0,0 width 80 height 40
+  sprite image 160x80 at 0,40 width 80 height 40
+  sprite image 160x80 at 0,80 width 80 height 40
+  sprite image 160x80 at 0,120 width 160 height 40
+
+scene #ffffff
+  sprite image 160x80 at 0,0 width 140 height 70
+  sprite image 160x80 at 0,70 width 100 height 50
+  sprite image 160x80 at 0,120 width 100 height 50
+  sprite image 160x80 at 0,170 width 160 height 70
+
+.s{max-height:calc(10.0vh / var(--ui-zoom, 1));max-height:calc(10.0dvh / var(--ui-zoom, 1));}
+.s{max-height:min(50px,calc(10.0vh / var(--ui-zoom, 1)));max-height:min(50px,calc(10.0dvh / var(--ui-zoom, 1)));}
+.s{max-height:50px;}
+@media (max-height: 499px){.s{max-height:min(50px,calc(10.0vh / var(--ui-zoom, 1)));max-height:min(50px,calc(10.0dvh / var(--ui-zoom, 1)));}
+.s{width:160px;max-height:calc(10.0vh / var(--ui-zoom, 1));max-height:calc(10.0dvh / var(--ui-zoom, 1));

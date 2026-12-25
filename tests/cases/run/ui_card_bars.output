@@ -1,0 +1,31 @@
+as the page:  rectangle 0,0 40x20 fill #ffffff
+--ui-card:#ffffff;
+dark:  rectangle 0,0 40x20 fill #171922
+--ui-card:#171922;
+its own:  rectangle 0,0 40x20 fill #fff0d0
+--ui-card:#fff0d0;
+as the outline:  rectangle 0,0 40x20 fill #d0d4dc
+--ui-card:#d0d4dc;
+as the accent:  rectangle 0,0 40x20 fill #aa0000
+--ui-card:#aa0000;
+in circles:  rectangle 0,0 40x20 fill #ffffff
+--ui-card:#ffffff;
+scene #ffffff
+  rectangle 0,0 200x140 fill #2a1f17
+  clip 0,0 50x40
+    text "1" at 0,0 width 10.18 size 16 line height 1.5 color #f6efe0
+    text "2" at 0,24 width 10.18 size 16 line height 1.5 color #f6efe0
+    text "3" at 0,48 width 10.18 size 16 line height 1.5 color #f6efe0
+  rectangle 42,2 6x20 corners 3 fill #f6efe059
+  clip 0,40 50x40
+    text "1" at 0,40 width 10.18 size 16 line height 1.5 color #f6efe0
+    text "2" at 0,64 width 10.18 size 16 line height 1.5 color #f6efe0
+    text "3" at 0,88 width 10.18 size 16 line height 1.5 color #f6efe0
+  rectangle 42,42 6x20 corners 3 fill #ffcc00
+  clip 0,80 200x60
+    text "1" at 0,80 width 200 size 16 line height 1.5 color #f6efe0
+    text "2" at 0,120 width 200 size 16 line height 1.5 color #f6efe0
+  rectangle 192,82 6x26 corners 3 fill #3b5bdb
+
+.s{width:50px;height:40px;scrollbar-color:#ffcc00 transparent;overscroll-behavior:contain;}
+.s{height:60px;scrollbar-color:var(--ui-primary) transparent;

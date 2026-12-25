@@ -6451,7 +6451,7 @@ fun fitted_canvas<M>(
         Attribute.Property("data-fitted", height? { "height" } else { "box" }),
     ]
     // (A width in percents alone would let a row be as narrow as the canvas.)
-    sizing = "display:block;width:100vw;max-width:100%;touch-action:none"
+    sizing = "display:block;width:calc(100vw / var(--ui-zoom, 1));max-width:100%;touch-action:none"
     canvas_element(own, sizing, classes, id, style, events, paint, hear)
 }
 

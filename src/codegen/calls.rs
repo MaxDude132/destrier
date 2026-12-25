@@ -1557,7 +1557,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "asset" => vec!["path".into()],
             "graphics_images" => vec!["images".into()],
             "graphics_requests" => vec!["text".into()],
-            "sound_kind" => vec!["file".into()],
+            "sound_kind" | "sound_shape" => vec!["file".into()],
+            "sound_encode_wav" => vec!["file".into(), "format".into()],
             "ui_target" => Vec::new(),
             "ui_kept" => ["app", "desk", "place", "like", "make"]
                 .map(Into::into)
@@ -2258,10 +2259,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::Int,
                 }
             }
-            "sound_kind" => {
+            "sound_kind" | "sound_shape" => {
                 let [file] = <[Value<'ctx>; 1]>::try_from(values).expect("one argument");
                 let kind = self
-                    .call_runtime_value("destrier_sound_kind", &[file.value])?
+                    .call_runtime_value(&format!("destrier_{name}"), &[file.value])?
                     .into_int_value();
                 self.release(file.value, &file.ty)?;
                 Value {
@@ -2280,6 +2281,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(files.value, &files.ty)?;
                 self.release(names.value, &names.ty)?;
                 unit
+            }
+            "sound_encode_wav" => {
+                let [file, format] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
+                let made = self
+                    .call_runtime_value("destrier_sound_encode_wav", &[file.value, format.value])?;
+                self.release(file.value, &file.ty)?;
+                self.release(format.value, &format.ty)?;
+                Value {
+                    value: made,
+                    ty: CType::Bytes,
+                }
             }
             "sound_encode" => {
                 let [samples, rate, channels, format] =

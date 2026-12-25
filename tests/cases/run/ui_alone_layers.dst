@@ -1,0 +1,76 @@
+// A dialog or a toast that is the whole view is drawn over the window as one
+// in a column is; a dialog too tall for the window scrolls; and the `id` of
+// a `disclosure` stands for its button.
+from ui import App, Step, Ui, button, column, dialog, disclosure, menu, menu_item, text, toast
+from graphics import Key
+
+fun question() -> Ui<Int> {
+    dialog(title = "Leave the game?", on_close = 0) {
+        text("Your turn is lost.")
+        button("Leave", on_click = 1)
+        menu("More") { menu_item("Stay", 2, shortcut = Key.Letter("s")) }
+    }
+}
+
+fun alone(state: Int) -> Ui<Int> {
+    question()
+}
+
+fun held(state: Int) -> Ui<Int> {
+    column { question() }
+}
+
+fun note(state: Int) -> Ui<Int> {
+    toast(on_close = 3) { text("Saved") }
+}
+
+fun long(state: Int) -> Ui<Int> {
+    dialog(id = "long") {
+        for line in 1..=20 { button("Line {line}", on_click = line) }
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(message)
+}
+
+shown = App(5, alone, update).test().window(844.0, 390.0)
+print(shown.text())
+print(shown.text() == App(5, held, update).test().window(844.0, 390.0).text())
+print("beside it: {shown.tap(10.0, 10.0).state()}")
+print("its shortcut: {shown.press(Key.Letter("s"), shortcut = true).state()}")
+
+print("a toast:")
+noted = App(5, note, update).test().window(400.0, 300.0)
+print(noted.text())
+print("clicked: {noted.tap(200.0, 250.0).state()}")
+
+print("a long dialog:")
+tall = App(5, long, update).test().window(600.0, 200.0)
+print(tall.text())
+end = tall.wheel(300.0, 100.0, 5000.0)
+print(end.scrolled())
+print("its last button: {end.tap(100.0, 150.0).state()}")
+
+class Opened {
+    open: Bool = false
+}
+
+fun fine_tune(state: Opened) -> Ui<String> {
+    column {
+        disclosure("Fine-tune (2 set by hand)", state.open, "toggle", id = "fine-tune") {
+            text("The details")
+            button("Reset", on_click = "reset", id = "reset")
+        }
+    }
+}
+
+fun turn(state: Opened, message: String) -> Step<Opened, String> {
+    Step(if message == "toggle" { Opened(!state.open) } else { state })
+}
+
+page = App(Opened(), fine_tune, turn).test()
+print(page.click("Fine-tune (2 set by hand)").state.open)
+print(page.click("fine-tune").state.open)
+print(page.click("fine-tune").click("reset").state.open)
+print(page.click("fine-tune").click("fine-tune").state.open)
