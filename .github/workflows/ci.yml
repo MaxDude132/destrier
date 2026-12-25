@@ -171,7 +171,13 @@ jobs:
             echo "DESTRIER_WINE=$wine"
             echo "DESTRIER_CASES_WINE=1"
           } >> "$GITHUB_ENV"
-          WINEPREFIX="$RUNNER_TEMP/wine" WINEDEBUG=-all "$wine" wineboot -i || true
+          # Wine's own background programs stay for the whole job. Otherwise
+          # they end after a few seconds without a test (while one builds),
+          # and start again with the next, whose standard error they share:
+          # a crash of theirs then fails that test.
+          server=$(command -v wineserver || dpkg -L wine64 libwine | grep -m1 '/wineserver$')
+          WINEPREFIX="$RUNNER_TEMP/wine" "$server" -p > /dev/null 2>&1
+          WINEPREFIX="$RUNNER_TEMP/wine" WINEDEBUG=-all "$wine" wineboot -i > /dev/null 2>&1 || true
       - name: Let the runner run Android programs
         if: matrix.android
         run: |
