@@ -3352,7 +3352,7 @@ fn a_page_shows_a_drawing_and_sends_its_clicks() {
     );
     let shown: Vec<String> = shown.iter().map(|html| bare(html)).collect();
     assert!(
-        shown[0].contains(r#"<canvas data-width="400" data-height="320" style="display:block;width:400px;height:320px;touch-action:none" data-hears="pointer"></canvas>"#),
+        shown[0].contains(r#"<canvas data-width="400" data-height="320" style="width:400px;height:320px;touch-action:none" data-hears="pointer"></canvas>"#),
         "{}",
         shown[0]
     );

@@ -1,4 +1,4 @@
-// Dates, times and names in English, French and Norwegian, and names a
+// Dates, times and names in English, French, Spanish and Norwegian, and names a
 // program gives for a language of its own.
 from i18n import Catalog, DateNames, Translations, names_for, format, date_languages, nynorsk_dates
 from time import Date, Time, DateTime, Weekday
@@ -6,7 +6,7 @@ from time import Date, Time, DateTime, Weekday
 day = Date.of(2026, 3, 1)!
 evening = Time.of(19, 5, 3)!
 morning = Time.of(0, 30, 0)!
-for language in ["en", "fr", "fr-CA", "nb", "nb-NO", "no", "nn", "de"] {
+for language in ["en", "fr", "fr-CA", "es", "es-MX", "nb", "nb-NO", "no", "nn", "de"] {
     t = Catalog.empty(language)
     print("--- {language}")
     for style in ["full", "long", "medium", "short"] {

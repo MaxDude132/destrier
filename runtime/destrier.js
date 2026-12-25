@@ -2585,7 +2585,8 @@ async function webGpuDrawer(canvas, art = null) {
     device.queue.submit([commands.finish()]);
     return true;
   };
-  return { resize, draw, upload };
+  // (The longest side it can draw.)
+  return { resize, draw, upload, most: device.limits.maxTextureDimension2D };
 }
 
 // The same shader in GLSL for WebGL2. WebGL's clip space goes from -1 to 1
@@ -3351,7 +3352,13 @@ function webGl2Drawer(canvas, art = null) {
     }
     return true;
   };
-  return { resize, draw, upload };
+  // (The longest side it can draw.)
+  const most = Math.min(
+    gl.getParameter(gl.MAX_TEXTURE_SIZE),
+    gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),
+    ...gl.getParameter(gl.MAX_VIEWPORT_DIMS),
+  );
+  return { resize, draw, upload, most };
 }
 
 // What the runtime made of the frame, read from its memory (copied when
@@ -3540,10 +3547,17 @@ function showDrawing(canvas) {
   const [across, down] = sizeOf(canvas);
   const width = across || 300;
   const height = down || 150;
-  const [pixelWidth, pixelHeight] = canvas.__devicePixels || [
+  let [pixelWidth, pixelHeight] = canvas.__devicePixels || [
     Math.max(1, Math.round((canvas.clientWidth || width) * ratio)),
     Math.max(1, Math.round((canvas.clientHeight || height) * ratio)),
   ];
+  // A side longer than the GPU can draw: both have fewer pixels, which the
+  // browser stretches, rather than nothing being drawn.
+  const share = (state.drawer.most || Infinity) / Math.max(pixelWidth, pixelHeight);
+  if (share < 1) {
+    pixelWidth = Math.max(1, Math.floor(pixelWidth * share));
+    pixelHeight = Math.max(1, Math.floor(pixelHeight * share));
+  }
   if (`${pixelWidth}x${pixelHeight}` !== state.size) {
     state.size = `${pixelWidth}x${pixelHeight}`;
     canvas.width = pixelWidth;

@@ -2826,3 +2826,12 @@ Build step 5 (the thread pool) needed these.
 413. **The `id` of a `disclosure` (issue #468).** Built on 2026-12-25: it is still that of the whole, and stands for the button in a test's `click(id)` and in `focus(id)`. **Tests:** `ui_alone_layers.dst` in `tests/cases/run`.
 414. **A dialog or a toast alone (issue #469).** Built on 2026-12-25: a view that is only a dialog or a toast is drawn over the window as one in a column, and a dialog's shortcuts work. **Tests:** `ui_alone_layers.dst` in `tests/cases/run`.
 415. **A function named `part` with a default argument.** Built on 2026-12-25. Called several times in one statement, it failed to compile with `internal error: calling a ...`: the compiler gave a call it runs apart a name (`part#10`) that also names the function with an argument left out. **Tests:** `split_function_named_part.dst` in `tests/cases/run`.
+416. **Sounds that wait, and the seams between queued ones (issues #489, #490).** Built on 2026-12-25 in `runtime/sound.c`.
+    - **Any number of sounds wait** for another one or for their time; at most 32 are heard at once, as before. When one more plays over the others, the oldest of those on `""` gives way, and a named channel's only when there is none: music is not lost to effects.
+    - **A sound queued after another** starts from the part of a sample by which that one ended early, and the frame between the two is mixed from both. The same where a loop starts again.
+    - **Tests:** `many_sounds_wait_in_a_queue` and `queued_sounds_of_another_rate_join_without_a_click` in `tests/sound.rs`.
+417. **Drawings in a page: very high ones, and `hidden` (issues #491, #492).** Built on 2026-12-25.
+    - **A side over the GPU's limit** (8,192 pixels usually): both sides have fewer pixels and the browser stretches them. **Not done:** drawing only the part in sight.
+    - **`display` and a `fitted_drawing`'s width** come from the page's style sheet, so a style's `hidden` and `width` count, as in a window.
+    - **Tests:** `ui_hidden_drawing.dst` in `tests/cases/run`; the issues' program in Chromium with a pixel ratio of 3 (the canvas is 1,064 by 8,192 pixels, stretched to 390 by 3,000).
+418. **A catalog of another region, and Spanish dates (issues #483, #484).** Built on 2026-12-25: `Translations.language("fr")` finds a catalog for `fr_FR`, as `negotiate` does. A program written in English does not take an Australian catalog for British readers: its own texts are nearer. Spanish dates are CLDR's. **Tests:** `i18n_catalogs.dst` and `i18n_dates.dst` in `tests/cases/run`.

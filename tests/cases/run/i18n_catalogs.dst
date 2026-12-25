@@ -1,7 +1,7 @@
 // Translations read from .po files: messages, contexts, plurals, a whole
 // folder, and choosing a language from an Accept-Language header.
 from files import read_file, write_file, create_folder
-from i18n import parse_po, read_translations, fill, best_language, PluralRule
+from i18n import parse_po, read_translations, fill, best_language, PluralRule, Translations
 
 // The catalogs, written first: a Django-style folder for French (two
 // files) and a flat file for Polish.
@@ -61,3 +61,20 @@ rule = PluralRule.parse(
 )!
 print([1, 2, 3, 4, 5, 101, 102].map(rule.form))
 print(PluralRule.for_language("ja").form(5))
+
+// A catalog for a region serves the whole language (issue #483), but not the
+// language of the program's own texts.
+regions = Translations.of(
+    "en",
+    [
+        parse_po(
+            "msgid \"\"\nmsgstr \"Language: fr_FR\\n\"\n\nmsgid \"Hello\"\nmsgstr \"Bonjour\"\n",
+        )!,
+        parse_po(
+            "msgid \"\"\nmsgstr \"Language: en_AU\\n\"\n\nmsgid \"Hello\"\nmsgstr \"G'day\"\n",
+        )!,
+    ],
+)
+for code in ["fr", "fr-CA", "fr-FR", "en", "en-GB", "en-AU", "de"] {
+    print("{code}: {regions.language(code).text("Hello")}, {regions.negotiate(code)}")
+}

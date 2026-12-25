@@ -6397,7 +6397,8 @@ fun canvas<M>(
     canvas_with(scene, width, height, classes, id, style, events)
 }
 
-// `canvas` with its events in one value (for `ui`'s `drawing`).
+// `canvas` with its events in one value (for `ui`'s `drawing`, whose style
+// sheet says how it is shown, so that a style can hide it: no `display`).
 fun canvas_with<M>(
     scene: Scene<M>,
     width: Float,
@@ -6406,6 +6407,7 @@ fun canvas_with<M>(
     id: String,
     style: String,
     events: DrawingEvents<M>,
+    display: String = "display:block;",
 ) -> Html<M> {
     size = Size(width, height)
     fun paint(across: Float, down: Float) -> Painted {
@@ -6415,7 +6417,7 @@ fun canvas_with<M>(
     fun hear(lines: List<String>, pointing: Pointing<M>) -> Pointed<M> {
         heard_by(scene, size, events, lines, pointing)
     }
-    sizing = "display:block;width:{shown(width)}px;height:{shown(height)}px;touch-action:none"
+    sizing = "{display}width:{shown(width)}px;height:{shown(height)}px;touch-action:none"
     own: List<Attribute<M>> = [
         Attribute.Property("data-width", shown(width)),
         Attribute.Property("data-height", shown(height)),
@@ -6425,7 +6427,8 @@ fun canvas_with<M>(
 
 // A drawing as wide as the page gives it room for, in a page: `scene` makes
 // its scene for the size it has, again when that changes. It is
-// `height(width)` high, or as high as CSS says without `height`.
+// `height(width)` high, or as high as CSS says without `height`. `sizing` is
+// the CSS that gives it its width (`ui` has it in its style sheet).
 fun fitted_canvas<M>(
     scene: (Size) -> Scene<M>,
     height: ((Float) -> Float)? = none,
@@ -6433,7 +6436,10 @@ fun fitted_canvas<M>(
     id: String = "",
     style: String = "",
     events: DrawingEvents<M> = DrawingEvents(),
+    sizing: String = "display:block;width:100vw;max-width:100%;",
 ) -> Html<M> {
+    // (A width in percents alone would let a row be as narrow as the canvas.)
+
     fun paint(across: Float, down: Float) -> Painted {
         tall = height? { height(across) } else { down }
         encoded = encode(scene(Size(across, tall)), Size(across, tall))
@@ -6450,9 +6456,7 @@ fun fitted_canvas<M>(
     own: List<Attribute<M>> = [
         Attribute.Property("data-fitted", height? { "height" } else { "box" }),
     ]
-    // (A width in percents alone would let a row be as narrow as the canvas.)
-    sizing = "display:block;width:calc(100vw / var(--ui-zoom, 1));max-width:100%;touch-action:none"
-    canvas_element(own, sizing, classes, id, style, events, paint, hear)
+    canvas_element(own, sizing + "touch-action:none", classes, id, style, events, paint, hear)
 }
 
 // What an event's lines do to a drawing in a page.

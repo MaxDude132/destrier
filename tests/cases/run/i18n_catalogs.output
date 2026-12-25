@@ -31,3 +31,10 @@ en
 none
 [0, 1, 2, 2, 3, 0, 1]
 0
+fr: Bonjour, fr-fr
+fr-CA: Bonjour, fr-fr
+fr-FR: Bonjour, fr-fr
+en: Hello, en
+en-GB: Hello, en
+en-AU: G'day, en-au
+de: Hello, en
