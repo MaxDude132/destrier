@@ -1,0 +1,30 @@
+// A WAV file as other kinds of file (item 404).
+from sound import AudioFormat, encode, encode_wav
+
+fun sample(index: Int) -> Float { (index.to_float() * 0.03).sine() * 0.4 }
+
+samples = (0..(44100 * 4)).to_list().map(sample)
+fun made(bytes: Bytes ! { message: String }) -> Bytes {
+    match bytes {
+        Failure(problem) => panic(problem.message)
+        file => file
+    }
+}
+wav = encode(samples, channels = 2, format = AudioFormat.Wav)
+print(made(encode_wav(wav, AudioFormat.Wav)) == wav)
+print(made(encode_wav(wav)) == encode(samples, channels = 2))
+print(
+    made(encode_wav(wav, AudioFormat.Mp3)).length() ==
+        encode(samples, channels = 2, format = AudioFormat.Mp3).length(),
+)
+print(made(encode_wav(wav, AudioFormat.Ogg, bitrate = 96)).starts_with("OggS".to_bytes()))
+fun problem(wav: Bytes, format: AudioFormat) -> String {
+    match encode_wav(wav, format) {
+        Failure(problem) => problem.message
+        file => "{file.length()} bytes"
+    }
+}
+print(problem("RIFF".to_bytes(), AudioFormat.Mp3))
+print(problem(encode(samples, channels = 4, format = AudioFormat.Wav), AudioFormat.Mp3))
+print(problem(encode(samples, rate = 9000, format = AudioFormat.Wav), AudioFormat.Mp3))
+print(problem(wav.slice(0, 44), AudioFormat.Flac))

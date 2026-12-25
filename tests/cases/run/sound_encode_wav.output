@@ -1,0 +1,8 @@
+true
+true
+true
+true
+not a WAV file that can be read
+an MP3 file has 1 or 2 channels, not 4
+an MP3 file has one of these numbers of samples a second: 8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000; not 9000
+42 bytes

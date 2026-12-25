@@ -286,18 +286,18 @@ static void vorbis_set_size(Vorbis *vorbis, VorbisSize *size, int lines, int gro
 
 // ----- Blocks ---------------------------------------------------------------------------
 
-static float vorbis_sample(const Vorbis *vorbis, const double *samples, int64_t total, int channel,
+static float vorbis_sample(const SoundSamples *samples, int64_t total, int channel,
                            int64_t frame) {
     if (frame < 0 || frame >= total) {
         return 0.0f;
     }
-    double sample = samples[frame * vorbis->channels + channel];
+    double sample = sound_sample(samples, frame, channel);
     return sample > 1.0 ? 1.0f : sample < -1.0 ? -1.0f : sample == sample ? (float)sample : 0.0f;
 }
 
 // Lists the blocks: the middle of the first is the first sample, and that of
 // the last is past the end.
-static void vorbis_cut(Vorbis *vorbis, const double *samples, int64_t total) {
+static void vorbis_cut(Vorbis *vorbis, const SoundSamples *samples, int64_t total) {
     int lines = vorbis->sizes[1].lines, small = vorbis->sizes[0].lines;
     size_t slots = (size_t)((total + lines - 1) / lines) + 1;
     bool *sudden = vorbis_room(slots + 1, sizeof *sudden);
@@ -307,7 +307,7 @@ static void vorbis_cut(Vorbis *vorbis, const double *samples, int64_t total) {
             float energy = 0;
             for (int index = 0; index < small; index++) {
                 // Differences: low sounds count for little.
-                float sample = vorbis_sample(vorbis, samples, total, channel, from + index);
+                float sample = vorbis_sample(samples, total, channel, from + index);
                 float change = sample - 2 * last + one;
                 one = last;
                 last = sample;
@@ -352,14 +352,14 @@ static void vorbis_cut(Vorbis *vorbis, const double *samples, int64_t total) {
 
 // The lines of `block`, whose neighbours tell how its window ends, from the
 // samples' channel `from`.
-static void vorbis_read(Vorbis *vorbis, const double *samples, int64_t total, size_t block,
+static void vorbis_read(Vorbis *vorbis, const SoundSamples *samples, int64_t total, size_t block,
                         int channel, int from) {
     const VorbisBlock *is = &vorbis->blocks[block];
     const VorbisSize *size = &vorbis->sizes[is->is_long];
     int lines = size->lines;
     float *cut = vorbis->work;
     for (int index = 0; index < 2 * lines; index++) {
-        cut[index] = vorbis_sample(vorbis, samples, total, from, is->middle - lines + index);
+        cut[index] = vorbis_sample(samples, total, from, is->middle - lines + index);
     }
     for (int side = 0; side < 2; side++) {
         bool near_long = side == 0 ? block == 0 || vorbis->blocks[block - 1].is_long
@@ -999,7 +999,7 @@ static void vorbis_setup(const Vorbis *vorbis, VorbisBits *out) {
 
 // `length` samples as an Ogg Vorbis file of about `bitrate` thousand bits a
 // second, or less when that is more than the ear needs.
-static void sound_vorbis(SoundBits *out, const double *samples, int64_t length, int rate,
+static void sound_vorbis(SoundBits *out, const SoundSamples *samples, int64_t length, int rate,
                          int channels, int bitrate) {
     Vorbis *vorbis = vorbis_room(1, sizeof *vorbis);
     vorbis->channels = channels;

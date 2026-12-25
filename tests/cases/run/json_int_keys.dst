@@ -1,0 +1,26 @@
+// Maps with `Int` keys in JSON (item 401).
+from json import parse, to_json
+
+class Habits {
+    moves: Map<Int, Int> = Map()
+    names: Map<Int, Map<Int, String>> = Map()
+}
+
+habits = Habits(Map(2 -> 14, -3 -> 1), Map(5 -> Map(6 -> "x")))
+print(to_json(habits))
+text = to_json(habits)
+back = parse<Habits>(text)!
+print(back.moves == habits.moves)
+print(to_json(back))
+print(to_json(Map(12345678901234567890123 -> true)))
+
+fun problem(text: String) -> String {
+    match parse<Habits>(text) {
+        Failure(problem) => problem.to_string()
+        habits => to_json(habits)
+    }
+}
+print(problem("\{\"moves\": \{\"two\": 1}}"))
+print(problem("\{\"moves\": \{\"02\": 1}}"))
+print(problem("\{\"moves\": \{\"2\": \"x\"}}"))
+print(problem("\{\"names\": \{\"2\": \{\"y\": \"x\"}}}"))

@@ -1,0 +1,43 @@
+from cli import option, parse_arguments
+
+class Details {
+    key: String? = none
+    tempo: Int? = none
+}
+
+class Around {
+    again: Around = Around()
+}
+
+class Options0 {
+    details: Details? = none
+}
+
+class Options1 {
+    details: Details = Details(key = "D")
+}
+
+class Options2 {
+    details: Details = option(Details(), short = "d")
+}
+
+class Options3 {
+    details: Details = Details()
+    tempo: Int = 3
+}
+
+class Options4 {
+    x: Int = option(3, only_with = ["zz"])
+}
+
+class Options6 {
+    details: Details = option(Details(), only_with = [])
+}
+
+print(parse_arguments<Options0>([]))
+print(parse_arguments<Options1>([]))
+print(parse_arguments<Options2>([]))
+print(parse_arguments<Options3>([]))
+print(parse_arguments<Options4>([]))
+print(parse_arguments<Options6>([]))
+print(parse_arguments<Around>([]))

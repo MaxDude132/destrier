@@ -1,0 +1,15 @@
+// The last digit of these is the same on every system (item 403): the hash
+// is that of 3,000 lines of them.
+from hashing import sha256
+
+fun line(index: Int) -> String {
+    x = index.to_float() * 0.37
+    y = index.to_float() / 3000.0
+    first = "{x.sine()} {x.cosine()} {x.tangent()} {(0.0 - x / 1000.0).exponential()}"
+    second = "{2.0.power(x / 100.0)} {(x + 1.0).log()} {(x + 1.0).log10()} {y.arc_sine()}"
+    third = "{y.arc_cosine()} {x.arc_tangent()} {Float.arc_tangent2(y, x)} {(x * 1.0e9).sine()}"
+    "{first} {second} {third}"
+}
+
+print(line(1234))
+print(sha256((0..3000).to_list().map(line).join("\n")))

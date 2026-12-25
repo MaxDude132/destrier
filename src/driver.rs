@@ -27,7 +27,11 @@ const RUNTIME: &str = concat!(
     "\n",
     // The fewest digits of a Float, for `to_string` and every Float written
     // as text (adapted from Ryu, Boost Software License).
-    include_str!("../runtime/ryu.c")
+    include_str!("../runtime/ryu.c"),
+    "\n",
+    // Sine, exponential and the others, the same digits on every system
+    // and in pages (adapted from musl, MIT).
+    include_str!("../runtime/math.c")
 );
 
 /// The runtime's stand-ins for threads and signals in a browser.
@@ -942,6 +946,8 @@ fn sound_uses(module: &Module) -> (bool, bool) {
         "destrier_sound_ready",
         "destrier_sound_record",
         "destrier_sound_encode",
+        "destrier_sound_encode_wav",
+        "destrier_sound_shape",
     ]
     .iter()
     .any(|name| module.get_function(name).is_some());
@@ -1349,11 +1355,14 @@ impl RuntimeSource {
         // (see `configure_llvm`): otherwise a change anywhere in the runtime
         // moves all that follows it, and the short loops of a map's look-ups
         // ran up to a fifth slower for it.
+        // No fused multiply-add, which rounds once where two operations
+        // round twice: a Float would depend on the processor (math.c).
         let mut flags: Vec<std::ffi::OsString> = vec![
             "-O2".into(),
             "-std=c11".into(),
             "-pthread".into(),
             "-falign-functions=64".into(),
+            "-ffp-contract=off".into(),
         ];
         let mut source = RUNTIME.to_string();
         let mut parts = Vec::new();
@@ -2820,6 +2829,7 @@ fn web_runtime(compiler: &str, folder: &Path, parts: WebParts) -> Result<PathBuf
         "--target=wasm32-wasi".into(),
         "-O2".into(),
         "-std=c11".into(),
+        "-ffp-contract=off".into(),
         "-DDESTRIER_WEB".into(),
     ];
     if let Ok(sysroot) = std::env::var("DESTRIER_WASI_SYSROOT") {

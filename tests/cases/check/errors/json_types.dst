@@ -7,7 +7,7 @@ enum Shape {
 }
 
 class Scores {
-    by_player: Map<Int, Int>
+    by_player: Map<Float, Int>
 }
 
 fun twice(number: Int) -> Int {

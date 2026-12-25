@@ -1,0 +1,8 @@
+error: `Mood.Happy` cannot be interpolated as text
+ --> check/enum_as_text.dst:5:9
+  |
+5 | print("{Mood.Happy}")
+  |         ^^^^^^^^^^ no `to_string` method
+  = help: a variant's name is its `.name()`; or give the enum a `fun to_string() -> String` method
+
+1 error found in check/enum_as_text.dst

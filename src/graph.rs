@@ -1012,6 +1012,8 @@ pub fn acts_on_nothing(short: &str) -> bool {
         | "regex_names"
         | "hash_run"
         | "sound_encode"
+        | "sound_encode_wav"
+        | "sound_shape"
         | "url_escape"
         | "url_unescape"
         | "image_run"

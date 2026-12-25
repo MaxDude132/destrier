@@ -189,8 +189,10 @@ impl Server {
                         .variants
                         .iter()
                         .all(|variant| types.classes[*variant].fields.is_empty());
-                    if plain && !items.iter().any(|item| item["label"] == "variants") {
-                        items.push(item("variants", FUNCTION, None));
+                    for name in ["variants", "named"] {
+                        if plain && !items.iter().any(|item| item["label"] == name) {
+                            items.push(item(name, FUNCTION, None));
+                        }
                     }
                 }
                 return items;

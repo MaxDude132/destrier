@@ -6508,9 +6508,22 @@ int64_t destrier_int_shift(int64_t a, int64_t count, int64_t left) {
     return result;
 }
 
+// The same digits on every system and in pages (math.c).
+static double same_exp(double x);
+static double same_log(double x);
+static double same_log10(double x);
+static double same_pow(double x, double y);
+static double same_sin(double x);
+static double same_cos(double x);
+static double same_tan(double x);
+static double same_asin(double x);
+static double same_acos(double x);
+static double same_atan(double x);
+static double same_atan2(double y, double x);
+
 // The angle of the point (x, y) from the x axis, in radians (-pi to pi).
 double destrier_float_arc_tangent2(double y, double x) {
-    return atan2(y, x);
+    return same_atan2(y, x);
 }
 
 // The larger (`want_larger`) or smaller of two numbers, retained.
@@ -6528,23 +6541,23 @@ int64_t destrier_int_pick(int64_t a, int64_t b, int64_t want_larger) {
 double destrier_float_math(double value, int64_t operation) {
     switch (operation) {
     case 11:
-        return exp(value);
+        return same_exp(value);
     case 12:
-        return log(value);
+        return same_log(value);
     case 13:
-        return log10(value);
+        return same_log10(value);
     case 5:
-        return sin(value);
+        return same_sin(value);
     case 6:
-        return cos(value);
+        return same_cos(value);
     case 7:
-        return tan(value);
+        return same_tan(value);
     case 8:
-        return asin(value);
+        return same_asin(value);
     case 9:
-        return acos(value);
+        return same_acos(value);
     case 10:
-        return atan(value);
+        return same_atan(value);
     case 0:
         return fabs(value);
     case 1:
@@ -6559,15 +6572,15 @@ double destrier_float_math(double value, int64_t operation) {
 }
 
 double destrier_float_power(double base, double exponent) {
-    // A whole power of ten is the Float nearest to it, read as text: `pow`
-    // is not that close everywhere (MinGW's misses by a few units in the
-    // last place), and powers of ten are what `bignum` and rounding build on.
+    // A whole power of ten is the Float nearest to it, read as text: a
+    // power worked out may miss by a unit in the last place, and powers of
+    // ten are what `bignum` and rounding build on.
     if (base == 10.0 && exponent == floor(exponent) && fabs(exponent) <= 400) {
         char text[16];
         snprintf(text, sizeof text, "1e%d", (int)exponent);
         return strtod(text, NULL);
     }
-    return pow(base, exponent);
+    return same_pow(base, exponent);
 }
 
 // The larger or smaller of two numbers; NaN if either is NaN.

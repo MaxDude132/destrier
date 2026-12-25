@@ -1,0 +1,62 @@
+error: the arguments cannot fill the field `details`
+  --> check/cli_groups.dst:13:14
+   |
+13 |     details: Details? = none
+   |              ^^^^^^^^ a class of options is always there
+37 | print(parse_arguments<Options0>([]))
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ read from the arguments here
+   = help: declare it without the `?`: its own fields may be left out, each with a default or a `?`
+
+error: the default of a class of options is `Details()`
+  --> check/cli_groups.dst:17:24
+   |
+17 |     details: Details = Details(key = "D")
+   |                        ^^^^^^^^^^^^^^^^^^ other defaults than the class's own
+38 | print(parse_arguments<Options1>([]))
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ read from the arguments here
+   = help: write the defaults in the class, on its fields
+
+error: a class of options has no short name
+  --> check/cli_groups.dst:21:50
+   |
+21 |     details: Details = option(Details(), short = "d")
+   |                                                  ^^^ `details` is not an option itself
+39 | print(parse_arguments<Options2>([]))
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ read from the arguments here
+   = help: give the short names in the class, to its fields
+
+error: two options are named `--tempo`
+  --> check/cli_groups.dst:26:5
+   |
+26 |     tempo: Int = 3
+   |     ^^^^^ already taken
+ 5 |     tempo: Int? = none
+   |     ^^^^^ by this field
+   = help: the fields of a class of options kept in another are options at the same level: rename one of the two
+
+error: no option comes from a field `zz`
+  --> check/cli_groups.dst:30:37
+   |
+30 |     x: Int = option(3, only_with = ["zz"])
+   |                                     ^^^^ not a field of the options
+   = help: `only_with` takes the names of fields, as the class writes them
+
+error: `only_with` is for an option, not for a class of them
+  --> check/cli_groups.dst:34:5
+   |
+34 |     details: Details = option(Details(), only_with = [])
+   |     ^^^^^^^ `details` is not an option itself
+42 | print(parse_arguments<Options6>([]))
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ read from the arguments here
+   = help: write `only_with` in the class, on the fields it is about
+
+error: the options of `Around` never end
+  --> check/cli_groups.dst:9:12
+   |
+ 9 |     again: Around = Around()
+   |            ^^^^^^ `Around` holds itself
+43 | print(parse_arguments<Around>([]))
+   |       ^^^^^^^^^^^^^^^^^^^^^^^^^^^ read from the arguments here
+   = help: a class of options cannot be a field of itself
+
+7 errors found in check/cli_groups.dst

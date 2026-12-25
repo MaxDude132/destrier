@@ -1,0 +1,7 @@
+from cli import option, parse_arguments
+
+class Options {
+    seed: Int = option(3, only_with = [3])
+}
+
+print(parse_arguments<Options>([]))

@@ -4900,9 +4900,28 @@ impl Checker {
             Type::Bytes => diagnostic.with_help(
                 "show bytes with `.to_hex()`, or read them as text with `.to_text()` (a body's `.text()`)",
             ),
+            _ if self.is_plain_enum(ty) => diagnostic.with_help(
+                "a variant's name is its `.name()`; or give the enum a `fun to_string() -> String` method",
+            ),
             _ => diagnostic.with_help("give the type a `fun to_string() -> String` method"),
         };
         self.error(diagnostic);
+    }
+
+    /// Whether `ty` is an enum whose variants all hold nothing, or one of
+    /// its variants.
+    fn is_plain_enum(&self, ty: &Type) -> bool {
+        let enumeration = match ty {
+            Type::Enum(id) => Some(*id),
+            Type::Class(id) => self.types.classes[*id].enumeration,
+            _ => None,
+        };
+        enumeration.is_some_and(|id| {
+            self.types.enums[id]
+                .variants
+                .iter()
+                .all(|variant| self.types.classes[*variant].fields.is_empty())
+        })
     }
 
     fn join_branches(&mut self, first: &Type, second: &Type, span: Span, used: bool) -> Type {
@@ -6085,9 +6104,10 @@ impl Checker {
             Type::List(item) | Type::Set(item) => self.json_problem(item, seen, reads),
             Type::Optional(inner) => self.json_problem(inner, seen, reads),
             Type::Map(key, value) => {
-                if **key != Type::String {
+                // The text of an `Int` reads back as the same key.
+                if !matches!(**key, Type::String | Type::Int | Type::Error) {
                     return Some(format!(
-                        "JSON object keys are text, so a map needs `String` keys, not `{}`",
+                        "JSON object keys are text, so a map needs `String` or `Int` keys, not `{}`",
                         self.display(key)
                     ));
                 }
@@ -6151,7 +6171,7 @@ impl Checker {
                 })
             }
             other => Some(format!(
-                "JSON holds numbers, text, true and false, lists, maps with `String` keys, optional values, and classes and enums made of those, not `{}`",
+                "JSON holds numbers, text, true and false, lists, maps with `String` or `Int` keys, optional values, and classes and enums made of those, not `{}`",
                 self.display(other)
             )),
         }
@@ -6727,7 +6747,14 @@ impl Checker {
                 ],
                 Type::Float,
             ),
-            "sound_kind" => (vec![("file".to_string(), Type::Bytes)], Type::Int),
+            "sound_kind" | "sound_shape" => (vec![("file".to_string(), Type::Bytes)], Type::Int),
+            "sound_encode_wav" => (
+                vec![
+                    ("file".to_string(), Type::Bytes),
+                    ("format".to_string(), Type::Int),
+                ],
+                Type::Bytes,
+            ),
             "ui_target" => (Vec::new(), Type::Int),
             "sound_ready" => (Vec::new(), Type::String),
             "sound_record" => (vec![("seconds".to_string(), Type::Float)], Type::Bytes),

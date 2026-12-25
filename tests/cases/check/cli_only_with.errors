@@ -1,0 +1,8 @@
+error: `only_with` is a list of fields, written as plain text
+ --> check/cli_only_with.dst:4:39
+  |
+4 |     seed: Int = option(3, only_with = [3])
+  |                                       ^^^ not known while compiling
+  = help: name the fields, `only_with = ["output", "verbose"]`
+
+1 error found in check/cli_only_with.dst

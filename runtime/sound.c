@@ -118,7 +118,100 @@ static float sound_mixed[2 * SOUND_MIX];
 // opening (sound_start), -1 no sound.
 static int sound_state = 0;
 
+// ----- WAV files ---------------------------------------------------------------------------
+
+static uint32_t sound_u32(const unsigned char *at) {
+    return (uint32_t)at[0] | (uint32_t)at[1] << 8 | (uint32_t)at[2] << 16 | (uint32_t)at[3] << 24;
+}
+
+static uint16_t sound_u16(const unsigned char *at) {
+    return (uint16_t)(at[0] | at[1] << 8);
+}
+
+// Reads a WAV file's format and samples into `voice`; 0 when it cannot.
+static int sound_open_wav(SoundVoice *voice, String *bytes) {
+    const unsigned char *at = (const unsigned char *)bytes->bytes;
+    int64_t length = bytes->length;
+    int64_t offset = 12;
+    int format = 0;
+    voice->data = NULL;
+    while (offset + 8 <= length) {
+        uint32_t size = sound_u32(at + offset + 4);
+        const unsigned char *body = at + offset + 8;
+        int64_t left = length - offset - 8;
+        if (memcmp(at + offset, "fmt ", 4) == 0 && size >= 16 && left >= 16) {
+            format = sound_u16(body);
+            voice->channels = sound_u16(body + 2);
+            voice->rate = (double)sound_u32(body + 4);
+            voice->block = sound_u16(body + 12);
+            voice->bits = sound_u16(body + 14);
+            if (format == 0xFFFE && size >= 26 && left >= 26) {
+                format = sound_u16(body + 24);
+            }
+        } else if (memcmp(at + offset, "data", 4) == 0) {
+            int64_t taken = (int64_t)size < left ? (int64_t)size : left;
+            voice->data = body;
+            voice->frames = voice->block > 0 ? taken / voice->block : 0;
+            break;
+        }
+        offset += 8 + (int64_t)size + (size & 1);
+    }
+    if (voice->data == NULL || voice->channels < 1 || voice->rate <= 0 || voice->block <= 0 ||
+        voice->block < voice->channels * (voice->bits / 8)) {
+        return 0;
+    }
+    if (format == 3 && voice->bits == 32) {
+        voice->is_float = 1;
+        return 1;
+    }
+    voice->is_float = 0;
+    return format == 1 && (voice->bits == 8 || voice->bits == 16 || voice->bits == 24 ||
+                           voice->bits == 32);
+}
+
+static float sound_wav_sample(const SoundVoice *voice, const unsigned char *at) {
+    if (voice->is_float) {
+        float value;
+        memcpy(&value, at, 4);
+        return value;
+    }
+    switch (voice->bits) {
+    case 8:
+        return ((float)at[0] - 128.0f) / 128.0f;
+    case 16:
+        return (float)(int16_t)sound_u16(at) / 32768.0f;
+    case 24: {
+        int32_t value = (int32_t)((uint32_t)at[0] << 8 | (uint32_t)at[1] << 16 | (uint32_t)at[2] << 24);
+        return (float)(value >> 8) / 8388608.0f;
+    }
+    default:
+        return (float)(int32_t)sound_u32(at) / 2147483648.0f;
+    }
+}
+
 // ----- Samples as a file (`encode`) ------------------------------------------------------
+
+// The samples to write: a list's, the channels' one after the other, or
+// those of an open WAV file, read as they are written.
+typedef struct SoundSamples {
+    const double *given;
+    const SoundVoice *file;
+    int channels;
+} SoundSamples;
+
+// A sample from -1 to 1. A file's largest number is 1, as `sound_sixteen`
+// writes it: 16 bits a sample come out as they went in.
+static inline double sound_sample(const SoundSamples *samples, int64_t frame, int channel) {
+    if (samples->given != NULL) {
+        return samples->given[frame * samples->channels + channel];
+    }
+    const SoundVoice *file = samples->file;
+    const unsigned char *at = file->data + frame * file->block + channel * (file->bits / 8);
+    if (file->bits == 16) {
+        return (double)(int16_t)sound_u16(at) / 32767.0;
+    }
+    return (double)sound_wav_sample(file, at);
+}
 
 // Bits written from the highest down, as FLAC has them.
 typedef struct SoundBits {
@@ -298,7 +391,7 @@ static int32_t sound_sixteen(double sample) {
     return scaled >= 32767.0 ? 32767 : scaled <= -32768.0 ? -32768 : (int32_t)lrint(scaled);
 }
 
-static void sound_flac(SoundBits *out, const double *samples, int64_t length, int rate,
+static void sound_flac(SoundBits *out, const SoundSamples *samples, int64_t length, int rate,
                        int channels) {
     int64_t total = length / channels;
     static const char start[] = "fLaC\x80\0\0\x22";
@@ -333,7 +426,7 @@ static void sound_flac(SoundBits *out, const double *samples, int64_t length, in
         for (int channel = 0; channel < channels; channel++) {
             for (int index = 0; index < count; index++) {
                 work->channels[channel][index] =
-                    sound_sixteen(samples[(from + index) * channels + channel]);
+                    sound_sixteen(sound_sample(samples, from + index, channel));
             }
             sound_flac_plan(work->channels[channel], count, 16, work->tried, &work->plans[channel]);
         }
@@ -396,7 +489,7 @@ static void sound_flac(SoundBits *out, const double *samples, int64_t length, in
     free(work);
 }
 
-static void sound_wav(SoundBits *out, const double *samples, int64_t length, int rate,
+static void sound_wav(SoundBits *out, const SoundSamples *samples, int64_t length, int rate,
                       int channels) {
     uint32_t size = (uint32_t)(length * 2);
     const uint32_t head[] = {0x46464952, 36 + size, 0x45564157, 0x20746D66, 16,
@@ -409,7 +502,7 @@ static void sound_wav(SoundBits *out, const double *samples, int64_t length, int
         }
     }
     for (int64_t index = 0; index < length; index++) {
-        uint32_t value = (uint32_t)sound_sixteen(samples[index]);
+        uint32_t value = (uint32_t)sound_sixteen(sound_sample(samples, index / channels, (int)(index % channels)));
         sound_bits(out, value & 0xFF, 8);
         sound_bits(out, value >> 8 & 0xFF, 8);
     }
@@ -418,28 +511,45 @@ static void sound_wav(SoundBits *out, const double *samples, int64_t length, int
 #include "mp3.c"
 #include "vorbis.c"
 
+static String *sound_written(const SoundSamples *samples, int64_t frames, int rate, int format) {
+    SoundBits out = {0};
+    int channels = samples->channels;
+    int64_t length = frames * channels;
+    if (format >= 1000) {
+        sound_vorbis(&out, samples, length, rate, channels, format - 1000);
+    } else if (format >= 8) {
+        sound_mp3(&out, samples, length, rate, channels, format);
+    } else if (format == 1) {
+        sound_flac(&out, samples, length, rate, channels);
+    } else {
+        sound_wav(&out, samples, length, rate, channels);
+    }
+    String *made = destrier_string_new((const char *)out.bytes, (int64_t)out.length);
+    free(out.bytes);
+    return made;
+}
+
 // `encode`: samples (-1 to 1, the channels' one after the other) as a file;
 // `format_word` is 0 for WAV, 1 for FLAC (16 bits a sample both) and, from
 // 8 on, the thousands of bits a second of an MP3, or 1000 more than those of
 // an Ogg Vorbis file. The library checked the rate and the channels.
 String *destrier_sound_encode(List *samples, int64_t rate_word, int64_t channels_word,
                               int64_t format_word) {
-    int rate = (int)small_value(rate_word), channels = (int)small_value(channels_word);
-    int64_t length = samples->length - samples->length % channels;
-    SoundBits out = {0};
-    int format = (int)small_value(format_word);
-    if (format >= 1000) {
-        sound_vorbis(&out, (const double *)samples->data, length, rate, channels, format - 1000);
-    } else if (format >= 8) {
-        sound_mp3(&out, (const double *)samples->data, length, rate, channels, format);
-    } else if (format == 1) {
-        sound_flac(&out, (const double *)samples->data, length, rate, channels);
-    } else {
-        sound_wav(&out, (const double *)samples->data, length, rate, channels);
+    int channels = (int)small_value(channels_word);
+    SoundSamples given = {.given = (const double *)samples->data, .channels = channels};
+    return sound_written(&given, samples->length / channels, (int)small_value(rate_word),
+                         (int)small_value(format_word));
+}
+
+// `encode_wav`: a WAV file's sound as another file, `format_word` as for
+// `encode`. The library checked the file with `destrier_sound_shape`.
+String *destrier_sound_encode_wav(String *bytes, int64_t format_word) {
+    SoundVoice file = {0};
+    if (!sound_open_wav(&file, bytes)) {
+        return destrier_string_new("", 0);
     }
-    String *made = destrier_string_new((const char *)out.bytes, (int64_t)out.length);
-    free(out.bytes);
-    return made;
+    SoundSamples samples = {.file = &file, .channels = file.channels};
+    return sound_written(&samples, file.frames, (int)file.rate, (int)small_value(format_word));
 }
 
 // What kind of file `bytes` holds: 1 WAV, 2 Ogg, 0 neither (`sound_kind`).
@@ -454,73 +564,14 @@ int64_t destrier_sound_kind(String *bytes) {
     return 0;
 }
 
-static uint32_t sound_u32(const unsigned char *at) {
-    return (uint32_t)at[0] | (uint32_t)at[1] << 8 | (uint32_t)at[2] << 16 | (uint32_t)at[3] << 24;
-}
-
-static uint16_t sound_u16(const unsigned char *at) {
-    return (uint16_t)(at[0] | at[1] << 8);
-}
-
-// Reads a WAV file's format and samples into `voice`; 0 when it cannot.
-static int sound_open_wav(SoundVoice *voice, String *bytes) {
-    const unsigned char *at = (const unsigned char *)bytes->bytes;
-    int64_t length = bytes->length;
-    int64_t offset = 12;
-    int format = 0;
-    voice->data = NULL;
-    while (offset + 8 <= length) {
-        uint32_t size = sound_u32(at + offset + 4);
-        const unsigned char *body = at + offset + 8;
-        int64_t left = length - offset - 8;
-        if (memcmp(at + offset, "fmt ", 4) == 0 && size >= 16 && left >= 16) {
-            format = sound_u16(body);
-            voice->channels = sound_u16(body + 2);
-            voice->rate = (double)sound_u32(body + 4);
-            voice->block = sound_u16(body + 12);
-            voice->bits = sound_u16(body + 14);
-            if (format == 0xFFFE && size >= 26 && left >= 26) {
-                format = sound_u16(body + 24);
-            }
-        } else if (memcmp(at + offset, "data", 4) == 0) {
-            int64_t taken = (int64_t)size < left ? (int64_t)size : left;
-            voice->data = body;
-            voice->frames = voice->block > 0 ? taken / voice->block : 0;
-            break;
-        }
-        offset += 8 + (int64_t)size + (size & 1);
-    }
-    if (voice->data == NULL || voice->channels < 1 || voice->rate <= 0 || voice->block <= 0 ||
-        voice->block < voice->channels * (voice->bits / 8)) {
+// A WAV file's samples a second, times 65536, and its number of channels;
+// 0 when it is not one that can be read.
+int64_t destrier_sound_shape(String *bytes) {
+    SoundVoice file = {0};
+    if (destrier_sound_kind(bytes) != 1 || !sound_open_wav(&file, bytes)) {
         return 0;
     }
-    if (format == 3 && voice->bits == 32) {
-        voice->is_float = 1;
-        return 1;
-    }
-    voice->is_float = 0;
-    return format == 1 && (voice->bits == 8 || voice->bits == 16 || voice->bits == 24 ||
-                           voice->bits == 32);
-}
-
-static float sound_wav_sample(const SoundVoice *voice, const unsigned char *at) {
-    if (voice->is_float) {
-        float value;
-        memcpy(&value, at, 4);
-        return value;
-    }
-    switch (voice->bits) {
-    case 8:
-        return ((float)at[0] - 128.0f) / 128.0f;
-    case 16:
-        return (float)(int16_t)sound_u16(at) / 32768.0f;
-    case 24: {
-        int32_t value = (int32_t)((uint32_t)at[0] << 8 | (uint32_t)at[1] << 16 | (uint32_t)at[2] << 24);
-        return (float)(value >> 8) / 8388608.0f;
-    }
-    default:
-        return (float)(int32_t)sound_u32(at) / 2147483648.0f;
-    }
+    return (int64_t)file.rate * 65536 + file.channels;
 }
 
 // Frame `index` of `voice` in stereo; 0 past its end.

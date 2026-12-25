@@ -1,0 +1,8 @@
+{"moves":{"-3":1,"2":14},"names":{"5":{"6":"x"}}}
+true
+{"moves":{"-3":1,"2":14},"names":{"5":{"6":"x"}}}
+{"12345678901234567890123":true}
+$.moves.two: expected a whole number as the key, found text
+$.moves.02: expected a whole number as the key, found text
+$.moves.2: expected a whole number, found text
+$.names.2.y: expected a whole number as the key, found text
