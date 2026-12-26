@@ -59,6 +59,27 @@ What a release needs on your machine:
 - **Windows**: install `dst` from PowerShell with `irm https://raw.githubusercontent.com/MaxDude132/destrier/main/install.ps1 | iex` (`-Nightly`, `-Version 1.1.0` and `-Dir <folder>` work as above; it puts `dst.exe` in `%LOCALAPPDATA%\destrier\bin` and on your `PATH`). Programs are compiled and linked by MinGW-w64's GCC: `winget install -e --id BrechtSanders.WinLibs.POSIX.UCRT`, or MSYS2's `mingw-w64-ucrt-x86_64-gcc`. The programs `dst` builds there are `.exe` files that need nothing else (windowed apps load SDL3 and wgpu-native as elsewhere). Every part of Destrier works there, databases, servers, `security`, `mail`, Redis, `dst debug` and `dst coverage` included; pages and the admin need the [wasi-sdk](https://github.com/WebAssembly/wasi-sdk/releases) (set `DESTRIER_WEB_CC` to its `bin\clang.exe`).
 - **Windows programs built elsewhere**: on Linux or macOS with MinGW-w64 installed (`sudo apt install gcc-mingw-w64-x86-64-posix`, `brew install mingw-w64`), `dst build --target windows app.dst` writes `app.exe`, and `dst bundle --target windows app.dst` a folder to hand out (see [graphics](docs/library/graphics.md#shipping-apps)).
 
+### With Homebrew
+
+On macOS (Apple Silicon) or Linux:
+
+```sh
+brew install maxdude132/tap/destrier
+dst --version
+```
+
+`brew upgrade destrier` moves to each new release.
+
+### With Docker
+
+The `maxdude132/destrier` image on Docker Hub holds `dst` and the C compiler it links with, for `linux/amd64` and `linux/arm64`. Tags name a release (`1.0.0`, `1.0`, `1`) or the newest one (`latest`):
+
+```sh
+docker run --rm -v "$PWD:/src" maxdude132/destrier run hello.dst
+```
+
+It also works as the build stage of an app's own image (`FROM maxdude132/destrier:1 AS build`); see [docs/deployment.md](docs/deployment.md) for a complete Dockerfile.
+
 To build from source instead, see [Building](#building).
 
 ## Getting started

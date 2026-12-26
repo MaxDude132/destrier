@@ -24,6 +24,25 @@ Without a terminal, make the release on GitHub instead: on the Releases page, ch
 
 The workflow fails at once if the tag does not match `Cargo.toml`. Otherwise it publishes the release `v1.1.0`, titled "Destrier 1.1.0", with notes generated from the pull requests since the last release; edit them on GitHub afterwards if you like. `dst --version` prints `dst 1.1.0`.
 
+## Docker Hub and Homebrew
+
+Once the Release workflow has published a tagged release, [.github/workflows/publish.yml](../.github/workflows/publish.yml) publishes it twice more:
+
+- **Docker Hub**: it builds [packaging/Dockerfile](../packaging/Dockerfile) for `linux/amd64` and `linux/arm64`, compiles and runs a program in each, and pushes `maxdude132/destrier` tagged `1.1.0`, `1.1`, `1` and `latest`.
+- **Homebrew**: [packaging/homebrew-formula.sh](../packaging/homebrew-formula.sh) writes `Formula/destrier.rb` with the release's archive addresses and SHA-256 sums; it is installed and checked with `brew test`, `brew audit` and `brew style` on macOS and on both Linux platforms, then pushed to [MaxDude132/homebrew-tap](https://github.com/MaxDude132/homebrew-tap).
+
+Nightly builds are published to neither. A pull request that changes `packaging/` runs the same checks against the latest release and publishes nothing. To publish a release again, or one made before this workflow existed, open the Actions tab, pick "Publish packages", choose "Run workflow" and type its version.
+
+The workflow needs three repository secrets (Settings, Secrets and variables, Actions):
+
+| Secret | What it holds |
+| --- | --- |
+| `DOCKERHUB_USERNAME` | the Docker Hub user that owns `maxdude132/destrier` |
+| `DOCKERHUB_TOKEN` | a Docker Hub personal access token with Read & Write access |
+| `HOMEBREW_TAP_TOKEN` | a GitHub fine-grained token with Contents read and write on `MaxDude132/homebrew-tap` only |
+
+The Docker Hub token and the GitHub token expire: when a publish fails to sign in, make a new one and replace the secret.
+
 ## Nightly builds
 
 Every push to `main` deletes the `nightly` prerelease and its tag, and publishes a new one at that commit. Its archives are named `dst-nightly-<platform>.tar.gz`, so their download addresses never change, and `dst --version` prints `dst 1.0.0 (nightly abc1234 2026-12-14)`: the version in `Cargo.toml`, the commit and the date. A nightly build is never cancelled: pushes that arrive while one runs wait, and only the newest of them is built next.

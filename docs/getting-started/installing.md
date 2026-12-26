@@ -36,6 +36,40 @@ irm https://raw.githubusercontent.com/MaxDude132/destrier/main/install.ps1 | iex
 
 `-Version 1.1.0` installs one release and `-Dir <folder>` puts it elsewhere. `dst` compiles programs with MinGW-w64's GCC, which the script looks for: install it with `winget install -e --id BrechtSanders.WinLibs.POSIX.UCRT`, or from [MSYS2](https://www.msys2.org) (`pacman -S mingw-w64-ucrt-x86_64-gcc`, then add `C:\msys64\ucrt64\bin` to your `PATH`). `CC` names another GCC.
 
+## With Homebrew
+
+On macOS (Apple Silicon) or Linux with [Homebrew](https://brew.sh):
+
+```sh
+brew install maxdude132/tap/destrier
+dst --version
+```
+
+The formula lives in the [MaxDude132/homebrew-tap](https://github.com/MaxDude132/homebrew-tap) repository and is updated with each release: `brew upgrade destrier` installs the newest one. It installs the same prebuilt `dst` as the install script, so it still needs a C compiler (see [What your machine needs](#what-your-machine-needs)).
+
+## With Docker
+
+The [`maxdude132/destrier`](https://hub.docker.com/r/maxdude132/destrier) image holds `dst` with `gcc`, the C library's headers and libcurl, on Debian 12, for `linux/amd64` and `linux/arm64`. The tags `1.0.0`, `1.0` and `1` name a release, and `latest` is the newest one. The image runs `dst` in `/src`, so mount your project there:
+
+```sh
+docker run --rm -v "$PWD:/src" maxdude132/destrier run hello.dst
+docker run --rm -v "$PWD:/src" maxdude132/destrier build hello.dst   # writes ./hello, a Linux program
+```
+
+To build an app's image, use it as the build stage and copy the program into a small runtime image:
+
+```dockerfile
+FROM maxdude132/destrier:1 AS build
+COPY . /src
+RUN dst build app.dst
+
+FROM debian:bookworm-slim
+COPY --from=build /src/app /app/server
+CMD ["/app/server"]
+```
+
+[Deploying a web app](../deployment.md) has a complete Dockerfile, with health checks and a non-root user. The image does not include the WebAssembly tools that `dst build --target web` needs.
+
 ## By hand
 
 Download `dst-<version>-<platform>.tar.gz` and `SHA256SUMS` from the [releases page](https://github.com/MaxDude132/destrier/releases), then:

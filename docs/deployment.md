@@ -124,6 +124,8 @@ What the Dockerfile does, and the arguments it takes:
 - The program is started in the exec form, as process 1, so `docker stop` sends SIGTERM to the server itself (see [Shutting down](#shutting-down)).
 - Folders the app serves as files (`Server(files = Map("/assets" -> "public"))`) are read when the app runs, from its working directory: uncomment the `COPY` line for them in the runtime stage.
 
+Instead of installing `dst` itself, the build stage can start `FROM maxdude132/destrier:1 AS build`, the [Docker Hub image](getting-started/installing.md#with-docker) that already has `dst` and `gcc`; then drop its `apt-get` and `install.sh` lines and the `DST_VERSION` argument.
+
 The images are built for the machine that builds them; `docker buildx build --platform linux/amd64,linux/arm64` builds both kinds of Linux, since `dst` has a release for each.
 
 [deploy/compose.yaml](../deploy/compose.yaml) runs the example app with Postgres:
