@@ -42,13 +42,13 @@ void destrier_sound_run(List *numbers, List *files, List *names) {
 #include "stb_vorbis.h"
 #undef STB_VORBIS_HEADER_ONLY
 
-#define SOUND_VOICES 32
+// The sounds heard at once. Those that wait for their time are not counted.
+#define SOUND_HEARD 32
 #define SOUND_CHANNELS 32
 #define SOUND_PIECE 2048
 #define SOUND_MIX 4096
 
 typedef struct SoundVoice {
-    int used;
     // Set by the mixer when it ends: its file is let go by the next command.
     int finished;
     String *bytes;
@@ -67,6 +67,8 @@ typedef struct SoundVoice {
     int length;
     double rate;
     double position;
+    // Its first frame, once read: what comes after the last one in a loop.
+    float opening[2];
     double volume;
     double pitch;
     double pan;
@@ -105,7 +107,12 @@ typedef struct SoundChannel {
 } SoundChannel;
 
 static pthread_mutex_t sound_lock = PTHREAD_MUTEX_INITIALIZER;
-static SoundVoice sound_voices[SOUND_VOICES];
+// The sounds that play or wait, from the first given to the last, so that
+// one queued after another is mixed after it: it starts at the frame where
+// the other ends.
+static SoundVoice **sound_voices = NULL;
+static int sound_voice_count = 0;
+static int sound_voice_room = 0;
 static SoundChannel sound_channels[SOUND_CHANNELS];
 static int sound_channel_count = 0;
 static double sound_master = 1.0;
@@ -626,13 +633,34 @@ static double sound_channel_volume(int channel) {
     return channel >= 0 ? sound_channels[channel].volume : 1.0;
 }
 
-// `voice` ended: the one queued after it starts `delay` frames from now.
-static void sound_ended(SoundVoice *voice, int64_t delay) {
+// The sound that starts at the very frame `voice` ends, or NULL.
+static SoundVoice *sound_follower(const SoundVoice *voice) {
+    for (int number = 0; number < sound_voice_count; number++) {
+        SoundVoice *next = sound_voices[number];
+        if (!next->finished && next->follows == voice->order && next->delay == 0) {
+            return next;
+        }
+    }
+    return NULL;
+}
+
+// How far each frame of the output moves on in the file of `voice`.
+static double sound_step(const SoundVoice *voice) {
+    return voice->rate / sound_rate * voice->pitch;
+}
+
+// `voice` ended: the one queued after it starts `delay` frames from now,
+// from the part of a frame (`over`, 0 to 1) by which `voice` ended before
+// that one.
+static void sound_ended(SoundVoice *voice, int64_t delay, double over) {
     voice->finished = 1;
-    for (int number = 0; number < SOUND_VOICES; number++) {
-        SoundVoice *next = &sound_voices[number];
-        if (next->used && !next->finished && next->follows == voice->order) {
+    for (int number = 0; number < sound_voice_count; number++) {
+        SoundVoice *next = sound_voices[number];
+        if (!next->finished && next->follows == voice->order) {
             next->follows = 0;
+            if (next->delay == 0) {
+                next->position = over * sound_step(next);
+            }
             next->delay += delay;
             if (next->channel >= 0 && next->order == sound_channels[next->channel].last) {
                 sound_channels[next->channel].started = sound_clock + next->delay;
@@ -641,33 +669,24 @@ static void sound_ended(SoundVoice *voice, int64_t delay) {
     }
 }
 
-// The voices from the first started to the last, so that one queued after
-// another is mixed after it: it starts at the frame where the other ends.
-static int sound_in_order(SoundVoice **voices) {
-    int count = 0;
-    for (int number = 0; number < SOUND_VOICES; number++) {
-        SoundVoice *voice = &sound_voices[number];
-        if (!voice->used || voice->finished) {
-            continue;
-        }
-        int place = count++;
-        while (place > 0 && voices[place - 1]->order > voice->order) {
-            voices[place] = voices[place - 1];
-            place--;
-        }
-        voices[place] = voice;
-    }
-    return count;
+// What `voice` is multiplied by in each speaker, without its fading.
+static void sound_gains(const SoundVoice *voice, double channel_gain, double *left, double *right) {
+    double gain = voice->volume * channel_gain;
+    *left = gain * (voice->pan > 0 ? 1.0 - voice->pan : 1.0);
+    *right = gain * (voice->pan < 0 ? 1.0 + voice->pan : 1.0);
+}
+
+// How many frames `voice` has, once `sound_frame` found none at its end.
+static int64_t sound_length(const SoundVoice *voice) {
+    return voice->kind == 1 ? voice->frames : voice->start + voice->length;
 }
 
 // Mixes `frames` frames into `out` (stereo, interleaved). Under the lock.
 static void sound_mix_into(float *out, int frames) {
     memset(out, 0, sizeof(float) * 2 * (size_t)frames);
-    SoundVoice *voices[SOUND_VOICES];
-    int count = sound_in_order(voices);
-    for (int number = 0; number < count; number++) {
-        SoundVoice *voice = voices[number];
-        if (voice->follows != 0) {
+    for (int number = 0; number < sound_voice_count; number++) {
+        SoundVoice *voice = sound_voices[number];
+        if (voice->finished || voice->follows != 0) {
             continue;
         }
         if (voice->delay >= frames) {
@@ -688,10 +707,8 @@ static void sound_mix_into(float *out, int frames) {
                 changed = 1;
             }
             if (changed) {
-                double gain = voice->volume * channel_gain;
-                left_gain = gain * (voice->pan > 0 ? 1.0 - voice->pan : 1.0);
-                right_gain = gain * (voice->pan < 0 ? 1.0 + voice->pan : 1.0);
-                step = voice->rate / sound_rate * voice->pitch;
+                sound_gains(voice, channel_gain, &left_gain, &right_gain);
+                step = sound_step(voice);
                 changed = 0;
             }
             if (voice->cut >= 0 && voice->cut-- == 0) {
@@ -721,24 +738,44 @@ static void sound_mix_into(float *out, int frames) {
             double part = voice->position - (double)index;
             float left, right;
             if (!sound_frame(voice, index, &left, &right)) {
-                if (voice->loop && index > 0 && sound_restart(voice)) {
-                    voice->position = part;
-                    index = 0;
-                    if (!sound_frame(voice, 0, &left, &right)) {
-                        sound_ended(voice, frame);
-                        break;
-                    }
-                } else {
-                    sound_ended(voice, frame);
+                // Past the end, by less than a step: from there in the next
+                // time around, or in the sound queued after it.
+                int64_t length = sound_length(voice);
+                double past = voice->position - (double)length;
+                int again = voice->loop && length > 0 && sound_restart(voice);
+                if (again) {
+                    voice->position = fmod(past, (double)length);
+                    index = (int64_t)voice->position;
+                    part = voice->position - (double)index;
+                    again = sound_frame(voice, index, &left, &right);
+                }
+                if (!again) {
+                    sound_ended(voice, frame, past / step);
                     break;
                 }
             }
-            float next_left = left, next_right = right;
+            double left_level = left_gain * fade, right_level = right_gain * fade;
+            double next_left = left * left_level, next_right = right * right_level;
             if (part > 0) {
-                sound_frame(voice, index + 1, &next_left, &next_right);
+                float left_after, right_after;
+                if (sound_frame(voice, index + 1, &left_after, &right_after)) {
+                    next_left = left_after * left_level;
+                    next_right = right_after * right_level;
+                } else if (voice->loop) {
+                    next_left = voice->opening[0] * left_level;
+                    next_right = voice->opening[1] * right_level;
+                } else {
+                    SoundVoice *next = sound_follower(voice);
+                    if (next != NULL) {
+                        sound_gains(next, channel_gain, &left_level, &right_level);
+                        next_left = next->opening[0] * left_level * next->fade_gain;
+                        next_right = next->opening[1] * right_level * next->fade_gain;
+                    }
+                }
             }
-            out[2 * frame] += (float)(left_gain * fade * (left + (next_left - left) * part));
-            out[2 * frame + 1] += (float)(right_gain * fade * (right + (next_right - right) * part));
+            double left_now = left * left_gain * fade, right_now = right * right_gain * fade;
+            out[2 * frame] += (float)(left_now + (next_left - left_now) * part);
+            out[2 * frame + 1] += (float)(right_now + (next_right - right_now) * part);
             voice->position += step;
         }
     }
@@ -748,20 +785,55 @@ static void sound_mix_into(float *out, int frames) {
     }
 }
 
-// Lets go of the files of voices that ended. Under the lock, on the
-// program's side.
+// Lets go of the voices that ended, and their files. Under the lock, on
+// the program's side.
 static void sound_collect(void) {
-    for (int number = 0; number < SOUND_VOICES; number++) {
-        SoundVoice *voice = &sound_voices[number];
-        if (voice->used && voice->finished) {
-            if (voice->vorbis != NULL) {
-                stb_vorbis_close(voice->vorbis);
-                voice->vorbis = NULL;
-            }
-            destrier_release(voice->bytes);
-            voice->bytes = NULL;
-            voice->used = 0;
+    int kept = 0;
+    for (int number = 0; number < sound_voice_count; number++) {
+        SoundVoice *voice = sound_voices[number];
+        if (!voice->finished) {
+            sound_voices[kept++] = voice;
+            continue;
         }
+        if (voice->vorbis != NULL) {
+            stb_vorbis_close(voice->vorbis);
+        }
+        destrier_release(voice->bytes);
+        free(voice);
+    }
+    sound_voice_count = kept;
+    if (kept == 0) {
+        free(sound_voices);
+        sound_voices = NULL;
+        sound_voice_room = 0;
+    }
+}
+
+// Whether `voice` is heard now, not waiting for its time.
+static int sound_heard(const SoundVoice *voice) {
+    return !voice->finished && voice->follows == 0 && voice->delay == 0;
+}
+
+// Makes a place for one more sound to be heard: the oldest that plays over
+// the others gives way (on a channel, only when there is no such one).
+static void sound_make_place(void) {
+    for (;;) {
+        int heard = 0;
+        SoundVoice *oldest = NULL;
+        for (int number = 0; number < sound_voice_count; number++) {
+            SoundVoice *voice = sound_voices[number];
+            if (!sound_heard(voice)) {
+                continue;
+            }
+            heard++;
+            if (oldest == NULL || (oldest->channel >= 0 && voice->channel < 0)) {
+                oldest = voice;
+            }
+        }
+        if (heard < SOUND_HEARD) {
+            return;
+        }
+        sound_ended(oldest, 0, 0);
     }
 }
 
@@ -791,9 +863,9 @@ static double sound_pitch(double pitch) {
 // Stops the voices on `channel` (all of them with `every`), at once or
 // fading out over `fade` seconds.
 static void sound_stop_channel(int channel, int every, double fade) {
-    for (int number = 0; number < SOUND_VOICES; number++) {
-        SoundVoice *voice = &sound_voices[number];
-        if (voice->used && !voice->finished && (every || voice->channel == channel)) {
+    for (int number = 0; number < sound_voice_count; number++) {
+        SoundVoice *voice = sound_voices[number];
+        if (!voice->finished && (every || voice->channel == channel)) {
             bool playing = voice->follows == 0 && voice->delay == 0;
             if (fade > 0 && voice->fade_gain > 0 && playing) {
                 voice->stopping = 1;
@@ -814,9 +886,9 @@ static void sound_tune(int channel, int every, double volume, double pitch, doub
     if (frames < 1) {
         frames = 1;
     }
-    for (int number = 0; number < SOUND_VOICES; number++) {
-        SoundVoice *voice = &sound_voices[number];
-        if (!voice->used || voice->finished || !(every || voice->channel == channel)) {
+    for (int number = 0; number < sound_voice_count; number++) {
+        SoundVoice *voice = sound_voices[number];
+        if (voice->finished || !(every || voice->channel == channel)) {
             continue;
         }
         // What an earlier glide had left to do is done over this one.
@@ -865,9 +937,9 @@ static void sound_play(String *bytes, int channel, double volume, int loop, doub
                            : sound_clock;
         int64_t wait = seconds > 0 ? (int64_t)(seconds * sound_rate + 0.5) : 0;
         delay = from + wait > sound_clock ? from + wait - sound_clock : 0;
-        for (int number = 0; channel >= 0 && number < SOUND_VOICES; number++) {
-            SoundVoice *voice = &sound_voices[number];
-            if (voice->used && !voice->finished && voice->follows != 0 &&
+        for (int number = 0; channel >= 0 && number < sound_voice_count; number++) {
+            SoundVoice *voice = sound_voices[number];
+            if (!voice->finished && voice->follows != 0 &&
                 voice->order == sound_channels[channel].last) {
                 // Its last sound waits for another to end: so does this one.
                 follows = voice->follows;
@@ -876,18 +948,18 @@ static void sound_play(String *bytes, int channel, double volume, int loop, doub
         }
         // What plays there goes on to its own end, but for a loop, which
         // has none.
-        for (int number = 0; channel >= 0 && number < SOUND_VOICES; number++) {
-            SoundVoice *voice = &sound_voices[number];
-            if (voice->used && !voice->finished && voice->channel == channel && voice->loop &&
+        for (int number = 0; channel >= 0 && number < sound_voice_count; number++) {
+            SoundVoice *voice = sound_voices[number];
+            if (!voice->finished && voice->channel == channel && voice->loop &&
                 follows == 0 && voice->follows == 0 && voice->cut < 0) {
                 voice->cut = delay > voice->delay ? delay - voice->delay : 0;
                 voice->cut_fade = fade;
             }
         }
     } else if (when == SOUND_QUEUED && channel >= 0) {
-        for (int number = 0; number < SOUND_VOICES; number++) {
-            SoundVoice *voice = &sound_voices[number];
-            if (voice->used && !voice->finished && !voice->stopping && voice->channel == channel &&
+        for (int number = 0; number < sound_voice_count; number++) {
+            SoundVoice *voice = sound_voices[number];
+            if (!voice->finished && !voice->stopping && voice->channel == channel &&
                 voice->order == sound_channels[channel].last) {
                 // A loop ends with the time it is playing.
                 voice->loop = 0;
@@ -897,29 +969,17 @@ static void sound_play(String *bytes, int channel, double volume, int loop, doub
     } else if (channel >= 0) {
         sound_stop_channel(channel, 0, fade);
     }
+    if (follows == 0 && delay == 0) {
+        sound_make_place();
+    }
     sound_collect();
-    int free_voice = -1;
-    for (int number = 0; number < SOUND_VOICES && free_voice < 0; number++) {
-        if (!sound_voices[number].used) {
-            free_voice = number;
-        }
+    if (sound_voice_count == sound_voice_room) {
+        sound_voice_room = sound_voice_room == 0 ? 8 : 2 * sound_voice_room;
+        sound_voices =
+            realloc(sound_voices, sizeof(SoundVoice *) * (size_t)sound_voice_room);
     }
-    if (free_voice < 0) {
-        // The oldest sound gives way.
-        free_voice = 0;
-        for (int number = 1; number < SOUND_VOICES; number++) {
-            if (sound_voices[number].order < sound_voices[free_voice].order) {
-                free_voice = number;
-            }
-        }
-        if (sound_voices[free_voice].order == follows) {
-            follows = 0;
-        }
-        sound_ended(&sound_voices[free_voice], 0);
-        sound_collect();
-    }
+    sound_frame(&found, 0, &found.opening[0], &found.opening[1]);
     destrier_retain(bytes);
-    found.used = 1;
     found.bytes = bytes;
     found.channel = channel;
     found.volume = volume < 0 ? 0 : volume;
@@ -938,7 +998,9 @@ static void sound_play(String *bytes, int channel, double volume, int loop, doub
         }
         sound_channels[channel].last = found.order;
     }
-    sound_voices[free_voice] = found;
+    SoundVoice *voice = realloc(NULL, sizeof found);
+    *voice = found;
+    sound_voices[sound_voice_count++] = voice;
 }
 
 #ifndef DESTRIER_WEB
@@ -1156,10 +1218,8 @@ static void *sound_open_thread(void *data) {
     sound_state = opened ? 1 : -1;
     if (!opened) {
         // The sounds given meanwhile never play: none is waited for.
-        for (int number = 0; number < SOUND_VOICES; number++) {
-            if (sound_voices[number].used) {
-                sound_voices[number].finished = 1;
-            }
+        for (int number = 0; number < sound_voice_count; number++) {
+            sound_voices[number]->finished = 1;
         }
     }
     pthread_mutex_unlock(&sound_lock);
@@ -1246,8 +1306,8 @@ __attribute__((export_name("destrier_sound_skip"))) void destrier_sound_skip(dou
 // How many sounds are playing: the script asks for samples only then.
 __attribute__((export_name("destrier_sound_playing"))) int32_t destrier_sound_playing(void) {
     int32_t count = 0;
-    for (int number = 0; number < SOUND_VOICES; number++) {
-        count += sound_voices[number].used && !sound_voices[number].finished;
+    for (int number = 0; number < sound_voice_count; number++) {
+        count += !sound_voices[number]->finished;
     }
     return count;
 }
@@ -1386,9 +1446,9 @@ void destrier_sound_run(List *numbers, List *files, List *names) {
 // Whether a sound waited for (on `channel`; on -2, any that does not loop)
 // is still playing. Under the lock.
 static int sound_waiting(int channel) {
-    for (int number = 0; number < SOUND_VOICES; number++) {
-        SoundVoice *voice = &sound_voices[number];
-        if (voice->used && !voice->finished &&
+    for (int number = 0; number < sound_voice_count; number++) {
+        SoundVoice *voice = sound_voices[number];
+        if (!voice->finished &&
             (channel == -2 ? !voice->loop : voice->channel == channel)) {
             return 1;
         }
@@ -1434,10 +1494,8 @@ __attribute__((export_name("destrier_sound_clear"))) void destrier_sound_clear(v
 static void sound_clear(void) {
 #endif
     pthread_mutex_lock(&sound_lock);
-    for (int number = 0; number < SOUND_VOICES; number++) {
-        if (sound_voices[number].used) {
-            sound_voices[number].finished = 1;
-        }
+    for (int number = 0; number < sound_voice_count; number++) {
+        sound_voices[number]->finished = 1;
     }
     sound_collect();
     pthread_mutex_unlock(&sound_lock);

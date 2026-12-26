@@ -1,0 +1,25 @@
+// A drawing's `display` and width come from the page's style sheet, so that a
+// style can hide it or give it another width (issue #492).
+from graphics import Scene, Size, rectangle, scene
+from ui import App, Color, Step, Style, Ui, column, drawing, fitted_drawing
+
+fun bars(size: Size) -> Scene<Int> {
+    scene {
+        rectangle(x = 10.0, y = 10.0, width = 20.0, height = 20.0, fill = Color.hex("#ff0000"))
+    }
+}
+
+fun view(state: Int) -> Ui<Int> {
+    fun low(width: Float) -> Float { 100.0 }
+    column {
+        fitted_drawing(bars, height = low, style = Style(hidden = true))
+        fitted_drawing(bars, height = low, style = Style(width = 200))
+        drawing(bars(Size(1.0, 1.0)), 50.0, 50.0, style = Style(narrow = Style(hidden = true)))
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> { Step(state) }
+
+for part in App(0, view, update).test().html().split("<canvas").skip(1) {
+    print(part.split(">").first() ?? "")
+}

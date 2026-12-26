@@ -175,6 +175,7 @@ const write = (buffer, offset, data) => {
 };
 // A WebGPU that keeps what it is asked to draw.
 const device = {
+  limits: { maxTextureDimension2D: 8192 },
   createShaderModule: () => ({}),
   createRenderPipeline: ({ vertex, fragment, depthStencil }) => ({
     draws: { vertex: "vertices", shadow: "vertices", quad: "quads", blit: "blit" }[vertex.entryPoint.split("_")[0]] ?? "shapes",
@@ -270,10 +271,10 @@ const glKeep = (kind, first, count, copies) => {
 const gl = new Proxy(
   {
     ARRAY_BUFFER: 1, UNIFORM_BUFFER: 2, CULL_FACE: 3, LESS: 7, ONE: 8, DEPTH_ATTACHMENT: 9, COLOR_BUFFER_BIT: 16384, DEPTH_BUFFER_BIT: 256,
-    COMPILE_STATUS: 4, LINK_STATUS: 5, UNIFORM_BUFFER_OFFSET_ALIGNMENT: 6,
+    COMPILE_STATUS: 4, LINK_STATUS: 5, UNIFORM_BUFFER_OFFSET_ALIGNMENT: 6, MAX_VIEWPORT_DIMS: 10,
     getShaderParameter: () => true,
     getProgramParameter: () => true,
-    getParameter: () => 256,
+    getParameter: (name) => (name === 6 ? 256 : name === 10 ? [8192, 8192] : 8192),
     bindBuffer: (target, buffer) => {
       if (target === 1) glState.buffer = buffer;
     },

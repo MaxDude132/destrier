@@ -485,8 +485,9 @@ class Translations {
     }
 
     // The catalog for a language: its own, or the one of its base language
-    // ("fr" for "fr-CA"), or an empty catalog that gives the texts as
-    // written.
+    // ("fr" for "fr-CA"), or that of another region ("fr-FR", unless the
+    // program is written in the language), or an empty catalog that gives
+    // the texts as written.
     fun language(language: String) -> Catalog {
         with_own_dates(self, catalog_for(self, language_code(language)))
     }
@@ -519,8 +520,20 @@ private fun catalog_for(translations: Translations, wanted: String) -> Catalog {
     if !(exact is none) {
         return exact
     }
-    base = translations.catalogs.find(speaks(base_language(wanted)))
-    base ?? Catalog.empty(translations.default)
+    base = base_language(wanted)
+    near = translations.catalogs.find(speaks(base))
+    if !(near is none) {
+        return near
+    }
+    fun is_near(catalog: Catalog) -> Bool {
+        base_language(catalog.language) == base
+    }
+    other = if base == base_language(translations.default) {
+        none
+    } else {
+        translations.catalogs.find(is_near)
+    }
+    other ?? Catalog.empty(translations.default)
 }
 
 // The catalog with the program's dates for its language, or for its base
@@ -1249,6 +1262,7 @@ fun date_names(code: String) -> DateNames? {
     match code {
         "en" => english_dates()
         "fr" => french_dates()
+        "es" => spanish_dates()
         // Norwegian: "no" is the language as a whole, written in Bokmål
         // almost everywhere.
         "nb" => bokmal_dates()
@@ -1260,7 +1274,7 @@ fun date_names(code: String) -> DateNames? {
 
 // The codes `date_names` knows.
 fun date_languages() -> List<String> {
-    ["en", "fr", "nb", "nn", "no"]
+    ["en", "fr", "es", "nb", "nn", "no"]
 }
 
 fun english_dates() -> DateNames {
@@ -1340,6 +1354,46 @@ fun french_dates() -> DateNames {
         date_styles = ["EEEE d MMMM y", "d MMMM y", "d MMM y", "dd/MM/y"],
         time_styles = ["HH:mm:ss", "HH:mm"],
         joined = "\{date} \{time}",
+    )
+}
+
+fun spanish_dates() -> DateNames {
+    DateNames(
+        months = [
+            "enero",
+            "febrero",
+            "marzo",
+            "abril",
+            "mayo",
+            "junio",
+            "julio",
+            "agosto",
+            "septiembre",
+            "octubre",
+            "noviembre",
+            "diciembre",
+        ],
+        short_months = [
+            "ene",
+            "feb",
+            "mar",
+            "abr",
+            "may",
+            "jun",
+            "jul",
+            "ago",
+            "sept",
+            "oct",
+            "nov",
+            "dic",
+        ],
+        weekdays = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábado", "domingo"],
+        short_weekdays = ["lun", "mar", "mié", "jue", "vie", "sáb", "dom"],
+        am = "a.{wide()}m.",
+        pm = "p.{wide()}m.",
+        date_styles = ["EEEE, d 'de' MMMM 'de' y", "d 'de' MMMM 'de' y", "d MMM y", "d/M/yy"],
+        time_styles = ["H:mm:ss", "H:mm"],
+        joined = "\{date}, \{time}",
     )
 }
 

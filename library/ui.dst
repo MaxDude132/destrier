@@ -4123,7 +4123,10 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
             name = if css.is_empty() { "" } else { "s" + digest(css.join("")) }
             classes = if name == "" { "ui-drawing" } else { "ui-drawing {name}" }
             Lowered(
-                looking(web_canvas(scene, width, height, classes, look.id, "", events), look),
+                looking(
+                    web_canvas(scene, width, height, classes, look.id, "", events, display = ""),
+                    look,
+                ),
                 css.map(scoped(name)),
             )
         }
@@ -4136,7 +4139,10 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                 "ui-drawing ui-fitted {name}"
             }
             Lowered(
-                looking(web_fitted_canvas(paint, height, classes, look.id, "", events), look),
+                looking(
+                    web_fitted_canvas(paint, height, classes, look.id, "", events, sizing = ""),
+                    look,
+                ),
                 css.map(scoped(name)),
             )
         }
@@ -5465,8 +5471,9 @@ private fun base_rules() -> List<BaseRule> {
                 "color:var(--ui-muted);display:flex;flex-direction:column;gap:8px}",
         ),
         BaseRule([], "[hidden]\{display:none!important}"),
-        BaseRule(["drawing"], ".ui-drawing\{max-width:100%}"),
-        BaseRule(["fitted"], ".ui-fitted\{height:150px}"),
+        BaseRule(["drawing"], ".ui-drawing\{max-width:100%;display:block}"),
+        // (A width in percents alone would let a row be as narrow as the canvas.)
+        BaseRule(["fitted"], ".ui-fitted\{width:calc(100vw / var(--ui-zoom, 1));height:150px}"),
         BaseRule(["video"], ".ui-video\{max-width:100%;display:block}"),
     ]
 }

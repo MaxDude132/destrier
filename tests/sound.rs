@@ -287,6 +287,85 @@ wait("d")
 }
 
 #[test]
+fn many_sounds_wait_in_a_queue() {
+    // Issue #489: 48 pieces of 0.1 s, each at a level of its own, then 40
+    // sounds over a channel's, of which the oldest over the others give way.
+    let work = work("queued");
+    let left = heard(
+        &work,
+        r#"from sound import AudioFormat, SoundCommand, encode, perform, play, queue, wait
+
+fun level(number: Int, count: Int) -> Bytes {
+    fun same(index: Int) -> Float { number.to_float() / 128.0 }
+    encode((0..count).to_list().map(same), format = AudioFormat.Wav)
+}
+for number in 1..49 {
+    piece = level(number, 4410)
+    perform([if number == 1 { play(piece, channel = "piece") } else { queue(piece, "piece") }])
+}
+wait()
+perform([play(level(32, 4410), channel = "music"), queue(level(16, 4410), "music")])
+fun over(number: Int) -> SoundCommand { play(level(1, 4410)) }
+perform((0..40).to_list().map(over))
+wait()
+"#,
+    );
+    let tenth = seconds(0.1);
+    for number in 1..49 {
+        let part = &left[(number - 1) * tenth + 2..number * tenth - 2];
+        let level = number as f32 / 128.0;
+        assert!(
+            part.iter().all(|sample| (sample - level).abs() < 0.0001),
+            "piece {number}: {}",
+            part[0]
+        );
+    }
+    let step = seconds(1.0 / 60.0);
+    let next = &left[(48 * tenth + 1).div_ceil(step) * step..];
+    // The channel's sound, and 31 of the 40 others.
+    assert!((next[100] - 63.0 / 128.0).abs() < 0.0001, "{}", next[100]);
+    assert!((next[tenth + 100] - 16.0 / 128.0).abs() < 0.0001);
+}
+
+#[test]
+fn queued_sounds_of_another_rate_join_without_a_click() {
+    // Issue #490: a wave at 44,100 Hz cut into pieces, and one that loops
+    // (100 whole waves), on an output of 48,000 Hz.
+    let work = work("seams");
+    let left = heard(
+        &work,
+        r#"from sound import AudioFormat, SoundCommand, encode, perform, play, queue, stop, wait
+
+fun wave(index: Int) -> Float {
+    0.5 * (index.to_float() * 1000.0 * Float.tau() / 44100.0).sine()
+}
+fun piece(number: Int) -> Bytes {
+    encode((number * 10000..(number + 1) * 10000).to_list().map(wave), format = AudioFormat.Wav)
+}
+fun queued(part: Bytes) -> SoundCommand { queue(part, "piece") }
+perform([play(piece(0), channel = "piece")] + (1..8).to_list().map(piece).map(queued))
+wait()
+around = encode((0..4410).to_list().map(wave), format = AudioFormat.Wav)
+perform([play(around, channel = "loop", loop = true), play(around, channel = "loop", after = 0.95)])
+wait()
+"#,
+    );
+    let bend = |samples: &[f32]| {
+        samples
+            .windows(3)
+            .map(|three| (three[0] - 2.0 * three[1] + three[2]).abs())
+            .fold(0.0, f32::max)
+    };
+    let joined = (80000.0 / 44100.0 * RATE as f64) as usize;
+    assert!(bend(&left[..joined]) < 0.012, "{}", bend(&left[..joined]));
+    let step = seconds(1.0 / 60.0);
+    let next = &left[(joined + 1).div_ceil(step) * step..];
+    let around = &next[..seconds(0.94)];
+    assert!(peak(around) > 0.49, "{}", peak(around));
+    assert!(bend(around) < 0.012, "{}", bend(around));
+}
+
+#[test]
 fn a_sound_is_tuned_while_it_plays() {
     let work = work("tuned");
     let (left, right) = heard_stereo(
