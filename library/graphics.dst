@@ -2122,6 +2122,9 @@ class Pointer {
     // How far it moved since it was last told, in pixels. While the mouse
     // is locked (see `pointer_lock`) it is all that changes: `at` stays.
     moved: Point = Point(0.0, 0.0)
+    // The size of the drawing (or of the app) `at` is in: what a
+    // `fitted_drawing` was given to make its scene.
+    size: Size = Size(0.0, 0.0)
 }
 
 enum PointerChange {
@@ -2137,8 +2140,9 @@ enum PointerKind {
 }
 
 // The pointer of an event's lines: "pointer_down", x, y, the button, the
-// id, "mouse", "touch" or "pen", and how far it moved, across and down.
-private fun pointer_of(lines: List<String>) -> Pointer {
+// id, "mouse", "touch" or "pen", and how far it moved, across and down. It
+// is over a drawing of this size.
+private fun pointer_of(lines: List<String>, size: Size) -> Pointer {
     change = match lines.get(0) ?? "" {
         "pointer_down" => PointerChange.Down
         "pointer_up" => PointerChange.Up
@@ -2157,6 +2161,7 @@ private fun pointer_of(lines: List<String>) -> Pointer {
         kind,
         if change == PointerChange.Moved { 0 } else { button },
         Point(number(lines, 6), number(lines, 7)),
+        size,
     )
 }
 
@@ -2179,7 +2184,19 @@ fun pointer_lines(pointer: Pointer) -> List<String> {
     }
     at = pointer.at
     moved = pointer.moved
-    [change, "{at.x}", "{at.y}", "{button}", "{pointer.id}", kind, "{moved.x}", "{moved.y}"]
+    lines = [
+        change,
+        "{at.x}",
+        "{at.y}",
+        "{button}",
+        "{pointer.id}",
+        kind,
+        "{moved.x}",
+        "{moved.y}",
+    ]
+    // (Where a page's script puts the size of a fitted drawing.)
+    size = pointer.size
+    if size.width > 0.0 { lines + ["", "{size.width}", "{size.height}"] } else { lines }
 }
 
 // The events a drawing in a page wants (`canvas` here, `drawing` of `ui`):
@@ -2204,14 +2221,15 @@ class DrawingEvents<M> {
     }
 
     // The messages of an event's lines: "frame seconds", "key_down name",
-    // "key_up name", or a pointer's (see `pointer_of`).
-    fun heard(lines: List<String>) -> List<M> {
+    // "key_up name", or a pointer's (see `pointer_of`), in a drawing of
+    // this size.
+    fun heard(lines: List<String>, size: Size) -> List<M> {
         given = lines.get(1) ?? ""
         fun at(make: ((Point) -> M)?) -> List<M> {
             make? { [make(Point(number(lines, 1), number(lines, 2)))] } else { [] }
         }
         all = self.on_pointer
-        whole: List<M> = all? { [all(pointer_of(lines))] } else { [] }
+        whole: List<M> = all? { [all(pointer_of(lines, size))] } else { [] }
         match lines.get(0) ?? "" {
             "frame" => match self.on_frame {
                 none => []
@@ -5497,7 +5515,7 @@ private fun react_to<S, M>(
     also: M? = if pointer && own_pointer {
         match app.on_pointer {
             none => none
-            make => make(pointer_of(lines))
+            make => make(pointer_of(lines, running.size))
         }
     } else {
         none
@@ -6473,7 +6491,7 @@ private fun heard_by<M>(
     } else {
         pointed(pointing, scene.items, kind, Point(number(lines, 1), number(lines, 2)), size)
     }
-    news.with(sent = news.sent + events.heard(lines))
+    news.with(sent = news.sent + events.heard(lines, size))
 }
 
 private fun canvas_element<M>(

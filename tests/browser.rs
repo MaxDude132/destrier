@@ -655,6 +655,146 @@ App(State(["Lamp", "Book", "Vase"]), view, update).start()
     );
 }
 
+/// The arrow keys move the focus among the buttons of a grid with
+/// `arrow_keys` in a page, and scroll it elsewhere (issue #499).
+#[test]
+fn arrow_keys_go_through_a_grid_in_a_page() {
+    if !tools() {
+        return;
+    }
+    let work = work("arrows");
+    std::fs::write(
+        work.join("board.dst"),
+        r#"from ui import App, Step, Ui, button, column, grid
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(message)
+}
+
+fun view(state: Int) -> Ui<Int> {
+    column {
+        grid(columns = 3, arrow_keys = true) {
+            for place in 0..9 {
+                button("b{place}", on_click = place, enabled = place != 4)
+            }
+        }
+        button("after", on_click = 9)
+    }
+}
+
+App(0, view, update).start()
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "board.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let steps = r#"[
+        {"board": [3, 0, "ArrowRight", "ArrowRight", "ArrowRight"]},
+        {"board": [3, 3, "ArrowRight"]},
+        {"board": [3, 1, "ArrowDown"]},
+        {"board": [3, 5, "ArrowUp", "ArrowLeft"]},
+        {"board": [3, 5, "Home"]},
+        {"board": [3, 5, "End"]},
+        {"board": [3, 5, "Enter"]},
+        {"board": [3, 9, "ArrowUp"]}
+    ]"#;
+    let ran = Command::new("node")
+        .arg(root().join("tests/browser/page.mjs"))
+        .arg(work.join("board-web"))
+        .arg("board")
+        .arg(steps)
+        .output()
+        .expect("node runs");
+    let page = String::from_utf8_lossy(&ran.stdout);
+    let told: Vec<&str> = page
+        .lines()
+        .filter(|line| line.starts_with("focus: "))
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "focus: b2; kept: 3",
+            "focus: b5; kept: 1",
+            "focus: b7; kept: 1",
+            "focus: b1; kept: 2",
+            "focus: b0; kept: 1",
+            "focus: b8; kept: 1",
+            "focus: b5; kept: 0",
+            "focus: after; kept: 0",
+        ],
+        "{page}\n{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+}
+
+/// A content security policy without `'unsafe-inline'` lets the scripts of
+/// the server's own pages run, with no hash written in the app (issue #501).
+#[test]
+fn a_policy_names_the_scripts_of_a_page() {
+    if !tools() {
+        return;
+    }
+    let work = work("policy");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    copy(
+        &root().join("tests/browser/blog.dst"),
+        &work.join("web/blog.dst"),
+    );
+    let program = BLOG_SERVER
+        .replace("text_response,", "text_response, security_headers,")
+        .replace(
+            "app = Server(frontend = \"web/blog.dst\")",
+            r#"app = Server(
+    frontend = "web/blog.dst",
+    middleware = [security_headers("default-src 'self'; script-src 'self' 'wasm-unsafe-eval'")],
+)"#,
+        );
+    std::fs::write(work.join("site.dst"), program).unwrap();
+    let built = dst(&work, &["build", "site.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let mut child = Command::new(work.join("site"))
+        .current_dir(&work)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the server starts");
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let first = lines.next().expect("a line").expect("text");
+    let port: u16 = first
+        .rsplit(':')
+        .next()
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|port| port.parse().ok())
+        .unwrap_or_else(|| panic!("no port in `{first}`"));
+    let given = "content-security-policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'";
+    // Rendered for the request, one starting its program and one keeping
+    // the clicks made before.
+    let (_, head, body) = get_html_head(port, "/blog/hello");
+    let hashes = destrier::head::script_hashes(&String::from_utf8_lossy(&body));
+    assert_eq!(hashes.len(), 2, "{}", String::from_utf8_lossy(&body));
+    let policy = head
+        .lines()
+        .find(|line| line.starts_with("content-security-policy"))
+        .expect("a policy");
+    assert!(policy.starts_with(given), "{policy}");
+    for hash in &hashes {
+        assert!(policy.contains(hash), "{policy}\n{hash}");
+    }
+    // What is not a page has the policy as written.
+    let (_, head, _) = get(port, "/blog.wasm");
+    assert!(head.lines().any(|line| line == given), "{head}");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// A browser writes a slider's value its own way, `3` where the page has
 /// `3.0`: that is not a change someone made (issue #451).
 #[test]

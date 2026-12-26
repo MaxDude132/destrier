@@ -2617,6 +2617,9 @@ static void web_delete_test_uploads(void) {
 // the memory session store, and reading forms and basic auth for `app.test`.
 // Arguments and results are fields.
 static void web_state_file(char *call, bool pages, WebText *out);
+#ifdef DESTRIER_FRONTEND
+static const WebEmbedded *web_embedded(const char *path);
+#endif
 
 String *destrier_server_state(String *operation, String *arguments) {
     char *items[4];
@@ -2632,6 +2635,20 @@ String *destrier_server_state(String *operation, String *arguments) {
     }
     if (strcmp(name, "file") == 0) {
         web_state_file(items[0], items[1][0] == '1', &out);
+    } else if (strcmp(name, "scripts") == 0) {
+#ifdef DESTRIER_FRONTEND
+        // The hashes of the scripts dst wrote in the page at this path: the
+        // admin's or the frontend's.
+        const char *path = items[0];
+        bool admin = strncmp(path, "/admin", 6) == 0 && (path[6] == '\0' || path[6] == '/');
+        const WebEmbedded *hashes = admin ? web_embedded("!admin-scripts") : NULL;
+        if (hashes == NULL) {
+            hashes = web_embedded("!scripts");
+        }
+        if (hashes != NULL) {
+            web_add(&out, (const char *)hashes->bytes, hashes->length);
+        }
+#endif
     } else if (strcmp(name, "layered") == 0) {
         web_layered = true;
     } else if (strcmp(name, "personal") == 0) {

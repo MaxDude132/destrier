@@ -18,7 +18,7 @@
 use crate::diagnostic::Diagnostic;
 use crate::parser;
 use crate::source::{SourceFile, SourceMap, Span};
-use crate::stable::HashMap;
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use crate::tree::type_text;
 use crate::variants::shown_name;
@@ -227,9 +227,15 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
             }
         }
     }
+    let named_enums = plain_enums
+        .keys()
+        .filter(|name| crate::variants::names_itself(program, name))
+        .cloned()
+        .collect();
     let mut rewriter = Rewriter {
         classes,
         plain_enums,
+        named_enums,
         settings,
         sources,
         readers: HashMap::default(),
@@ -283,6 +289,8 @@ struct Gathered {
     /// The kind of its value and an enum's variants, `enum:Major=major|Minor=minor`.
     kind: String,
     flags: String,
+    /// The enum when it names its variants itself, and its variants.
+    named: Option<(String, Vec<String>)>,
     short: Option<(String, Span)>,
     /// The fields that lead to its class, from the outside.
     groups: Vec<String>,
@@ -296,6 +304,9 @@ struct Rewriter<'a> {
     classes: HashMap<String, Class>,
     /// Enum -> its variants' names.
     plain_enums: HashMap<String, Vec<String>>,
+    /// Those with a `name() -> String` of their own, which says how each
+    /// variant is written and shown.
+    named_enums: HashSet<String>,
     settings: Settings,
     sources: &'a SourceMap,
     /// Reading function by class.
@@ -445,16 +456,42 @@ impl Rewriter<'_> {
                 option.flags,
             )));
         }
+        // The names an enum gives its variants are known once it runs.
+        let mut names = Vec::new();
+        let mut presets = Vec::new();
+        for option in &options {
+            let Some((full, variants)) = &option.named else {
+                names.push("[]".to_string());
+                presets.push(literal(&option.preset));
+                continue;
+            };
+            let place = format!("CliEnum{}", self.names.len());
+            self.names.insert(place.clone(), full.clone());
+            let shown = |variant: &String| format!("{place}.{variant}.name()");
+            let all: Vec<String> = variants.iter().map(shown).collect();
+            names.push(format!("[{}]", all.join(", ")));
+            presets.push(
+                variants
+                    .iter()
+                    .find(|variant| shown_name(variant) == option.preset)
+                    .map_or_else(|| literal(""), shown),
+            );
+        }
         let texts = |text: fn(&Gathered) -> &str| {
             let texts: Vec<String> = options.iter().map(|option| literal(text(option))).collect();
             texts.join(", ")
         };
         Some(format!(
-            "[{}], [{}], [{}], [{}]",
+            "[{}], [{}], [{}], [{}]{}",
             kinds.join(", "),
-            texts(|option| &option.preset),
+            presets.join(", "),
             texts(|option| &option.about),
             texts(|option| &option.heading),
+            if options.iter().any(|option| option.named.is_some()) {
+                format!(", [{}]", names.join(", "))
+            } else {
+                String::new()
+            },
         ))
     }
 
@@ -567,6 +604,10 @@ impl Rewriter<'_> {
                 field: field.name.name.clone(),
                 span: field.name.span,
                 kind: format!("{kind}:{variants}"),
+                named: self
+                    .named_enums
+                    .get(element.unwrap_or(&inner))
+                    .map(|name| (name.clone(), self.plain_enums[name].clone())),
                 flags: format!(
                     "{}{}",
                     if many { "m" } else { "" },

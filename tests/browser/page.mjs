@@ -171,10 +171,11 @@ class Element extends Node {
   get parentElement() {
     return this.parentNode instanceof Element ? this.parentNode : null;
   }
-  // Only a tag, or `.class`.
+  // Only a tag, `.class` or `[name]`.
   closest(wanted) {
     for (let node = this; node instanceof Element; node = node.parentNode) {
       const classes = (node.getAttribute("class") ?? "").split(" ");
+      if (wanted === `[${wanted.slice(1, -1)}]` && node.attributes.has(wanted.slice(1, -1))) return node;
       if (node.tagName === wanted || (wanted.startsWith(".") && classes.includes(wanted.slice(1)))) return node;
     }
     return null;
@@ -189,6 +190,10 @@ class Element extends Node {
   // Only `.class > [name=value]`: the elements with that attribute whose
   // parent has that class; `[name]`; and `.class`.
   querySelectorAll(selector) {
+    // What Tab reaches: here, the buttons.
+    if (selector.startsWith("a[href],button")) {
+      return this.querySelectorAll("button").filter((button) => !button.attributes.has("disabled") && !button.disabled);
+    }
     // And a list of tags.
     if (/^\w+(, \w+)*$/.test(selector)) {
       const tags = selector.split(", ");
@@ -717,6 +722,26 @@ for (const step of JSON.parse(stepsText)) {
     const said = document.body.childNodes.filter((child) => child.className === "ui-moved").map((child) => child.textContent);
     console.log(`said: ${said.at(-1) ?? "nothing"}; focus: ${document.activeElement.getAttribute("aria-label")}`);
     document.body.childNodes = document.body.childNodes.filter((child) => child.className !== "ui-moved");
+  } else if (step.board !== undefined) {
+    // Keys pressed from the button at an index of a grid with
+    // `arrow_keys`, laid out in so many columns; then what has the focus,
+    // and how many keys were kept from scrolling the page.
+    const [columns, index, ...keys] = step.board;
+    const buttons = root.querySelectorAll("button");
+    buttons.forEach((button, place) => {
+      button.getBoundingClientRect = () => ({
+        left: (place % columns) * 100, top: Math.floor(place / columns) * 40, width: 100, height: 40,
+      });
+    });
+    let kept = 0;
+    buttons[index].focus();
+    for (const key of keys) {
+      for (const listener of documentKeys) {
+        listener({ target: document.activeElement, key, preventDefault() { kept += 1; } });
+      }
+    }
+    console.log(`focus: ${document.activeElement.textContent}; kept: ${kept}`);
+    continue;
   } else if (step.focus !== undefined) {
     // What has the focus, instead of the page: its id, else its class.
     const active = document.activeElement;
