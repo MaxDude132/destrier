@@ -5,6 +5,8 @@
 // `metrics` or `trace` module. The server, the HTTP client and the `sql`
 // module report to it on their own.
 
+#include <ctype.h>
+
 #ifndef DESTRIER_WINDOWS
 #include <sys/resource.h>
 #endif
