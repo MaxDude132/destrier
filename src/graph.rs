@@ -1007,6 +1007,7 @@ pub fn acts_on_nothing(short: &str) -> bool {
         short,
         "code_of"
         | "character_of"
+        | crate::equality::ORDER
         | "json_quoted"
         | "json_quoted_onto"
         | "json_tokens"
@@ -1023,6 +1024,7 @@ pub fn acts_on_nothing(short: &str) -> bool {
         | "sql_text"
         | "arguments"
         | "environment"
+        | "system_fact"
         | "server_fields"
         // The request being answered: never changed while its
         // handler runs. Its reply is kept apart for the runtime.
@@ -2231,7 +2233,7 @@ impl<'a> Analyzer<'a> {
                     }
                     return value;
                 }
-                "read_line" | "expect" => {
+                "read_line" | "expect" | "input_bytes" | "output_bytes" => {
                     value.effects.insert(Target::Console);
                     return value;
                 }
@@ -2242,6 +2244,16 @@ impl<'a> Analyzer<'a> {
                         let implicit =
                             self.implicit_method(&argument.value, shown, "to_string", &[]);
                         value.effects.extend(implicit);
+                    }
+                    return value;
+                }
+                crate::equality::ORDER => {
+                    // The parts of the values are ordered by their `compare`.
+                    if let Some(ty) = arguments
+                        .first()
+                        .and_then(|argument| self.type_of(&argument.value))
+                    {
+                        value.effects.extend(self.compare_effects(ty));
                     }
                     return value;
                 }
@@ -2610,7 +2622,7 @@ impl<'a> Analyzer<'a> {
                 }
                 short @ ("read_file" | "read_bytes" | "write_file" | "append_file"
                 | "delete_file" | "file_exists" | "list_folder" | "create_folder"
-                | "delete_folder" | "file_facts" | "file_part") => {
+                | "delete_folder" | "file_facts" | "file_part" | "file_mode") => {
                     let parameters = ["path".to_string(), "contents".to_string()];
                     let path = match line_up(&parameters, arguments)[0] {
                         Some(index) => self.path_of(&arguments[index].value),
@@ -3030,6 +3042,13 @@ impl<'a> Analyzer<'a> {
                     .fields
                     .iter()
                     .flat_map(|(_, part)| self.part_effects(part, method))
+                    .collect();
+            }
+            Type::Enum(id) => {
+                return self.checked.types.enums[*id]
+                    .variants
+                    .iter()
+                    .flat_map(|variant| self.part_effects(&Type::Class(*variant), method))
                     .collect();
             }
             Type::Class(class) => class,

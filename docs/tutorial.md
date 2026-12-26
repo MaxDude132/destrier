@@ -618,7 +618,7 @@ Ada is an adult
 Bo is a minor
 ```
 
-Patterns are literals (`0`, `"yes"`, `true`), ranges of whole numbers (`1..=9`), names that bind the value (`n`), the wildcard `_`, classes with their fields (`User { name, .. }`, where `..` ignores the other fields), enum variants, `none`, and `Failure(...)` (next sections). `pattern if condition` adds a guard. `value is Pattern` tests one pattern and gives a `Bool`.
+Patterns are literals (`0`, `"yes"`, `true`), ranges of whole numbers (`1..=9`), names that bind the value (`n`), the wildcard `_`, classes with their fields (`User { name, .. }`, where `..` ignores the other fields), enum variants, `none`, and `Failure(...)` (next sections). `"a" | "b"` matches either of several patterns, which can't bind names; any pattern can hold one (`Token.Word { text = "if" | "else" }`). `pattern if condition` adds a guard. `value is Pattern` tests one pattern and gives a `Bool`.
 
 ### Lists
 

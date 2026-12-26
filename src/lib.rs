@@ -27,6 +27,7 @@ pub mod defaults;
 pub mod diagnostic;
 pub mod document;
 pub mod driver;
+pub mod early;
 pub mod enums;
 pub mod equality;
 pub mod escape;

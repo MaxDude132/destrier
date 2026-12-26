@@ -1,0 +1,15 @@
+error: `.to_set` needs `Int`, `Float`, `String` or `Bool` items, enums, classes with `equals` and `compare`, or pairs or lists of these, but the list holds `E.B`
+ --> check/errors/written_comparisons.dst:8:13
+  |
+8 | print([E.B].to_set().length())
+  |             ^^^^^^ unsupported items
+  = help: give the class `equals` and `compare` methods, or use a field of each item, as in `users.map(name_of).to_set()`
+
+error: `compare` cannot order `Map<String, Int>` values
+ --> check/errors/written_comparisons.dst:2:5
+  |
+2 |     a: Map<String, Int>
+  |     ^ this field has no order
+  = help: write the body of `compare`, leaving this field out or ordering it your way
+
+2 errors found in check/errors/written_comparisons.dst

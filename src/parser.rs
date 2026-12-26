@@ -689,6 +689,12 @@ impl Parser {
         )?;
         let mut parameters = Vec::new();
         while !self.at(&TokenKind::RightParenthesis) {
+            // `out module: Pointer`, `out` being a word only there.
+            let out = matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "out")
+                && matches!(self.nth_kind(1), TokenKind::Identifier(_));
+            if out {
+                self.advance();
+            }
             let parameter = self.identifier("a parameter name")?;
             if !self.eat(&TokenKind::Colon) {
                 return Err(Diagnostic::error(
@@ -701,7 +707,8 @@ impl Parser {
                     parameter.name
                 )));
             }
-            let ty = self.foreign_type()?;
+            let mut ty = self.foreign_type()?;
+            ty.out = out;
             parameters.push((parameter, ty));
             if !self.eat(&TokenKind::Comma) {
                 break;
@@ -903,11 +910,37 @@ impl Parser {
     }
 
     fn function(&mut self) -> Result<Function> {
+        self.function_or_signature(false)
+    }
+
+    /// A function; with `signature`, one named `equals` or `compare` may
+    /// have no body (an empty span): the compiler writes it.
+    fn function_or_signature(&mut self, signature: bool) -> Result<Function> {
         let start = self.expect(&TokenKind::Fun, "`fun`")?.span.start;
         let name = self.member_name("a function name")?;
         let type_parameters = self.type_parameters()?;
         let parameters = self.parameters()?;
         let return_type = self.return_type()?;
+        if signature
+            && crate::equality::is_written(&name.name)
+            && matches!(
+                self.peek_kind(),
+                TokenKind::Newline | TokenKind::RightBrace | TokenKind::EndOfFile
+            )
+        {
+            let span = self.span_from(start);
+            return Ok(Function {
+                name,
+                type_parameters,
+                parameters,
+                return_type,
+                body: Block {
+                    statements: Vec::new(),
+                    span: Span::new(span.end, span.end),
+                },
+                span,
+            });
+        }
         if !self.at(&TokenKind::LeftBrace) {
             return Err(self
                 .expected("`{` to start the function body")
@@ -927,8 +960,9 @@ impl Parser {
     /// A `fun` in a class or an enum. `self` is never written as a
     /// parameter: a function whose body uses `self` is a method and gets it
     /// implicitly; one that does not is called on the class (`Counter.zero()`).
-    fn method(&mut self) -> Result<Function> {
-        let mut function = self.function()?;
+    /// In a class, `equals` and `compare` may have no body (`in_class`).
+    fn method(&mut self, in_class: bool) -> Result<Function> {
+        let mut function = self.function_or_signature(in_class)?;
         let default_mentions_self = function.parameters.iter().any(|parameter| {
             matches!(parameter, Parameter::Named { default: Some(default), .. } if default.mentions_self())
         });
@@ -1088,7 +1122,7 @@ impl Parser {
             }
             let (fields_before, methods_before) = (fields.len(), methods.len());
             let member = match self.peek_kind() {
-                TokenKind::Fun => self.method().map(|method| methods.push(method)),
+                TokenKind::Fun => self.method(!commas).map(|method| methods.push(method)),
                 TokenKind::Identifier(word)
                     if word == "expose" && matches!(self.nth_kind(1), TokenKind::Identifier(_)) =>
                 {
@@ -1124,6 +1158,15 @@ impl Parser {
             }
         }
         self.expect_closing(&TokenKind::RightBrace, open, &format!("`}}` to end {what}"))?;
+        if self.lower_items {
+            for method in &mut methods {
+                if method.body.is_absent()
+                    && let Err(diagnostic) = crate::equality::write_body(method, &fields)
+                {
+                    self.diagnostics.push(diagnostic);
+                }
+            }
+        }
         Ok((fields, methods))
     }
 
@@ -1202,7 +1245,7 @@ impl Parser {
         while !self.at(&TokenKind::RightBrace) && !self.at_end() {
             let member =
                 match self.peek_kind() {
-                    TokenKind::Fun => self.method().map(|method| methods.push(method)),
+                    TokenKind::Fun => self.method(false).map(|method| methods.push(method)),
                     TokenKind::Identifier(_) => {
                         self.variant(&name, &type_parameters)
                             .map(|(variant, class)| {
@@ -3327,7 +3370,25 @@ impl Parser {
 
     // ----- Patterns ------------------------------------------------------
 
+    /// A pattern, or several with `|` between them.
     fn pattern(&mut self) -> Result<Pattern> {
+        let first = self.one_pattern()?;
+        if !self.at(&TokenKind::Pipe) {
+            return Ok(first);
+        }
+        let start = first.span.start;
+        let mut patterns = vec![first];
+        while self.eat(&TokenKind::Pipe) {
+            self.skip_newlines();
+            patterns.push(self.one_pattern()?);
+        }
+        Ok(Pattern {
+            kind: PatternKind::AnyOf(patterns),
+            span: self.span_from(start),
+        })
+    }
+
+    fn one_pattern(&mut self) -> Result<Pattern> {
         let token = self.peek().clone();
         let start = token.span.start;
         let kind = match token.kind {
@@ -3715,6 +3776,12 @@ fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
             for declared in &foreign.callbacks {
                 callbacks.insert(declared.name.name.clone(), declared.clone());
                 for (_, ty) in &declared.parameters {
+                    if ty.out {
+                        diagnostics.push(
+                            Diagnostic::error("a callback has no `out` parameters", ty.span)
+                                .with_label("take a `Pointer`"),
+                        );
+                    }
                     if !((ty.ty.is_scalar() || ty.ty == ForeignType::String)
                         && ty.handle.is_none()
                         && ty.element.is_none())
@@ -3768,19 +3835,21 @@ fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
                                 .with_help("give a `Pointer` and read it with other C functions"),
                         );
                     }
-                    let fits = matches!(element.ty, ForeignType::Float32 | ForeignType::Float)
-                        || (element.ty.is_integer()
-                            && element.handle.is_none()
-                            && element.element.is_none());
+                    let fits = matches!(
+                        element.ty,
+                        ForeignType::Float32 | ForeignType::Float | ForeignType::Pointer
+                    ) || (element.ty.is_integer()
+                        && element.handle.is_none()
+                        && element.element.is_none());
                     if !fits || element.optional {
                         diagnostics.push(
                             Diagnostic::error(
                                 format!("a list of `{}` can't go to C", element.written()),
                                 element.span,
                             )
-                            .with_label("not a number")
+                            .with_label("not a number or a Pointer")
                             .with_help(
-                                "a list's elements are numbers: `List<Int32>`, `List<Float>`...",
+                                "a list's elements are numbers or pointers: `List<Int32>`, `List<Float>`, `List<Pointer>`...",
                             ),
                         );
                     }
@@ -3840,6 +3909,81 @@ fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
                     );
                 }
             }
+            check_outs(function, diagnostics);
+        }
+    }
+}
+
+/// Checks that a function with `out` parameters gives a struct with a field
+/// for each, of its name and type, and one named `result` for what C returns.
+fn check_outs(function: &ForeignFunction, diagnostics: &mut Vec<Diagnostic>) {
+    let outs: Vec<&(Identifier, ForeignTypeExpression)> = function
+        .parameters
+        .iter()
+        .filter(|(_, ty)| ty.out)
+        .collect();
+    let Some((first, first_type)) = outs.first() else {
+        return;
+    };
+    let help = "declare what the call gives: `struct Opened { result: Int32, database: Pointer }`, \
+                `result` being what the C function returns, if anything, and the other fields \
+                its `out` parameters";
+    let Some(structure) = function
+        .result
+        .as_ref()
+        .and_then(|result| result.structure.as_ref())
+    else {
+        let span = function
+            .result
+            .as_ref()
+            .map_or(first.span, |result| result.span);
+        diagnostics.push(
+            Diagnostic::error(
+                format!(
+                    "`{}` has `out` parameters, so it gives a struct",
+                    function.name.name
+                ),
+                span,
+            )
+            .with_label(format!("a struct with a field `{}` goes here", first.name))
+            .with_help(help),
+        );
+        return;
+    };
+    for (name, ty) in &outs {
+        let field = structure
+            .fields
+            .iter()
+            .find(|(field, _)| field.name == name.name);
+        if field.is_none_or(|(_, field)| field.written() != ty.written()) {
+            diagnostics.push(
+                Diagnostic::error(
+                    format!(
+                        "`{}` has no field `{}: {}`",
+                        structure.name.name,
+                        name.name,
+                        ty.written()
+                    ),
+                    name.span,
+                )
+                .with_label("given nowhere")
+                .with_help(help),
+            );
+        }
+    }
+    for (field, _) in &structure.fields {
+        if field.name != "result" && !outs.iter().any(|(name, _)| name.name == field.name) {
+            diagnostics.push(
+                Diagnostic::error(
+                    format!(
+                        "nothing gives the field `{}` of `{}`",
+                        field.name, structure.name.name
+                    ),
+                    first_type.span,
+                )
+                .with_label(format!("no `out {}` here", field.name))
+                .with_help(help),
+            );
         }
     }
 }

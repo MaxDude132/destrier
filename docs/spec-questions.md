@@ -1100,7 +1100,7 @@ Build step 5 (the thread pool) needed these.
     - `compare` gives a negative number when `self` comes first, zero for the same key, a positive number when it comes after. Maps and sets are ordered by it and find keys with it alone, so it should agree with `equals`; the language does not check that it does.
     - The same pair of methods lets `sorted()`, `minimum()`, `maximum()` and `to_set()` take a list of the class; `<` and `>` still work only on basic values (no operator overloading).
     - Code generation writes one helper per class turning the method's `Int` into -1, 0 or 1 for the runtime's ordered trees and sorting. Effects of `compare` are counted where maps, sets and sorting call it (building a map or set, every map or set method, `sorted`, `minimum`, `maximum`, `to_set`, `to_map`).
-    - Enums and shapes are not keys yet: only classes.
+    - Shapes are not keys. Enums are since [item 437](#item-437).
 
 140. **Stores: state shared in memory.** Values never change, so nothing a request handler made could outlive the request except in a database: a cache or a counter across requests had to go through SQLite (only `memory_store()` kept anything in memory, for sessions). Decided by Maxime on 2026-12-16, one question at a time:
     1. **A typed store by key** (rejected: a class declared with `@app.state` that handlers read as a parameter and return changed, like a websocket's `Reply`; a database block kept in memory, reusing tables and queries): values of one type by `String` key, with `get(key) -> T?`, `put(key, value, expires = none)`, `change(key, step) -> T` (the step gets `T?`, nothing can come between its read and its write) and `forget(key)`.
@@ -2472,7 +2472,7 @@ Build step 5 (the thread pool) needed these.
 344. **A list, a map or a set held in an object or a pair is added to in place (issue #410).** Built on 2026-12-23, extending [item 76](#item-76) and [item 105](#item-105). In `Made(items = made.items.append(x), count = made.count + 1)`, `made` is read again after `made.items`, but `made.items` is not. When nothing else holds `made` at run time, its field is emptied just before the append (`destrier_give_up_field`), so the list has one holder again and grows in place. 80,000 steps went from 8.6 s to 4 ms.
     - **Which reads count** is found by syntax (`src/codegen/reuse.rs`): a read of the whole object (passing it on, printing it, calling a method on it) keeps the field, and `made.with(items = ...)` reads only the fields it is not given.
     - **Covered:** `append`, `append_all`, `+`, `with` and `without`, on a field of a parameter, a binding or `self`.
-    - **Not covered:** a field of a field, a text (`"{made.text}more"`), and a function that only passes the object, or a list, on to another one that adds to it: the caller still holds it, and it is copied.
+    - **Not covered:** a field of a field, and a text (`"{made.text}more"`). Passing the object, or a list, on to a function that adds to it was not either, until [item 435](#item-435).
     - **Test:** `list_field_taken.dst` in `tests/cases/run`.
 
 345. **A comma after the last type argument (issue #411).** Built on 2026-12-23. `Map<String, List<Int>,>` over several lines is read as parameters and lists are, and so are type parameters (`fun f<A, B,>`) and the types given to a call. `dst format` lays the type arguments of a parameter, a field or a binding over several lines when they do not fit; the type a function returns stays on one line, since its parameters are laid out instead, as before.
@@ -2895,6 +2895,39 @@ Build step 5 (the thread pool) needed these.
 433. **An installed page takes what other apps share (issue #488).** Built on 2026-12-26: `share_target = "/new"` in `[web]`, with `offline = true`. The path must be one of the page's routes; the names in its query are fixed (`title`, `text`, `url`). Shared files are not taken. **Fixed with it:** a page read `+` in its query as a plus, where browsers write it for a space, and `app.test` of a server left the path and the query of its request encoded, unlike the server itself. **Tests:** `an_installed_page_takes_what_is_shared` in `tests/browser.rs`, and the page's example. Not tried on a phone.
 
 434. **A list put in order by dragging (issue #482).** Built on 2026-12-26: `reorderable_list(items, view, on_move)` in `ui`, with a handle on each row, and `reordered(items, from, to)`. In a window the library follows the pointer itself; in a page `runtime/destrier.js` does, and the program only hears the move once the item is let go. The keys are the arrows, Home and End on the handle. A page says the new place in a `role="status"` element; a window changes the handle's label, which has the focus. The rows are one column: a grid's items, and moving from a list to another, are not covered, and an email or a page without its program shows no working handle. **Fixed with it:** the browser build of the runtime called `socket`, which it does not have, since item 425. **Tests:** `tests/cases/run/ui_reorderable_list.dst`, `a_list_is_put_in_order_in_a_page` in `tests/browser.rs` (keys), and the page's example. Dragging was tried by hand in Chromium with the mouse and with touch events, not on a phone nor with a screen reader.
+435. **A state handed on from function to function.** Fixed on 2026-12-26, asked by Maxime after a look at what a compiler written in Destrier would need. A program that builds something through many functions (a state with lists and maps in it, given to one and taken back from it) copied its lists at every step, so its time grew with the square of the work. Extends [item 344](#item-344).
+    - **An argument read for the last time goes with the caller's reference** when the called function keeps or adds to it (`src/codegen/borrow.rs` finds which parameters are owned, `reuse.rs` the last reads), through any number of functions, methods and `!`.
+    - **A field read after the object was handed on** (`second = emit(first)`, then `first.value`) is read before it (`src/early.rs`): values never change, so nothing a program can see does.
+    - **Statements that may run at the same time** hold their values in the block's frame. A statement now takes such a value out when every other one reading it is done before or starts after. Statements after an `if` that returns the value wait for that `if`; statements that do no work of their own may be made to wait too.
+    - **Numbers:** 40,000 steps through two functions took 1.8 s, 200,000 now take under 0.1 s.
+    - **Fixed on the way:** the last reads were told by their place in the text alone, and a call written by the compiler has the place of its argument; they are now told by name too.
+    - **Not covered:** the top level of a script, where a field read after the object was handed on still makes a copy, and loops: a `for` has no last read.
+    - **Tests:** `state_handed_on.dst` and `state_handed_on_in_blocks.dst` in `tests/cases/run`.
+
+436. **Recursive functions that wrap their enum argument, and `fold` from a variant.** Fixed on 2026-12-26. `loop(n - 1, E.Node(e))` made the compiler write a copy of `loop` for each depth, until memory ran out. A value whose type would nest in itself is now taken as the enum as a whole. `items.fold(E.Leaf, step)` with a `step` that gives an `E` did not compile. **Tests:** `recursive_builders.dst` in `tests/cases/run`.
+
+437. **`equals` and `compare` written by the compiler, and enums as keys.** Decided by Maxime on 2026-12-26: a class asks for them by declaring the method without a body, rather than having them always (which would make any class comparable, against [item 139](#item-139)) or by a word before the class.
+    - Fields are compared one after another, in the order they are declared. Lists, sets, maps, pairs, optional values, enums and classes with the methods can be compared; any other field is an error at the method.
+    - Only `equals` and `compare` may have no body, only in a class, with their exact parameters.
+    - **My call:** an enum needs nothing declared. `==` already worked on it; it is now ordered too, by variant, then by fields, so it is a map key, a set item and can be sorted.
+    - **Tests:** `written_comparisons.dst` in `tests/cases/run` and `tests/cases/check/errors`, `written_comparison_parameters.dst` in `tests/cases/errors`.
+
+438. **`"a" | "b" =>`.** Built on 2026-12-26: several patterns for one arm, anywhere a pattern goes, also inside another one. They count together towards covering an enum. **My call:** they bind no names, which would need each to bind the same ones with the same types; this can come later without breaking anything. **Tests:** `any_of_patterns.dst` in `tests/cases/run` and `tests/cases/check/errors`.
+
+439. **What programs that talk to other programs need of the system.** Built on 2026-12-26 in `system`: `read_input(count)`, exactly that many bytes of the input, after what `read_line` read; `write_output(contents)`, without a line break; `current_folder()`, `program_path()`, `system_name()` and `processor_name()`. In `files`: `file_info(path).permissions` and `set_permissions(path, "rwxr-xr-x")`, written as `ls` shows them rather than as octal digits. The output is one target with `print`, the input one with `read_line`. **Tests:** `system_facts.dst` in `tests/cases/run`. Permissions on Windows only say whether the owner may write.
+
+440. **Output parameters and lists of pointers to C.** Built on 2026-12-26, extending the foreign blocks.
+    - **`out name: CType`** in a foreign function is written by C and not taken by the call, which gives a struct of the block: a field for each `out` parameter, by name, and `result` for what C returns. Rejected: a pair or a list, whose parts have no names.
+    - **`List<Pointer>`** goes to C as an array of addresses.
+    - **Not covered:** `out` handles and texts, and arrays that C fills.
+    - **Tests:** `foreign_outs.dst` in `tests/cases/run` and `tests/cases/errors`.
+
+441. **TOML.** Built on 2026-12-26: a module `toml`, written in Destrier.
+    - **A document keeps its text**, and a change replaces only the bytes it is about, then reads the result again: comments, empty lines and the order of keys stay, and what `set` gives always reads back. Rejected: writing the values out again, as most TOML libraries do.
+    - **A path is a list of keys**, `["bundle", "version"]`, since a key may hold dots.
+    - **TOML 1.1.** Dates and times stay texts (`Toml.Moment`), checked but not turned into the types of `time`.
+    - **Not covered:** changing the tables of a `[[list]]`, and reading straight into a class (`to_json()` goes through `json`).
+    - **Tests:** `toml_module.dst` in `tests/cases/run`. By hand: the 681 files of the official suite (toml-test 2.2.0) for TOML 1.1 give the values expected or an error, and setting, adding and removing every key of its valid files changes nothing else.
 
 442. **A pointer's event tells the size of the drawing (issue #498).** Built on 2026-12-26: `Pointer` has a `size`, that of the app or drawing its `at` is in. Of the issue's three ways, this one leaves `on_pointer` as it is and adds no second way to scale a drawing. **Tests:** `ui_pointer_size.dst` in `tests/cases/run`; a `fitted_drawing` tried in Chromium.
 443. **Arrow keys on a grid (issue #499).** Built on 2026-12-26: `grid(arrow_keys = true)`.

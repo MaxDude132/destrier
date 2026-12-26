@@ -19,7 +19,7 @@ error: `Set<Pair<Plain, Int>>` cannot be printed as text
    |       ^^^^^^^^^^^^^^ no `to_string` method
    = help: a list, map or set prints when every item has a `fun to_string() -> String` method
 
-error: `.to_set` needs `Int`, `Float`, `String` or `Bool` items, classes with `equals` and `compare`, or pairs or lists of these, but the list holds `Pair<Plain, Int>`
+error: `.to_set` needs `Int`, `Float`, `String` or `Bool` items, enums, classes with `equals` and `compare`, or pairs or lists of these, but the list holds `Pair<Plain, Int>`
   --> check/pair_problems.dst:10:13
    |
 10 | print([one].to_set())

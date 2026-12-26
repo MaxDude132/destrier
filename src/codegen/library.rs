@@ -3,7 +3,7 @@
 //! file passes the values over and builds the results.
 
 use super::types::CType;
-use super::{CodegenError, Generator, Result, Returns, Value};
+use super::{Callable, CodegenError, Generator, Result, Returns, Value};
 use crate::source::Span;
 use crate::syntax::*;
 use inkwell::attributes::{Attribute, AttributeLoc};
@@ -1136,9 +1136,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ],
                 )?;
                 self.release(function.value, &function.ty)?;
-                Value {
+                let wanted = CType::Map(
+                    Rc::new(self.key_of(key.clone())),
+                    Rc::new(list_type.clone()),
+                );
+                let grouped = Value {
                     value: grouped,
                     ty: CType::Map(Rc::new(key), Rc::new(list_type)),
+                };
+                Value {
+                    value: self.convert(grouped, &wanted, span)?,
+                    ty: wanted,
                 }
             }
             "zip" => return self.zip(receiver, arguments, span).map(Some),
@@ -1624,7 +1632,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let function = self.parts_compare_function(ty, span)?;
                 return Ok(function.as_global_value().as_pointer_value().into());
             }
-            CType::Class(_) => {
+            // Parts of values ordered by the `compare` the compiler writes.
+            CType::Bool => "destrier_compare_bool",
+            CType::Bytes => "destrier_compare_string",
+            CType::Optional(_) => {
+                let function = self.optional_compare_function(ty, span)?;
+                return Ok(function.as_global_value().as_pointer_value().into());
+            }
+            CType::Class(_) | CType::Dynamic(_) => {
                 let function = self.class_compare_function(ty, span)?;
                 return Ok(function.as_global_value().as_pointer_value().into());
             }
@@ -1751,6 +1766,111 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         Ok(function)
     }
 
+    /// `int64 compare(ptr left, ptr right)` for a `T?`: `none` comes first.
+    fn optional_compare_function(&mut self, ty: &CType, span: Span) -> Result<FunctionValue<'ctx>> {
+        if let Some(function) = self.compare_helpers.get(ty) {
+            return Ok(*function);
+        }
+        let CType::Optional(inner) = ty else {
+            unreachable!("only for optional values");
+        };
+        let pointer = self.pointer_type();
+        let i64_type = self.context.i64_type();
+        let function_type = i64_type.fn_type(&[pointer.into(), pointer.into()], false);
+        let name = self.fresh("compare");
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        self.compare_helpers.insert(ty.clone(), function);
+        let compare = self.key_compare_function(inner, span)?;
+        let ty = ty.clone();
+        let (result, _) = self.with_function(function, Returns::Known(CType::Int), |this| {
+            let layout = this.llvm_type(&ty).into_struct_type();
+            let flag = this.context.bool_type();
+            let mut present = Vec::new();
+            let mut held = Vec::new();
+            for index in 0..2 {
+                let slot = function
+                    .get_nth_param(index)
+                    .expect("two values")
+                    .into_pointer_value();
+                let place = this.builder.build_struct_gep(layout, slot, 0, "")?;
+                present.push(this.builder.build_load(flag, place, "")?.into_int_value());
+                held.push(this.builder.build_struct_gep(layout, slot, 1, "")?);
+            }
+            let both = this.builder.build_and(present[0], present[1], "")?;
+            let compared = this.append_block("compare.both");
+            let otherwise = this.append_block("compare.absent");
+            this.builder
+                .build_conditional_branch(both, compared, otherwise)?;
+            this.builder.position_at_end(compared);
+            let order = this
+                .builder
+                .build_indirect_call(
+                    function_type,
+                    compare.into_pointer_value(),
+                    &[held[0].into(), held[1].into()],
+                    "",
+                )?
+                .try_as_basic_value()
+                .basic()
+                .expect("a comparison gives a number");
+            this.builder.build_return(Some(&order))?;
+            this.builder.position_at_end(otherwise);
+            let left = this.builder.build_int_z_extend(present[0], i64_type, "")?;
+            let right = this.builder.build_int_z_extend(present[1], i64_type, "")?;
+            let order = this.builder.build_int_sub(left, right, "")?;
+            this.builder.build_return(Some(&order))?;
+            Ok(())
+        })?;
+        let _: () = result;
+        Ok(function)
+    }
+
+    /// The order of two owned values, as an `Int`: negative when `left`
+    /// comes first, zero when they are equal.
+    pub(super) fn order_of(
+        &mut self,
+        left: Value<'ctx>,
+        right: Value<'ctx>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let ty = self.join(&left.ty, &right.ty, span)?;
+        let compare = self.key_compare_function(&ty, span)?;
+        let i64_type = self.context.i64_type();
+        let pointer = self.pointer_type();
+        let mut sides = Vec::new();
+        for side in [left, right] {
+            let value = self.convert(side, &ty, span)?;
+            let slot = self.entry_alloca(&ty)?;
+            self.builder.build_store(slot, value)?;
+            sides.push((value, slot));
+        }
+        let order = self
+            .builder
+            .build_indirect_call(
+                i64_type.fn_type(&[pointer.into(), pointer.into()], false),
+                compare.into_pointer_value(),
+                &[sides[0].1.into(), sides[1].1.into()],
+                "",
+            )?
+            .try_as_basic_value()
+            .basic()
+            .expect("a comparison gives a number")
+            .into_int_value();
+        for (value, _) in sides {
+            self.release(value, &ty)?;
+        }
+        // The word of a small `Int`: -1, 0 or 1 (see integers.rs).
+        let one = i64_type.const_int(1, false);
+        let doubled = self.builder.build_left_shift(order, one, "")?;
+        let word = self.builder.build_or(doubled, one, "")?;
+        Ok(Value {
+            value: word.into(),
+            ty: CType::Int,
+        })
+    }
+
     /// The one or two `Int` fields the `compare` of a key class orders by
     /// first, by their place in the class, and whether it looks at nothing
     /// else: `if self.x != other.x { self.x - other.x } else { self.y -
@@ -1864,10 +1984,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if let Some(function) = self.compare_helpers.get(ty) {
             return Ok(*function);
         }
-        let CType::Class(instance) = ty else {
-            unreachable!("only classes have compare methods");
+        // An enum's `compare` is a function of its values.
+        let callable = match (self.enum_method(ty, "compare"), ty) {
+            (Some(function), _) => Some(Callable::Function(function)),
+            (None, CType::Class(instance)) => self.method(self.class_of(*instance), "compare"),
+            (None, _) => None,
         };
-        let Some(callable) = self.method(self.class_of(*instance), "compare") else {
+        let Some(callable) = callable else {
             return Err(CodegenError::new(
                 "internal error: no `compare` method",
                 span,
@@ -1901,7 +2024,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             // Both values are borrowed here: lent as they are where the
             // method borrows them (see borrow.rs), so a comparison inside a
             // map or a sort counts no references; counted otherwise.
-            let order = this.call_borrowing(callable, left, vec![right], span)?;
+            let order = match callable {
+                Callable::Function(_) => {
+                    this.call_function_borrowing(callable, vec![left, right], span)?
+                }
+                _ => this.call_borrowing(callable, left, vec![right], span)?,
+            };
             // The sign, inline for a small `Int` (a call for a big one).
             let zero = this.small_int(0);
             let word = order.value.into_int_value();
@@ -1985,19 +2113,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.call_runtime_value("destrier_map_new", &[key_info.into(), value_info, compare])
     }
 
-    /// Comparison for keys, which may also be `Bool`.
+    /// Comparison for keys.
     pub(super) fn key_compare_function(
         &mut self,
         ty: &CType,
         span: Span,
     ) -> Result<BasicValueEnum<'ctx>> {
-        if matches!(ty, CType::Bool) {
-            return Ok(self
-                .runtime("destrier_compare_bool")
-                .as_global_value()
-                .as_pointer_value()
-                .into());
-        }
         self.compare_function(ty, span)
     }
 
@@ -2514,6 +2635,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         ))
     }
 
+    /// Whether a key of this type can be shown: a class or an enum needs a
+    /// `to_string` for that, and none to be a key.
+    fn has_text(&mut self, ty: &CType) -> bool {
+        match ty {
+            CType::List(item) | CType::Set(item) | CType::Optional(item) => self.has_text(item),
+            CType::Map(key, value) => self.has_text(key) && self.has_text(value),
+            CType::Class(instance) if self.is_pair_instance(*instance) => {
+                let fields = self.instances[*instance].fields.clone();
+                fields.iter().all(|field| self.has_text(field))
+            }
+            CType::Class(instance) => {
+                self.method(self.class_of(*instance), "to_string").is_some()
+                    || self.enum_method(ty, "to_string").is_some()
+                    || self.has_exposed(ty, "to_string")
+            }
+            CType::Dynamic(shape) => {
+                self.enum_method(ty, "to_string").is_some()
+                    || self.dynamic_method(*shape, "to_string").is_some()
+            }
+            _ => true,
+        }
+    }
+
     /// `map[key]`: the value (retained) or a `KeyError` failure. Takes the
     /// map borrowed and the key owned.
     pub(super) fn map_index(
@@ -2548,7 +2692,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let good_end = self.current_block();
         self.builder.build_unconditional_branch(merge)?;
         self.builder.position_at_end(bad);
-        let text = self.text_of(key_copy, span)?;
+        let text = if self.has_text(&key_copy.ty) {
+            self.text_of(key_copy, span)?
+        } else {
+            self.release(key_copy.value, &key_copy.ty)?;
+            Value {
+                value: self
+                    .string_literal("this one (its type has no `to_string`)")
+                    .into(),
+                ty: CType::String,
+            }
+        };
         let error = self.build_object(instance, vec![text], span)?;
         let bad_value = self.failure(error.value, &ty)?;
         let bad_end = self.current_block();
@@ -3055,7 +3209,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     (**item).clone()
                 };
                 let empty = self.new_map(&item, None, span)?;
-                self.call_runtime_value(add_all, &[empty, items.value, self.null().into()])?
+                let converter = if item == *element || *element == CType::Never {
+                    self.null().into()
+                } else {
+                    let converter = self.key_converter(element, &item)?;
+                    converter.as_global_value().as_pointer_value().into()
+                };
+                self.call_runtime_value(add_all, &[empty, items.value, converter])?
             }
             (CType::Map(key, value), CType::Class(instance)) => {
                 let empty = self.new_map(key, Some(value), span)?;
@@ -3081,6 +3241,42 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             _ => unreachable!("checked collection type"),
         };
         Ok(Value { value: result, ty })
+    }
+
+    /// `void split(ptr item, ptr key_out, ptr value_out)` for a set: a
+    /// borrowed item in memory, retained and converted to the set's type.
+    fn key_converter(&mut self, element: &CType, key: &CType) -> Result<FunctionValue<'ctx>> {
+        let pointer = self.pointer_type();
+        let function_type = self
+            .context
+            .void_type()
+            .fn_type(&[pointer.into(), pointer.into(), pointer.into()], false);
+        let name = self.fresh("split");
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        let (element, key) = (element.clone(), key.clone());
+        let (result, _) = self.with_function(function, Returns::Known(CType::Unit), |this| {
+            let item = function
+                .get_nth_param(0)
+                .expect("item")
+                .into_pointer_value();
+            let key_out = function.get_nth_param(1).expect("key").into_pointer_value();
+            let item = this
+                .builder
+                .build_load(this.llvm_type(&element), item, "")?;
+            this.retain(item, &element)?;
+            let item = Value {
+                value: item,
+                ty: element,
+            };
+            let converted = this.convert(item, &key, Span::default())?;
+            this.builder.build_store(key_out, converted)?;
+            this.builder.build_return(None)?;
+            Ok(())
+        })?;
+        let _: () = result;
+        Ok(function)
     }
 
     /// `void split(ptr pair, ptr key_out, ptr value_out)`: the fields of a

@@ -478,9 +478,9 @@ pub struct Generator<'ctx, 'program> {
     states: Vec<FunctionState<'ctx>>,
     /// Names read for the last time, by the span of the `Name` expression
     /// (see reuse.rs), for the function bodies lowered so far.
-    last_uses: HashSet<Span>,
+    last_uses: reuse::LastUses,
     /// The names of every method (see reuse.rs).
-    methods: reuse::Methods,
+    methods: reuse::Methods<'program>,
     /// Which parameters of each function and method are borrowed (see
     /// borrow.rs).
     borrowing: borrow::Borrowing,
@@ -499,6 +499,9 @@ pub struct Generator<'ctx, 'program> {
     /// Set by a library method that took its temporary receiver's reference,
     /// so that it is not released after the call.
     receiver_moved: bool,
+    /// What a call of a program's method may take its receiver from, when
+    /// the method owns `self` (see reuse.rs).
+    handed_receiver: Option<calls::Consumable<'ctx>>,
     /// The dependency graph of every block, by the block's span (the default
     /// span for the top-level statements).
     plans: HashMap<Span, Rc<parallel::BlockPlan>>,
@@ -599,11 +602,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ));
             }
         }
-        let methods = reuse::methods(callables.iter().filter_map(|(callable, function)| {
-            let method =
-                matches!(callable, Callable::Method { .. }) || function.name.name.contains('.');
-            method.then_some(*function)
-        }));
+        let methods = reuse::methods(
+            callables.iter().filter_map(|(callable, function)| {
+                let method =
+                    matches!(callable, Callable::Method { .. }) || function.name.name.contains('.');
+                method.then_some(*function)
+            }),
+            checked,
+        );
         let borrowing = borrow::infer(
             &callables,
             &function_names,
@@ -685,7 +691,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             strings: HashMap::default(),
             constant_objects: HashMap::default(),
             states: Vec::new(),
-            last_uses: HashSet::default(),
+            last_uses: reuse::LastUses::default(),
             methods,
             borrowing,
             borrowed_read: None,
@@ -693,6 +699,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             held_receiver: None,
             tracked_map_finds: 0,
             receiver_moved: false,
+            handed_receiver: None,
             plans,
             pure_functions,
             function_effects,
@@ -1296,12 +1303,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.retype_empty_collection(value, target, span)
             }
             (CType::Map(key, element), CType::Map(actual_key, actual))
-                if key == actual_key && self.list_items_convert(actual, element) =>
+                if self.list_items_convert(actual_key, key)
+                    && self.list_items_convert(actual, element) =>
             {
-                // A copy with each value converted: its keys and values as
-                // lists, the values converted, put in a new map.
-                let (key, element, actual) =
-                    ((**key).clone(), (**element).clone(), (**actual).clone());
+                // A copy with each key and value converted: both as lists,
+                // their items converted, put in a new map.
+                let (key, actual_key) = ((**key).clone(), (**actual_key).clone());
+                let (element, actual) = ((**element).clone(), (**actual).clone());
                 let keys = self.call_runtime_value(
                     "destrier_map_list",
                     &[
@@ -1315,6 +1323,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 )?;
                 let values =
                     self.convert_list(values.into_pointer_value(), &actual, &element, span)?;
+                let keys = if key == actual_key {
+                    keys
+                } else {
+                    self.convert_list(keys.into_pointer_value(), &actual_key, &key, span)?
+                        .into()
+                };
                 let empty = self.new_map(&key, Some(&element), span)?;
                 let copy = self
                     .call_runtime_value("destrier_map_from_lists", &[empty, keys, values.into()])?;
@@ -1657,6 +1671,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "destrier_retain_int_slot"
             | "destrier_release_int_slot"
             | "destrier_print"
+            | "destrier_output_bytes"
             | "destrier_eprint"
             | "destrier_panic_text"
             | "destrier_script_failed" => void.fn_type(&[pointer], false),
@@ -1756,6 +1771,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_arguments" | "destrier_environment" => {
                 pointer_return.fn_type(&[pointer], false)
             }
+            "destrier_input_bytes" | "destrier_system_fact" => {
+                pointer_return.fn_type(&[i64_type], false)
+            }
+            "destrier_file_mode" => pointer_return.fn_type(&[pointer, i64_type], false),
             "destrier_read_file"
             | "destrier_read_bytes"
             | "destrier_file_facts"
@@ -2641,11 +2660,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             Type::Unit => CType::Unit,
             Type::List(element) => CType::List(Rc::new(self.concretize(element)?)),
             Type::Generator(element) => CType::Generator(Rc::new(self.concretize(element)?)),
-            Type::Set(element) => CType::Set(Rc::new(self.concretize(element)?)),
-            Type::Map(key, value) => CType::Map(
-                Rc::new(self.concretize(key)?),
-                Rc::new(self.concretize(value)?),
-            ),
+            Type::Set(element) => {
+                let element = self.concretize(element)?;
+                CType::Set(Rc::new(self.key_of(element)))
+            }
+            Type::Map(key, value) => {
+                let key = self.concretize(key)?;
+                CType::Map(Rc::new(self.key_of(key)), Rc::new(self.concretize(value)?))
+            }
             Type::Optional(inner) => CType::optional(self.concretize(inner)?),
             Type::Fallible(success, error) => {
                 CType::fallible(self.concretize(success)?, self.concretize(error)?)
@@ -2817,6 +2839,40 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })
     }
 
+    /// The concrete type of the keys of a map, or of the items of a set,
+    /// made with one of type `ty`: a variant is a value of its enum there
+    /// (see `Types::key_of`).
+    pub(super) fn key_of(&mut self, ty: CType) -> CType {
+        match &ty {
+            CType::Class(instance) if self.is_pair_instance(*instance) => {
+                let template = match self.checked.types.class_arguments(self.class_of(*instance)) {
+                    Some((template, _)) => template,
+                    None => self.class_of(*instance),
+                };
+                let fields = self.instances[*instance].fields.clone();
+                let keys: Vec<CType> = fields
+                    .iter()
+                    .map(|field| self.key_of(field.clone()))
+                    .collect();
+                if keys == fields {
+                    return ty;
+                }
+                self.generic_instance(template, keys)
+                    .map_or(ty, CType::Class)
+            }
+            CType::Class(instance) => {
+                let own = Type::Class(self.class_of(*instance));
+                match self.checked.types.enum_of(&own) {
+                    Some(id) => self.concretize(&Type::Enum(id)).unwrap_or(ty),
+                    None => ty,
+                }
+            }
+            CType::List(item) => CType::List(Rc::new(self.key_of((**item).clone()))),
+            CType::Optional(inner) => CType::optional(self.key_of((**inner).clone())),
+            _ => ty,
+        }
+    }
+
     /// The concrete type of a collection's items declared as `declared`,
     /// when those given are `actual`: items that are all of one variant are
     /// values of their enum, since the function may add others to them.
@@ -2827,6 +2883,47 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 CType::optional(self.widen_item(inner, (**given).clone()))
             }
             _ => actual,
+        }
+    }
+
+    /// The concrete type of a field of a new object of `class`, given a value
+    /// of type `actual`. A copy of a class for its fields' exact classes is
+    /// not made inside a copy of the same class: `Node(Node(Leaf()))` holds
+    /// the declared type in the outer one, a shape or an enum. Otherwise a
+    /// function that wraps what it is given and calls itself with it
+    /// (`build(count - 1, Tree.Node(tree))`) would need one copy for each
+    /// depth, without end.
+    fn widen_nested(&mut self, class: ClassId, declared: &Type, actual: CType) -> CType {
+        if !self.holds_copy_of(&actual, class, &mut Vec::new()) {
+            return actual;
+        }
+        self.concretize(declared).unwrap_or(actual)
+    }
+
+    /// Whether values of a type hold, however deep, an object of `class` in a
+    /// copy made for the exact classes of its fields.
+    fn holds_copy_of(&self, ty: &CType, class: ClassId, seen: &mut Vec<InstanceId>) -> bool {
+        match ty {
+            CType::List(inner)
+            | CType::Generator(inner)
+            | CType::Set(inner)
+            | CType::Optional(inner) => self.holds_copy_of(inner, class, seen),
+            CType::Map(key, value) | CType::Fallible(key, value) => {
+                self.holds_copy_of(key, class, seen) || self.holds_copy_of(value, class, seen)
+            }
+            CType::Class(instance) => {
+                let own = self.class_of(*instance);
+                if seen.contains(instance)
+                    || self.default_instances.get(&own) == Some(&Some(*instance))
+                {
+                    return false;
+                }
+                seen.push(*instance);
+                own == class
+                    || (self.instances[*instance].fields.iter())
+                        .any(|field| self.holds_copy_of(field, class, seen))
+            }
+            _ => false,
         }
     }
 

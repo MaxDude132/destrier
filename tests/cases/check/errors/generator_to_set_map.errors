@@ -1,4 +1,4 @@
-error: `.to_set` needs `Int`, `Float`, `String` or `Bool` items, classes with `equals` and `compare`, or pairs or lists of these, but the generator holds `Dog`
+error: `.to_set` needs `Int`, `Float`, `String` or `Bool` items, enums, classes with `equals` and `compare`, or pairs or lists of these, but the generator holds `Dog`
  --> check/errors/generator_to_set_map.dst:7:23
   |
 7 | print((0..3).map(dog).to_set().length())

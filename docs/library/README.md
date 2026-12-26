@@ -28,6 +28,7 @@ Destrier's standard library comes in two parts.
 - [The admin](admin.md): the `admin` module (pages at `/admin` that list, search, filter, sort and edit every table of a database; accounts from `dst admin user add`; a class per table to change columns, checks, permissions, actions and views).
 - [Images](images.md): the `images` module (PNG, JPEG and WebP images resized for thumbnails: `fit`, `cover`, `resize`, `image_info`; phone photos turned upright).
 - [CSV tables](csv.md): the `csv` module (`parse_rows`, `parse_records`, `to_csv`; in pages too).
+- [TOML settings](toml.md): the `toml` module (`parse`, `Document`, `Toml`): settings files, read and changed without losing their comments; in pages too.
 - [Apps that update themselves](updates.md): the `updates` module (`check`, `install` and `restart` in an app made with `dst bundle`, `pack` for the files of its site).
 - [ZIP archives](zip.md): the `zip` module (`zip_bytes`, `unzip`, `crc32`; in pages too).
 - [Validation](validation.md): the `validation` module (`Invalid`, what a class's `validate` fails with, in servers and pages alike).

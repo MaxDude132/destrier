@@ -1,5 +1,5 @@
-// The program's command line and environment, stopping it, and running
-// other programs. `arguments`, `environment` and `exit` are part of the
+// The program's command line and environment, where it runs, its standard
+// input and output as bytes, stopping it, and running other programs. `arguments`, `environment` and `exit` are part of the
 // compiler; this module adds `run`, written in Destrier.
 //
 // Running a program is a barrier, like `sleep`: it may read or write any
@@ -7,6 +7,47 @@
 // first, and everything written after it waits for it.
 
 from time import Duration
+
+// What `write_output` takes: text, or bytes.
+type Writable = {
+    fun to_bytes() -> Bytes
+}
+
+// Writes text or bytes to the standard output as they are, without the line
+// break `print` adds, and sends them on at once.
+fun write_output(contents: Writable) {
+    output_bytes(contents.to_bytes())
+}
+
+// The next `count` bytes of the standard input. Waits until all of them have
+// come, and gives fewer only when the input ended. It goes on where
+// `read_line` stopped, so that a message can be a line saying how long it
+// is, then its bytes.
+fun read_input(count: Int) -> Bytes {
+    input_bytes(count)
+}
+
+// The folder the program was started in, where relative paths start from.
+fun current_folder() -> String {
+    system_fact(0)
+}
+
+// The path of the program's own file. Empty in a page.
+fun program_path() -> String {
+    system_fact(1)
+}
+
+// The system the program runs on: "linux", "macos", "windows", "android",
+// "ios", or "browser" in a page.
+fun system_name() -> String {
+    system_fact(2)
+}
+
+// The processor the program was built for: "x86_64", "arm64", or "wasm" in a
+// page.
+fun processor_name() -> String {
+    system_fact(3)
+}
 
 // What a program wrote, once it ended with code 0: its standard output and
 // its error output, whole. Bytes that are not UTF-8 become U+FFFD.

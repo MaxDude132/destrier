@@ -1,0 +1,23 @@
+clubs hearts spades
+2
+true
+clubs hearts spades
+diamonds
+a b b -4 4 (1 -) (1 z) [] [a end] [end] end
+10
+true
+false
+true
+clubs 2 -, clubs 9 -, clubs 9 x, spades 3 -
+true
+false
+[1,2, 1,9, 3,1]
+-7
+true
+false
+true
+0
+1
+1
+here
+no

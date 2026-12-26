@@ -961,16 +961,12 @@ impl Formatter<'_> {
             entries.push((declared.span, line));
         }
         for function in &foreign.functions {
-            let parameters: Vec<String> = function
-                .parameters
-                .iter()
-                .map(|(name, ty)| format!("{}: {}", name.name, ty.written()))
-                .collect();
+            let parameters = foreign_parameters_text(&function.parameters);
             let mut line = format!(
                 "{}fun {}({})",
                 if function.pure { "pure " } else { "" },
                 function.name.name,
-                parameters.join(", ")
+                parameters
             );
             if let Some(result) = &function.result {
                 line.push_str(&format!(" -> {}", result.written()));
@@ -1103,8 +1099,11 @@ impl Formatter<'_> {
             ),
             self.parameters(&function.parameters),
             self.return_type(&function.return_type),
-            text(" "),
-            self.block(&function.body),
+            if function.body.is_absent() {
+                text("")
+            } else {
+                concat(vec![text(" "), self.block(&function.body)])
+            },
         ])
     }
 
@@ -2016,6 +2015,10 @@ impl Formatter<'_> {
             PatternKind::None => text("none"),
             PatternKind::Failure(inner) => {
                 concat(vec![text("Failure("), self.pattern(inner), text(")")])
+            }
+            PatternKind::AnyOf(patterns) => {
+                let items = patterns.iter().map(|item| self.pattern(item)).collect();
+                group(nest(join(items, vec![text(" |"), Doc::Line])))
             }
             PatternKind::List {
                 before,

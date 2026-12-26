@@ -132,6 +132,7 @@ pub fn library_effects(module: &str, name: &str) -> &'static [Effect] {
         ("sql", "connect" | "sqlite" | "postgres") => &[Effect::Database],
         ("storage", "Folder") => &[Effect::Files],
         ("storage", "Bucket") => &[Effect::Network],
+        ("system", "read_input" | "write_output") => &[Effect::Console],
         ("system", _) => &[Effect::Environment],
         ("log", _) => &[Effect::Console],
         ("browser", "fetch" | "upload") => &[Effect::Network],

@@ -1,0 +1,45 @@
+// Keys whose type is declared after what uses it, and an enum with its own
+// `equals` and `compare`: high levels first.
+class Has {
+    m: Map<Level, Int>
+}
+enum Level {
+    Low
+    High
+    fun rank() -> Int {
+        match self {
+            Level.Low => 2
+            Level.High => 1
+        }
+    }
+    fun equals(other: Level) -> Bool { self.rank() == other.rank() }
+    fun compare(other: Level) -> Int { self.rank() - other.rank() }
+}
+print(Has(Map(Level.Low -> 1, Level.High -> 2)).m.length())
+h: Level = Level.High
+print(h == Level.Low)
+print(h == h)
+l: List<Level> = [Level.Low, h]
+print(l.sorted().first() == h)
+print(l.to_set().to_list().map(rank_of))
+fun rank_of(level: Level) -> Int { level.rank() }
+print(Map(Level.Low -> 1).with(h, 2).keys().map(rank_of))
+class Pack {
+    level: Level
+    fun equals(other: Pack) -> Bool
+    fun compare(other: Pack) -> Int
+}
+print(Pack(Level.Low).compare(Pack(Level.High)))
+print(Pack(Level.Low) == Pack(Level.High))
+
+class Holder {
+    cells: Map<Cell, Int>
+}
+class Cell {
+    row: Int
+    column: Int
+
+    fun equals(other: Cell) -> Bool
+    fun compare(other: Cell) -> Int
+}
+print(Holder(Map(Cell(1, 2) -> 5)).cells.get(Cell(1, 2)) ?? 0)

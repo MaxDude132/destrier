@@ -294,11 +294,7 @@ impl Printer {
                         ));
                     }
                     for function in &foreign.functions {
-                        let parameters: Vec<String> = function
-                            .parameters
-                            .iter()
-                            .map(|(name, ty)| format!("{}: {}", name.name, ty.written()))
-                            .collect();
+                        let parameters = foreign_parameters_text(&function.parameters);
                         let result = function
                             .result
                             .as_ref()
@@ -313,7 +309,7 @@ impl Printer {
                             "{}Fun {}({}){result}{symbol}",
                             if function.pure { "Pure " } else { "" },
                             function.name.name,
-                            parameters.join(", ")
+                            parameters
                         ));
                     }
                 });
@@ -790,6 +786,10 @@ pub fn pattern_text(pattern: &Pattern) -> String {
             format!("{start}{}{end}", if *inclusive { "..=" } else { ".." })
         }
         PatternKind::Failure(inner) => format!("Failure({})", pattern_text(inner)),
+        PatternKind::AnyOf(patterns) => {
+            let parts: Vec<String> = patterns.iter().map(pattern_text).collect();
+            parts.join(" | ")
+        }
         PatternKind::List {
             before,
             rest,

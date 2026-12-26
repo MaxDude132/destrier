@@ -1,0 +1,1330 @@
+// TOML: settings people write by hand, read into values and changed without
+// touching the rest of the text (TOML 1.1).
+//
+//     from files import read_file, write_file
+//     from toml import Toml, parse
+//
+//     settings = parse(read_file("destrier.toml")!)!
+//     version = settings.get(["bundle", "version"]) ?? Toml.Text("0.0.0")
+//     print(version.as_text() ?? "")
+//     changed = settings.set(["bundle", "version"], Toml.Text("1.2.0"))!
+//     write_file("destrier.toml", changed.text)!
+//
+// A document keeps its text: `set` and `remove` change the lines they are
+// about, and comments, empty lines and the order of the keys stay as they
+// were. Nothing here touches the file system.
+
+from json import Json
+
+// Any TOML value. Tables keep their keys in the order of the text.
+enum Toml {
+    Boolean { value: Bool }
+    Integer { value: Int }
+    Number { value: Float }
+    Text { value: String }
+    // A date, a time or both, as written: `Date.parse`, `Time.parse`... of
+    // the `time` module read it.
+    Moment { text: String }
+    Array { items: List<Toml> }
+    Table { fields: List<Pair<String, Toml>> }
+
+    // The value at a path of keys, one for each table on the way; none when
+    // there is no such key.
+    fun get(path: List<String>) -> Toml? {
+        key = path.first() ?? return self
+        fun named(field: Pair<String, Toml>) -> Bool {
+            field.first == key
+        }
+        found = (self.as_table() ?? return none).find(named) ?? return none
+        found.second.get(path.skip(1))
+    }
+
+    fun as_text() -> String? {
+        match self {
+            Toml.Text { value } => value
+            _ => none
+        }
+    }
+
+    fun as_int() -> Int? {
+        match self {
+            Toml.Integer { value } => value
+            _ => none
+        }
+    }
+
+    // A number, whole or not.
+    fun as_number() -> Float? {
+        match self {
+            Toml.Number { value } => value
+            Toml.Integer { value } => value.to_float()
+            _ => none
+        }
+    }
+
+    fun as_bool() -> Bool? {
+        match self {
+            Toml.Boolean { value } => value
+            _ => none
+        }
+    }
+
+    fun as_array() -> List<Toml>? {
+        match self {
+            Toml.Array { items } => items
+            _ => none
+        }
+    }
+
+    fun as_table() -> List<Pair<String, Toml>>? {
+        match self {
+            Toml.Table { fields } => fields
+            _ => none
+        }
+    }
+
+    // The same value as JSON, which `parse<T>` of the `json` module reads
+    // into a class. A date or a time is a text there.
+    fun to_json() -> Json {
+        fun field(each: Pair<String, Toml>) -> Pair<String, Json> {
+            each.first -> each.second.to_json()
+        }
+        fun item(each: Toml) -> Json {
+            each.to_json()
+        }
+        match self {
+            Toml.Boolean { value } => Json.Boolean(value)
+            Toml.Integer { value } => Json.Number(value.to_float())
+            Toml.Number { value } => Json.Number(value)
+            Toml.Text { value } => Json.Text(value)
+            Toml.Moment { text } => Json.Text(text)
+            Toml.Array { items } => Json.Array(items.map(item))
+            Toml.Table { fields } => Json.Object(fields.map(field))
+        }
+    }
+
+    // The value as TOML writes it after a `=`, on one line.
+    fun to_string() -> String {
+        fun field(each: Pair<String, Toml>) -> String {
+            "{key_text(each.first)} = {each.second.to_string()}"
+        }
+        fun item(each: Toml) -> String {
+            each.to_string()
+        }
+        match self {
+            Toml.Boolean { value } => "{value}"
+            Toml.Integer { value } => "{value}"
+            Toml.Number { value } => "{value}"
+            Toml.Text { value } => quoted(value)
+            Toml.Moment { text } => text
+            Toml.Array { items } => "[{items.map(item).join(", ")}]"
+            Toml.Table { fields } => if fields.is_empty() {
+                "\{}"
+            } else {
+                "\{ {fields.map(field).join(", ")} }"
+            }
+        }
+    }
+}
+
+// Why a text is not TOML, or a change cannot be made: what is wrong, and
+// where, from 1; line 0 for a change.
+class TomlError {
+    message: String
+    line: Int = 0
+    column: Int = 0
+
+    fun to_string() -> String {
+        if self.line == 0 {
+            self.message
+        } else {
+            "line {self.line}, column {self.column}: {self.message}"
+        }
+    }
+}
+
+// A TOML text and what it says. `Document()` is an empty one, to write a
+// new file.
+class Document {
+    // The whole text, to write to a file.
+    text: String = ""
+    // Everything in it, as one table.
+    values: Toml = Toml.Table([])
+    private parts: List<Part> = []
+
+    // The value at a path of keys: `["bundle", "version"]` for `version`
+    // under `[bundle]`. None when there is no such key.
+    fun get(path: List<String>) -> Toml? {
+        self.values.get(path)
+    }
+
+    // The document with this value at this path. A key that is there keeps
+    // its line and the comment after it; a new one goes after the last key
+    // of its table, which is added at the end when there is none.
+    fun set(path: List<String>, value: Toml) -> Document ! TomlError {
+        if path.is_empty() {
+            fail TomlError("a value needs a key")
+        }
+        edit = setting(self, path, value)!
+        match parse(edited(self.text.to_bytes(), [edit])) {
+            // Only a value that is not one, such as a `Moment` of any text.
+            Failure(error) => fail TomlError(
+                "`{path_text(path)}` can't be set to `{value}`: {error.message}",
+            )
+            document => document
+        }
+    }
+
+    // The document without what is at this path: a key, or a table and
+    // everything in it. The same document when there is no such key.
+    // Comments on lines of their own stay, except inside a removed table.
+    fun remove(path: List<String>) -> Document {
+        if path.is_empty() {
+            return Document()
+        }
+        if self.get(path) is none {
+            return self
+        }
+        inline = inline_removal(self, path)
+        edits = inline? { [inline] } else { removals(self, path) }
+        match parse(edited(self.text.to_bytes(), edits)) {
+            Failure(_) => self
+            // A table between braces loses one key at a time.
+            document => inline? { document.remove(path) } else { document }
+        }
+    }
+
+    fun to_string() -> String {
+        self.text
+    }
+}
+
+// What a TOML text says.
+fun parse(text: String) -> Document ! TomlError {
+    bytes = text.to_bytes()
+    // The mark (BOM) some editors start a file with.
+    start = if bytes.starts_with(Bytes.of(0xef, 0xbb, 0xbf)) { 3 } else { 0 }
+    read = lines_from(bytes, start, Reading())!
+    Document(text, table_of(read.parts), read.parts)
+}
+
+// ----- What was read ----------------------------------------------------------
+
+// A step from a table to a value in it: a key, or a place in a list of
+// tables (`[[name]]`).
+private enum Step {
+    Key { name: String }
+    Item { index: Int }
+}
+
+// What is known of a path: a later line may add to some tables, not to
+// others, and to no value.
+private enum Known {
+    // Named on the way to another table: `a` in `[a.b]`.
+    Implied
+    // Has its own `[a]`.
+    Opened
+    // Made by keys with dots, in the section of this number.
+    Dotted { section: Int }
+    Value
+    // Has this many `[[a]]`.
+    Repeated { count: Int }
+}
+
+// A `[table]` line, or a `key = value` one. Positions count bytes.
+private class Part {
+    // The whole path of the table or the value, by keys only.
+    names: List<String>
+    steps: List<Step>
+    // The value; none for a `[table]` line.
+    value: Toml?
+    // The first byte of the line (of the key, between braces), and the
+    // first of the next line.
+    start: Int
+    end: Int
+    value_start: Int = 0
+    value_end: Int = 0
+    // A `[[table]]` line.
+    repeated: Bool = false
+    // The number of its table: 0 above the first `[table]` line.
+    section: Int = 0
+    // How many of its names its table has; the others are its own.
+    above: Int = 0
+}
+
+private class Reading {
+    parts: List<Part> = []
+    known: Map<List<Step>, Known> = Map()
+    // The table the next keys go to, and its number.
+    names: List<String> = []
+    steps: List<Step> = []
+    section: Int = 0
+}
+
+// An entry, and what is known with it.
+private class Added {
+    part: Part
+    known: Map<List<Step>, Known>
+}
+
+private class Keys {
+    names: List<String>
+    next: Int
+}
+
+private class Value {
+    value: Toml
+    next: Int
+}
+
+private class Words {
+    text: String
+    next: Int
+}
+
+private class Placed {
+    steps: List<Step>
+    value: Toml?
+    position: Int
+}
+
+// The table these lines make.
+private fun table_of(parts: List<Part>) -> Toml {
+    fun placed(part: Part, position: Int) -> Placed {
+        Placed(part.steps, part.value, position)
+    }
+    fun numbered(each: Pair<Int, Part>) -> Placed {
+        placed(each.second, each.first)
+    }
+    built(parts.with_index().map(numbered), 0)
+}
+
+// The value made by lines that share their first `depth` steps.
+private fun built(all: List<Placed>, depth: Int) -> Toml {
+    fun ends_here(each: Placed) -> Bool {
+        each.steps.length() == depth && !(each.value is none)
+    }
+    ended = all.find(ends_here)
+    ended? {
+        return ended.value ?? Toml.Table([])
+    }
+    fun goes_on(each: Placed) -> Bool {
+        each.steps.length() > depth
+    }
+    fun step_of(each: Placed) -> Step {
+        each.steps.get(depth) ?? Step.Item(0)
+    }
+    fun first_line(group: Pair<Step, List<Placed>>) -> Int {
+        match group.second.first() {
+            none => 0
+            first => first.position
+        }
+    }
+    inside = all.filter(goes_on)
+    groups = inside.group_by(step_of).entries().sorted_by(first_line)
+    fun item(group: Pair<Step, List<Placed>>) -> Toml {
+        built(group.second, depth + 1)
+    }
+    fun field(group: Pair<Step, List<Placed>>) -> Pair<String, Toml> {
+        name = match group.first {
+            Step.Key { name } => name
+            Step.Item { index } => "{index}"
+        }
+        name -> item(group)
+    }
+    first = inside.first() ?? return Toml.Table([])
+    if step_of(first) is Step.Item {
+        Toml.Array(groups.map(item))
+    } else {
+        Toml.Table(groups.map(field))
+    }
+}
+
+// ----- Lines ------------------------------------------------------------------
+
+private fun lines_from(bytes: Bytes, start: Int, reading: Reading) -> Reading ! TomlError {
+    index = after_spaces(bytes, start)
+    // `[`, `#`, a line break or a key.
+    match byte(bytes, index) {
+        -1 => reading
+        10 | 13 | 35 => lines_from(bytes, line_end(bytes, index)!, reading)
+        91 => {
+            next = header_at(bytes, start, index, reading)!
+            lines_from(bytes, last_end(next), next)
+        }
+        _ => {
+            added = entry_at(bytes, start, index, reading, reading.section)!
+            end = line_end(bytes, after_spaces(bytes, added.part.end))!
+            lines_from(bytes, end, with_entry(reading, added, end))
+        }
+    }
+}
+
+// `reading` with one more entry, whose line ends at `end`.
+private fun with_entry(reading: Reading, added: Added, end: Int) -> Reading {
+    reading.with(parts = reading.parts.append(added.part.with(end = end)), known = added.known)
+}
+
+private fun last_end(reading: Reading) -> Int {
+    match reading.parts.last() {
+        none => 0
+        part => part.end
+    }
+}
+
+// A `[table]` or `[[table]]` line, from its `[` at `index`.
+private fun header_at(
+    bytes: Bytes,
+    start: Int,
+    index: Int,
+    reading: Reading,
+) -> Reading ! TomlError {
+    repeated = byte(bytes, index + 1) == 91
+    first = after_spaces(bytes, if repeated { index + 2 } else { index + 1 })
+    keys = keys_at(bytes, first, [])!
+    closing = if repeated { "]]" } else { "]" }
+    if !starts_at(bytes, keys.next, closing) {
+        fail failure(bytes, keys.next, "expected `{closing}`")
+    }
+    end = line_end(bytes, after_spaces(bytes, keys.next + closing.length()))!
+    above = steps_to(reading.known, keys.names, 0, [])
+    above_steps = above ??
+        fail failure(
+            bytes,
+            first,
+            "`{path_text(keys.names)}` goes through a value that is not a table",
+        )
+    steps = above_steps.append(Step.Key(keys.names.last() ?? ""))
+    implied = with_implied(reading.known, above_steps, 1)
+    before = implied.get(steps)
+    fun taken() -> TomlError {
+        failure(bytes, first, "`{path_text(keys.names)}` is there already")
+    }
+    if repeated {
+        count = match before {
+            none => 0
+            Known.Repeated { count } => count
+            _ => fail taken()
+        }
+        table = steps.append(Step.Item(count))
+        known = implied.with(steps, Known.Repeated(count + 1)).with(table, Known.Opened)
+        return opened(reading, known, Part(keys.names, table, none, start, end, repeated = true))
+    }
+    free = match before {
+        none => true
+        Known.Implied => true
+        _ => false
+    }
+    if !free {
+        fail taken()
+    }
+    known = implied.with(steps, Known.Opened)
+    opened(reading, known, Part(keys.names, steps, none, start, end))
+}
+
+private fun opened(reading: Reading, known: Map<List<Step>, Known>, part: Part) -> Reading {
+    Reading(
+        parts = reading.parts.append(part.with(section = reading.section + 1)),
+        known = known,
+        names = part.names,
+        steps = part.steps,
+        section = reading.section + 1,
+    )
+}
+
+// The steps to the table that holds the last of `names`, through the last
+// table of each list of tables on the way; none when a value is in the way.
+private fun steps_to(
+    known: Map<List<Step>, Known>,
+    names: List<String>,
+    index: Int,
+    steps: List<Step>,
+) -> List<Step>? {
+    if index >= names.length() - 1 {
+        return steps
+    }
+    next = steps.append(Step.Key(names.get(index) ?? ""))
+    match known.get(next) {
+        Known.Value => none
+        Known.Repeated { count } => steps_to(
+            known,
+            names,
+            index + 1,
+            next.append(Step.Item(count - 1)),
+        )
+        _ => steps_to(known, names, index + 1, next)
+    }
+}
+
+// `known` with the tables on the way to `steps`, itself included, that no
+// line named, from the one of `count` steps.
+private fun with_implied(
+    known: Map<List<Step>, Known>,
+    steps: List<Step>,
+    count: Int,
+) -> Map<List<Step>, Known> {
+    if count > steps.length() {
+        return known
+    }
+    path = steps.take(count)
+    if known.get(path) is none {
+        with_implied(known.with(path, Known.Implied), steps, count + 1)
+    } else {
+        with_implied(known, steps, count + 1)
+    }
+}
+
+// `key = value`, from its key at `index`; its line starts at `start`.
+private fun entry_at(
+    bytes: Bytes,
+    start: Int,
+    index: Int,
+    reading: Reading,
+    section: Int,
+) -> Added ! TomlError {
+    keys = keys_at(bytes, index, [])!
+    if byte(bytes, keys.next) != 61 {
+        fail failure(bytes, keys.next, "expected `=` after the key")
+    }
+    known = keyed(bytes, index, reading.known, reading.steps, keys.names, section)!
+    value_start = after_spaces(bytes, keys.next + 1)
+    value = value_at(bytes, value_start)!
+    part = Part(
+        names = reading.names + keys.names,
+        steps = reading.steps + keys.names.map(key_step),
+        value = value.value,
+        start = start,
+        end = value.next,
+        value_start = value_start,
+        value_end = value.next,
+        section = section,
+        above = reading.names.length(),
+    )
+    Added(part, known)
+}
+
+private fun key_step(name: String) -> Step {
+    Step.Key(name)
+}
+
+// What is known once `names` has a value in the table at `steps`.
+private fun keyed(
+    bytes: Bytes,
+    index: Int,
+    known: Map<List<Step>, Known>,
+    steps: List<Step>,
+    names: List<String>,
+    section: Int,
+) -> Map<List<Step>, Known> ! TomlError {
+    next = steps.append(Step.Key(names.first() ?? ""))
+    before = known.get(next)
+    if names.length() <= 1 {
+        if !(before is none) {
+            fail failure(bytes, index, "`{path_text(names)}` is there already")
+        }
+        return known.with(next, Known.Value)
+    }
+    mine = match before {
+        none => true
+        state => state == Known.Dotted(section)
+    }
+    if !mine {
+        name = key_text(names.first() ?? "")
+        fail failure(bytes, index, "`{name}` is there already, and can't be added to here")
+    }
+    keyed(bytes, index, known.with(next, Known.Dotted(section)), next, names.skip(1), section)
+}
+
+// ----- Keys -------------------------------------------------------------------
+
+// Keys joined by dots, and where what follows them (and spaces) starts.
+private fun keys_at(bytes: Bytes, index: Int, names: List<String>) -> Keys ! TomlError {
+    key = match byte(bytes, index) {
+        34 => basic_text(bytes, index + 1, index + 1, [], false)!
+        39 => literal_text(bytes, index + 1, index + 1, false)!
+        _ => {
+            end = after_bare(bytes, index)
+            if end == index {
+                fail failure(bytes, index, "expected a key")
+            }
+            Words(text_between(bytes, index, end), end)
+        }
+    }
+    all = names.append(key.text)
+    after = after_spaces(bytes, key.next)
+    if byte(bytes, after) == 46 {
+        keys_at(bytes, after_spaces(bytes, after + 1), all)
+    } else {
+        Keys(all, after)
+    }
+}
+
+private fun after_bare(bytes: Bytes, index: Int) -> Int {
+    if is_bare(byte(bytes, index)) { after_bare(bytes, index + 1) } else { index }
+}
+
+// A letter, a digit, `-` or `_`.
+private fun is_bare(byte: Int) -> Bool {
+    match byte {
+        45 | 95 | 48..=57 | 65..=90 | 97..=122 => true
+        _ => false
+    }
+}
+
+// ----- Values -----------------------------------------------------------------
+
+private fun value_at(bytes: Bytes, index: Int) -> Value ! TomlError {
+    match byte(bytes, index) {
+        34 => {
+            words = if starts_at(bytes, index, "\"\"\"") {
+                first = after_break(bytes, index + 3)
+                basic_text(bytes, first, first, [], true)!
+            } else {
+                basic_text(bytes, index + 1, index + 1, [], false)!
+            }
+            Value(Toml.Text(words.text), words.next)
+        }
+        39 => {
+            words = if starts_at(bytes, index, "'''") {
+                first = after_break(bytes, index + 3)
+                literal_text(bytes, first, first, true)!
+            } else {
+                literal_text(bytes, index + 1, index + 1, false)!
+            }
+            Value(Toml.Text(words.text), words.next)
+        }
+        91 => array_at(bytes, index + 1, [])
+        123 => {
+            braces = braces_at(bytes, index + 1, Reading())!
+            Value(table_of(braces.parts), braces.section)
+        }
+        _ => {
+            end = word_end(bytes, index)
+            word = text_between(bytes, index, end)
+            value = plain_value(word) ??
+                fail failure(
+                    bytes,
+                    index,
+                    if word.is_empty() {
+                        "expected a value"
+                    } else {
+                        "`{word}` is not a value: a text goes between quotes"
+                    },
+                )
+            Value(value, end)
+        }
+    }
+}
+
+private fun array_at(bytes: Bytes, start: Int, items: List<Toml>) -> Value ! TomlError {
+    index = after_blank(bytes, start)!
+    if byte(bytes, index) == 93 {
+        return Value(Toml.Array(items), index + 1)
+    }
+    item = value_at(bytes, index)!
+    all = items.append(item.value)
+    after = after_blank(bytes, item.next)!
+    match byte(bytes, after) {
+        44 => array_at(bytes, after + 1, all)
+        93 => Value(Toml.Array(all), after + 1)
+        _ => fail failure(bytes, after, "expected `,` or `]`")
+    }
+}
+
+// The keys of a table between braces, from after its `\{`; `section` is
+// where what follows the `}` starts.
+private fun braces_at(bytes: Bytes, start: Int, reading: Reading) -> Reading ! TomlError {
+    index = after_blank(bytes, start)!
+    if byte(bytes, index) == 125 {
+        return reading.with(section = index + 1)
+    }
+    added = entry_at(bytes, index, index, reading, 0)!
+    after = after_blank(bytes, added.part.end)!
+    next = with_entry(reading, added, added.part.end)
+    match byte(bytes, after) {
+        44 => braces_at(bytes, after + 1, next)
+        125 => next.with(section = after + 1)
+        _ => fail failure(bytes, after, "expected `,` or `}`")
+    }
+}
+
+// Where a number, a date, `true` or `false` ends. A date may have a space
+// before its time.
+private fun word_end(bytes: Bytes, index: Int) -> Int {
+    end = after_word(bytes, index)
+    digit = byte(bytes, end + 1)
+    date = end - index == 10 && byte(bytes, index + 4) == 45 && byte(bytes, index + 7) == 45
+    if date && byte(bytes, end) == 32 && digit >= 48 && digit <= 57 {
+        after_word(bytes, end + 1)
+    } else {
+        end
+    }
+}
+
+private fun after_word(bytes: Bytes, index: Int) -> Int {
+    match byte(bytes, index) {
+        // `+`, `.` and `:`, and what a key is made of.
+        43 | 46 | 58 => after_word(bytes, index + 1)
+        other => if is_bare(other) { after_word(bytes, index + 1) } else { index }
+    }
+}
+
+private fun plain_value(word: String) -> Toml? {
+    match word {
+        "true" => Toml.Boolean(true)
+        "false" => Toml.Boolean(false)
+        _ => if is_moment(word) { Toml.Moment(word) } else { number_of(word) }
+    }
+}
+
+private fun number_of(word: String) -> Toml? {
+    digits = without_sign(word)
+    base = match word.slice(0, 2) {
+        "0x" => 16
+        "0o" => 8
+        "0b" => 2
+        _ => 10
+    }
+    if base != 10 {
+        rest = rest_of(word, 2)
+        fits = are_digits(rest, "0123456789abcdef".slice(0, base))
+        whole = if fits { rest.replace("_", "").to_int(base) } else { none }
+        return Toml.Integer(whole ?? return none)
+    }
+    plain = word.replace("_", "")
+    if is_whole(digits) {
+        return Toml.Integer(plain.to_int() ?? return none)
+    }
+    if digits == "inf" || digits == "nan" {
+        infinity = 1.0e308 * 10.0
+        size = if digits == "inf" { infinity } else { (infinity - infinity).absolute() }
+        return Toml.Number(if word.starts_with("-") { -size } else { size })
+    }
+    halves = digits.lowercase().split("e")
+    around = (halves.first() ?? "").split(".")
+    exponent = without_sign(halves.get(1) ?? "0")
+    fits = halves.length() <= 2 && around.length() <= 2 && is_whole(around.first() ?? "")
+    if fits &&
+        are_digits(around.get(1) ?? "0", "0123456789") &&
+        are_digits(exponent, "0123456789") {
+        Toml.Number(plain.to_float() ?? return none)
+    } else {
+        none
+    }
+}
+
+private fun without_sign(word: String) -> String {
+    if word.starts_with("+") || word.starts_with("-") { rest_of(word, 1) } else { word }
+}
+
+// Digits, with single `_` between some of them.
+private fun are_digits(text: String, digits: String) -> Bool {
+    fun is_digit(character: String) -> Bool {
+        digits.contains(character)
+    }
+    fun is_group(group: String) -> Bool {
+        !group.is_empty() && group.characters().all(is_digit)
+    }
+    text.lowercase().split("_").all(is_group)
+}
+
+private fun rest_of(text: String, start: Int) -> String {
+    text.slice(start, text.length())
+}
+
+private fun is_whole(text: String) -> Bool {
+    are_digits(text, "0123456789") && (text.length() == 1 || !text.starts_with("0"))
+}
+
+// ----- Dates and times --------------------------------------------------------
+
+private fun is_moment(word: String) -> Bool {
+    if word.slice(2, 3) == ":" {
+        return is_time(word)
+    }
+    if !is_date(word.slice(0, 10)) {
+        return false
+    }
+    rest = rest_of(word, 10)
+    if rest.is_empty() {
+        return true
+    }
+    if !"Tt ".contains(rest.slice(0, 1)) {
+        return false
+    }
+    time = rest_of(rest, 1)
+    if time.iends_with("z") {
+        return is_time(time.slice(0, time.length() - 1))
+    }
+    sign = time.index_of("+") ?? time.index_of("-") ?? return is_time(time)
+    zone = rest_of(time, sign + 1)
+    zone.length() == 5 && is_time(zone) && is_time(time.slice(0, sign))
+}
+
+private fun is_date(text: String) -> Bool {
+    if text.slice(4, 5) != "-" || text.slice(7, 8) != "-" {
+        return false
+    }
+    year = digits_of(text.slice(0, 4), 4) ?? return false
+    month = digits_of(text.slice(5, 7), 2) ?? return false
+    day = digits_of(text.slice(8, 10), 2) ?? return false
+    leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+    days = match month {
+        2 => if leap { 29 } else { 28 }
+        4 | 6 | 9 | 11 => 30
+        _ => 31
+    }
+    month >= 1 && month <= 12 && day >= 1 && day <= days
+}
+
+// `07:32`, `07:32:00` or `07:32:00.5`.
+private fun is_time(text: String) -> Bool {
+    hour = digits_of(text.slice(0, 2), 2) ?? return false
+    minute = digits_of(text.slice(3, 5), 2) ?? return false
+    if text.slice(2, 3) != ":" || hour > 23 || minute > 59 {
+        return false
+    }
+    if text.length() == 5 {
+        return true
+    }
+    // 60 is a leap second.
+    second = digits_of(text.slice(6, 8), 2) ?? return false
+    if text.slice(5, 6) != ":" || second > 60 {
+        return false
+    }
+    fraction = rest_of(text, 8)
+    fraction.is_empty() ||
+        fraction.starts_with(".") &&
+            !fraction.contains("_") &&
+            are_digits(rest_of(fraction, 1), "0123456789")
+}
+
+private fun digits_of(text: String, count: Int) -> Int? {
+    if text.length() == count && !text.contains("_") && are_digits(text, "0123456789") {
+        text.to_int()
+    } else {
+        none
+    }
+}
+
+// ----- Texts ------------------------------------------------------------------
+
+// A text between `"` (three of them when `long`), whose characters from
+// `run` to `index` are not yet in `pieces`.
+private fun basic_text(
+    bytes: Bytes,
+    run: Int,
+    index: Int,
+    pieces: List<String>,
+    long: Bool,
+) -> Words ! TomlError {
+    match byte(bytes, index) {
+        34 => {
+            quotes = quotes_at(bytes, index, 34, 0)
+            if long && quotes < 3 {
+                return basic_text(bytes, run, index + quotes, pieces, long)
+            }
+            // One or two quotes may stand right before the closing ones.
+            end = if long { index + quotes - 3 } else { index }
+            text = pieces.append(text_between(bytes, run, end)).join("")
+            Words(text, if long { end + 3 } else { end + 1 })
+        }
+        92 => {
+            so_far = pieces.append(text_between(bytes, run, index))
+            escape = escape_at(bytes, index + 1, long)!
+            basic_text(bytes, escape.next, escape.next, so_far.append(escape.text), long)
+        }
+        _ => basic_text(bytes, run, after_character(bytes, index, long)!, pieces, long)
+    }
+}
+
+// A text between `'`, where a `\` is a character like the others.
+private fun literal_text(bytes: Bytes, run: Int, index: Int, long: Bool) -> Words ! TomlError {
+    if byte(bytes, index) != 39 {
+        return literal_text(bytes, run, after_character(bytes, index, long)!, long)
+    }
+    quotes = quotes_at(bytes, index, 39, 0)
+    if long && quotes < 3 {
+        return literal_text(bytes, run, index + quotes, long)
+    }
+    end = if long { index + quotes - 3 } else { index }
+    Words(text_between(bytes, run, end), if long { end + 3 } else { end + 1 })
+}
+
+// How many quotes stand in a row, five at most: two of the text, and the
+// three that end it.
+private fun quotes_at(bytes: Bytes, index: Int, quote: Int, count: Int) -> Int {
+    if count < 5 && byte(bytes, index + count) == quote {
+        quotes_at(bytes, index, quote, count + 1)
+    } else {
+        count
+    }
+}
+
+// Where the byte after one of a text is.
+private fun after_character(bytes: Bytes, index: Int, long: Bool) -> Int ! TomlError {
+    found = byte(bytes, index)
+    end = after_break(bytes, index)
+    if found == -1 || end > index && !long {
+        fail failure(bytes, index, "a quote is never closed")
+    }
+    if end > index {
+        return end
+    }
+    if is_control(found) {
+        fail failure(bytes, index, "a control character goes in a text as an escape, such as `\\n`")
+    }
+    index + 1
+}
+
+// What stands after a `\` at `index - 1`.
+private fun escape_at(bytes: Bytes, index: Int, long: Bool) -> Words ! TomlError {
+    simple = match byte(bytes, index) {
+        34 => "\""
+        92 => "\\"
+        98 => character_of(8) ?? ""
+        101 => character_of(27) ?? ""
+        102 => character_of(12) ?? ""
+        110 => "\n"
+        114 => "\r"
+        116 => "\t"
+        _ => ""
+    }
+    if !simple.is_empty() {
+        return Words(simple, index + 1)
+    }
+    digits = match byte(bytes, index) {
+        120 => 2
+        117 => 4
+        85 => 8
+        _ => 0
+    }
+    if digits > 0 {
+        written = match bytes.slice(index + 1, index + 1 + digits).to_text() {
+            Failure(_) => ""
+            text => text
+        }
+        code = if written.length() == digits &&
+            !written.contains("_") &&
+            are_digits(written, "0123456789abcdef") {
+            written.to_int(16)
+        } else {
+            none
+        }
+        text = character_of(code ?? -1) ??
+            fail failure(
+                bytes,
+                index - 1,
+                "not a character: `\\x41`, `\\u0041` and `\\U00000041` give one by its number",
+            )
+        return Words(text, index + 1 + digits)
+    }
+    // A `\` at the end of a line joins it to the next text.
+    end = after_spaces(bytes, index)
+    if long && after_break(bytes, end) > end {
+        Words("", after_lines(bytes, end))
+    } else {
+        fail failure(
+            bytes,
+            index - 1,
+            "unknown escape: a `\\` is written `\\\\`, or goes in a text between `'`",
+        )
+    }
+}
+
+// The character of this number, if there is one.
+private fun character_of(code: Int) -> String? {
+    fun after(shift: Int) -> Int {
+        0x80 | code >> shift & 0x3f
+    }
+    if code < 0 || code > 0x10ffff {
+        return none
+    }
+    bytes = if code < 0x80 {
+        [code]
+    } else if code < 0x800 {
+        [0xc0 | code >> 6, after(0)]
+    } else if code < 0x10000 {
+        [0xe0 | code >> 12, after(6), after(0)]
+    } else {
+        [0xf0 | code >> 18, after(12), after(6), after(0)]
+    }
+    match (Bytes.from_list(bytes) ?? return none).to_text() {
+        Failure(_) => none
+        text => text
+    }
+}
+
+private fun is_control(byte: Int) -> Bool {
+    byte < 32 && byte != 9 || byte == 127
+}
+
+// ----- Bytes ------------------------------------------------------------------
+
+// The byte at `index`, -1 at the end.
+private fun byte(bytes: Bytes, index: Int) -> Int {
+    bytes.get(index) ?? -1
+}
+
+private fun starts_at(bytes: Bytes, index: Int, text: String) -> Bool {
+    bytes.slice(index, index + text.to_bytes().length()) == text.to_bytes()
+}
+
+private fun text_between(bytes: Bytes, start: Int, end: Int) -> String {
+    match bytes.slice(start, end).to_text() {
+        Failure(_) => ""
+        text => text
+    }
+}
+
+private fun after_spaces(bytes: Bytes, index: Int) -> Int {
+    match byte(bytes, index) {
+        32 | 9 => after_spaces(bytes, index + 1)
+        _ => index
+    }
+}
+
+// After the line break at `index`, or `index` when there is none.
+private fun after_break(bytes: Bytes, index: Int) -> Int {
+    match byte(bytes, index) {
+        10 => index + 1
+        13 => if byte(bytes, index + 1) == 10 { index + 2 } else { index }
+        _ => index
+    }
+}
+
+private fun after_lines(bytes: Bytes, index: Int) -> Int {
+    next = after_break(bytes, after_spaces(bytes, index))
+    if next > index { after_lines(bytes, next) } else { index }
+}
+
+// After spaces, line breaks and comments.
+private fun after_blank(bytes: Bytes, index: Int) -> Int ! TomlError {
+    next = after_lines(bytes, index)
+    if byte(bytes, next) == 35 {
+        after_blank(bytes, comment_end(bytes, next)!)
+    } else {
+        next
+    }
+}
+
+// The start of the next line, from what may be a comment and nothing else.
+private fun line_end(bytes: Bytes, index: Int) -> Int ! TomlError {
+    end = if byte(bytes, index) == 35 { comment_end(bytes, index)! } else { index }
+    next = after_break(bytes, end)
+    if next == end && byte(bytes, end) != -1 {
+        fail failure(bytes, end, "expected the end of the line")
+    }
+    next
+}
+
+private fun comment_end(bytes: Bytes, index: Int) -> Int ! TomlError {
+    found = byte(bytes, index)
+    if found == -1 || after_break(bytes, index) > index {
+        return index
+    }
+    if is_control(found) {
+        fail failure(bytes, index, "a comment can't hold a control character")
+    }
+    comment_end(bytes, index + 1)
+}
+
+private fun failure(bytes: Bytes, index: Int, message: String) -> TomlError {
+    before = text_between(bytes, 0, index).split("\n")
+    TomlError(message, before.length(), (before.last() ?? "").length() + 1)
+}
+
+// ----- Writing ----------------------------------------------------------------
+
+private fun key_text(key: String) -> String {
+    bytes = key.to_bytes()
+    if !key.is_empty() && after_bare(bytes, 0) == bytes.length() { key } else { quoted(key) }
+}
+
+private fun path_text(path: List<String>) -> String {
+    path.map(key_text).join(".")
+}
+
+private fun quoted(text: String) -> String {
+    fun escaped(character: String) -> String {
+        match character {
+            "\"" => "\\\""
+            "\\" => "\\\\"
+            "\n" => "\\n"
+            "\r" => "\\r"
+            "\t" => "\\t"
+            _ => {
+                code = byte(character.to_bytes(), 0)
+                if is_control(code) {
+                    "\\u{code.to_string_in(16).pad_start(4, "0")}"
+                } else {
+                    character
+                }
+            }
+        }
+    }
+    "\"{text.characters().map(escaped).join("")}\""
+}
+
+// ----- Changes ----------------------------------------------------------------
+
+// What goes in place of the bytes from `start` to `end`.
+private class Edit {
+    start: Int
+    end: Int
+    text: String
+}
+
+private fun edited(bytes: Bytes, edits: List<Edit>) -> String {
+    fun piece(edit: Edit, index: Int) -> String {
+        from = match edits.get(index - 1) {
+            none => 0
+            before => before.end
+        }
+        text_between(bytes, from, edit.start) + edit.text
+    }
+    fun numbered(each: Pair<Int, Edit>) -> String {
+        piece(each.second, each.first)
+    }
+    last = match edits.last() {
+        none => 0
+        edit => edit.end
+    }
+    edits.with_index().map(numbered).join("") + text_between(bytes, last, bytes.length())
+}
+
+private fun starts_with(path: List<String>, start: List<String>) -> Bool {
+    path.take(start.length()) == start
+}
+
+// The key whose value is at `path`, or is a table between braces that
+// `path` goes through.
+private fun holder(parts: List<Part>, path: List<String>) -> Part? {
+    fun holds(part: Part) -> Bool {
+        !(part.value is none) && starts_with(path, part.names)
+    }
+    parts.find(holds)
+}
+
+private fun setting(document: Document, path: List<String>, value: Toml) -> Edit ! TomlError {
+    bytes = document.text.to_bytes()
+    parts = document.parts
+    fun is_list_above(part: Part) -> Bool {
+        part.repeated && starts_with(path, part.names)
+    }
+    list = parts.find(is_list_above)
+    list? {
+        fail TomlError("`{path_text(list.names)}` is a list of tables: its keys can't be set")
+    }
+    found = holder(parts, path)
+    found? {
+        return setting_in(bytes, found, path, value)!
+    }
+    fun is_inside(part: Part) -> Bool {
+        starts_with(part.names, path)
+    }
+    if parts.any(is_inside) {
+        fail TomlError("`{path_text(path)}` is a table: set its keys, or remove it first")
+    }
+    break_text = if document.text.contains("\r\n") { "\r\n" } else { "\n" }
+    above = path.take(path.length() - 1)
+    // The section the key goes in: its table's own, or the one with keys
+    // with dots that make its table.
+    fun is_its_header(part: Part) -> Bool {
+        part.value is none && part.names == above
+    }
+    fun is_beside(part: Part) -> Bool {
+        !(part.value is none) && part.above <= above.length() && starts_with(part.names, above)
+    }
+    header = parts.find(is_its_header)
+    beside = if header is none { parts.reversed().find(is_beside) } else { none }
+    if header is none && beside is none && !above.is_empty() {
+        return Edit(
+            bytes.length(),
+            bytes.length(),
+            new_table(document.text, above, break_text) +
+                "{key_text(path.last() ?? "")} = {value}{break_text}",
+        )
+    }
+    section = section_of(header ?? beside)
+    fun is_its_line(part: Part) -> Bool {
+        part.section == section && part.value is none
+    }
+    fun is_its_key(part: Part) -> Bool {
+        part.section == section && !(part.value is none)
+    }
+    table_line = parts.find(is_its_line)
+    named = match table_line {
+        none => 0
+        part => part.names.length()
+    }
+    line = "{path_text(path.skip(named))} = {value}{break_text}"
+    last = beside ?? parts.reversed().find(is_its_key)
+    last? {
+        indent = text_between(bytes, last.start, after_spaces(bytes, last.start))
+        return added_line(bytes, last.end, indent + line, break_text)
+    }
+    table_line? {
+        return added_line(bytes, table_line.end, line, break_text)
+    }
+    // The first key of a document goes before its tables and the comment
+    // right above them.
+    first = parts.first() ?? return added_line(bytes, bytes.length(), line, break_text)
+    place = above_comments(bytes, first.start)
+    Edit(place, place, line + break_text)
+}
+
+private fun section_of(part: Part?) -> Int {
+    match part {
+        none => 0
+        found => found.section
+    }
+}
+
+// What a new table at the end of `text` starts with.
+private fun new_table(text: String, path: List<String>, break_text: String) -> String {
+    space = if text.is_empty() {
+        ""
+    } else if text.ends_with("\n") {
+        break_text
+    } else {
+        break_text + break_text
+    }
+    "{space}[{path_text(path)}]{break_text}"
+}
+
+// A line added at `index`, which starts a line or is the end of the text.
+private fun added_line(bytes: Bytes, index: Int, line: String, break_text: String) -> Edit {
+    fresh = index == 0 || byte(bytes, index - 1) == 10
+    Edit(index, index, if fresh { line } else { break_text + line })
+}
+
+// The first of the lines of comments right above the line at `start`.
+private fun above_comments(bytes: Bytes, start: Int) -> Int {
+    if start == 0 {
+        return 0
+    }
+    above = line_start(bytes, start - 1)
+    if byte(bytes, after_spaces(bytes, above)) == 35 {
+        above_comments(bytes, above)
+    } else {
+        start
+    }
+}
+
+private fun line_start(bytes: Bytes, index: Int) -> Int {
+    if index == 0 || byte(bytes, index - 1) == 10 {
+        index
+    } else {
+        line_start(bytes, index - 1)
+    }
+}
+
+// The change that puts `value` at `path`, whose start is the key `part`:
+// in its place, or in the table between braces it has.
+private fun setting_in(
+    bytes: Bytes,
+    part: Part,
+    path: List<String>,
+    value: Toml,
+) -> Edit ! TomlError {
+    if part.names.length() == path.length() {
+        return Edit(part.value_start, part.value_end, "{value}")
+    }
+    if byte(bytes, part.value_start) != 123 {
+        fail TomlError("`{path_text(part.names)}` is not a table")
+    }
+    inside = keys_between(bytes, part)
+    rest = path.skip(part.names.length())
+    found = holder(inside, rest)
+    found? {
+        return setting_in(bytes, found, rest, value)!
+    }
+    fun is_inside(each: Part) -> Bool {
+        starts_with(each.names, rest)
+    }
+    if inside.any(is_inside) {
+        fail TomlError("`{path_text(path)}` is a table: set its keys, or remove it first")
+    }
+    line = "{path_text(rest)} = {value}"
+    last = inside.last() ?? return Edit(part.value_start, part.value_end, "\{ {line} }")
+    Edit(last.value_end, last.value_end, ", {line}")
+}
+
+// The keys of the table between braces that `part` has.
+private fun keys_between(bytes: Bytes, part: Part) -> List<Part> {
+    match braces_at(bytes, part.value_start + 1, Reading()) {
+        Failure(_) => []
+        reading => reading.parts
+    }
+}
+
+// The change that takes one key at `path` out of the table between braces
+// it is in; none when it is in none.
+private fun inline_removal(document: Document, path: List<String>) -> Edit? {
+    part = holder(document.parts, path) ?? return none
+    if part.names.length() == path.length() {
+        none
+    } else {
+        removal_in(document.text.to_bytes(), part, path)
+    }
+}
+
+private fun removal_in(bytes: Bytes, part: Part, path: List<String>) -> Edit? {
+    inside = keys_between(bytes, part)
+    rest = path.skip(part.names.length())
+    deeper = holder(inside, rest)
+    deeper? {
+        if deeper.names.length() < rest.length() {
+            return removal_in(bytes, deeper, rest)
+        }
+    }
+    fun is_removed(each: Pair<Int, Part>) -> Bool {
+        starts_with(each.second.names, rest)
+    }
+    found = inside.with_index().find(is_removed) ?? return none
+    removed = found.second
+    before = inside.get(found.first - 1)
+    after = inside.get(found.first + 1)
+    before? {
+        return Edit(before.value_end, removed.value_end, "")
+    }
+    after? {
+        return Edit(removed.start, after.start, "")
+    }
+    Edit(part.value_start, part.value_end, "\{}")
+}
+
+// The lines to take out for what is at `path`: its keys, and its tables
+// with everything in them.
+private fun removals(document: Document, path: List<String>) -> List<Edit> {
+    bytes = document.text.to_bytes()
+    fun is_removed(part: Part) -> Bool {
+        starts_with(part.names, path)
+    }
+    fun is_removed_table(part: Part) -> Bool {
+        part.value is none && is_removed(part)
+    }
+    fun number(part: Part) -> Int {
+        part.section
+    }
+    tables = document.parts.filter(is_removed_table).map(number).to_set()
+    fun change(part: Part) -> Edit? {
+        if part.value is none {
+            if !is_removed(part) {
+                return none
+            }
+            fun is_its_key(each: Part) -> Bool {
+                each.section == part.section
+            }
+            last = document.parts.reversed().find(is_its_key) ?? part
+            return Edit(part.start, after_lines(bytes, last.end), "")
+        }
+        if !is_removed(part) || tables.contains(part.section) {
+            none
+        } else {
+            Edit(part.start, part.end, "")
+        }
+    }
+    document.parts.map(change).present()
+}

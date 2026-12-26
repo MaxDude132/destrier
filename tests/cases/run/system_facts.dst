@@ -1,0 +1,27 @@
+// Where the program runs, bytes in and out, and file permissions.
+from files import file_info, set_permissions, temporary_folder, write_file
+from system import current_folder,
+    processor_name,
+    program_path,
+    read_input,
+    system_name,
+    write_output
+
+write_output("one ")
+write_output("two\n".to_bytes())
+print(read_input(4).length())
+print(current_folder().starts_with("/") || current_folder().contains(":"))
+print(program_path().is_empty())
+print(["linux", "macos", "windows", "android", "ios"].contains(system_name()))
+print(["x86_64", "arm64"].contains(processor_name()))
+(with folder = temporary_folder()! {
+    path = folder.file("tool")
+    write_file(path, "text")!
+    set_permissions(path, "r--r--r--")!
+    print(file_info(path)!.permissions.slice(0, 2))
+    set_permissions(path, "rw-r-----")!
+    print(file_info(path)!.permissions.slice(0, 2))
+    print(set_permissions(path, "755") is Failure(_))
+    print(set_permissions(path, "xwrrwxrwx") is Failure(_))
+    print(set_permissions(folder.file("other"), "rw-------") is Failure(_))
+})!

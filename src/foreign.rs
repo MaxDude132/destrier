@@ -46,6 +46,13 @@ pub fn shim_name(call: &ForeignCall) -> String {
 /// the cache) must still call the same names.
 fn signature_text(call: &ForeignCall) -> String {
     let mut text = format!("{}|{}|", call.symbol, call.closes);
+    for (position, field) in &call.outs {
+        write!(text, "out{position}:{field},").expect("write to a String");
+    }
+    if !call.outs.is_empty() {
+        write!(text, "{:?},", returned_field(call).map(|(field, _)| field))
+            .expect("write to a String");
+    }
     for ty in call.parameters.iter().chain(call.result.iter()) {
         write!(text, "{},", type_key(ty)).expect("write to a String");
     }
@@ -53,6 +60,18 @@ fn signature_text(call: &ForeignCall) -> String {
         text.push_str("void");
     }
     text
+}
+
+/// With `out` parameters: the field of the result struct for what the C
+/// function returns, and its type; `None` when it returns nothing.
+fn returned_field(call: &ForeignCall) -> Option<(usize, &ForeignTypeExpression)> {
+    let structure = call.result.as_ref()?.structure.as_ref()?;
+    structure
+        .fields
+        .iter()
+        .enumerate()
+        .find(|(_, (name, _))| name.name == "result")
+        .map(|(index, (_, ty))| (index, ty))
 }
 
 fn type_key(ty: &ForeignTypeExpression) -> String {
@@ -169,6 +188,7 @@ fn array_kind(ty: ForeignType) -> usize {
     match ty {
         ForeignType::Float32 => 9,
         ForeignType::Float => 10,
+        ForeignType::Pointer => 11,
         integer => integer_kind(integer),
     }
 }
@@ -580,17 +600,29 @@ fn write_shim(out: &mut String, call: &ForeignCall) {
         )
         .expect("write to a String");
     }
-    let c_parameters: Vec<String> = call.parameters.iter().map(c_type).collect();
+    let mut c_parameters: Vec<String> = call.parameters.iter().map(c_type).collect();
+    // What C writes: each a variable here, whose address it is given.
+    if let Some(structure) = struct_result.as_ref().filter(|_| !call.outs.is_empty()) {
+        for (position, field) in &call.outs {
+            let c_name = structure.fields[*field].1.ty.c_name();
+            writeln!(out, "    {c_name} out{field} = 0;").expect("write to a String");
+            c_parameters.insert(*position, format!("{c_name} *"));
+            arguments.insert(*position, format!("&out{field}"));
+        }
+    }
     let c_parameters = if c_parameters.is_empty() {
         "void".to_string()
     } else {
         c_parameters.join(", ")
     };
-    let c_result = call
-        .result
-        .as_ref()
-        .map(c_type)
-        .unwrap_or_else(|| "void".to_string());
+    let c_result = if call.outs.is_empty() {
+        call.result.as_ref()
+    } else {
+        returned_field(call).map(|(_, ty)| ty)
+    }
+    .map(c_type);
+    let returns = c_result.is_some();
+    let c_result = c_result.unwrap_or_else(|| "void".to_string());
     let invocation = format!(
         "(({c_result} (*)({c_parameters}))(void *)&{})({})",
         call.symbol,
@@ -599,7 +631,7 @@ fn write_shim(out: &mut String, call: &ForeignCall) {
     // `errno` is cleared first, so that one left by an earlier call is not
     // taken for this one's.
     out.push_str("    errno = 0;\n");
-    if call.result.is_some() {
+    if returns {
         writeln!(out, "    {c_result} result = {invocation};").expect("write to a String");
     } else {
         writeln!(out, "    {invocation};").expect("write to a String");
@@ -639,7 +671,14 @@ fn write_shim(out: &mut String, call: &ForeignCall) {
     if let Some(structure) = struct_result {
         // Each field into its 8-byte slot, as passed.
         for (field, (_, field_ty)) in structure.fields.iter().enumerate() {
-            let value = scalar_out(field_ty.ty, &format!("result.f{field}"));
+            let given = if call.outs.is_empty() {
+                format!("result.f{field}")
+            } else if call.outs.iter().any(|(_, out)| *out == field) {
+                format!("out{field}")
+            } else {
+                "result".to_string()
+            };
+            let value = scalar_out(field_ty.ty, &given);
             let slot_type = passed_c(passed(field_ty.ty));
             writeln!(out, "    (({slot_type} *)fields)[{field}] = {value};")
                 .expect("write to a String");

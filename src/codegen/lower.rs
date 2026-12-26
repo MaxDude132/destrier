@@ -300,7 +300,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         statement: &Statement,
         used: bool,
     ) -> Result<Value<'ctx>> {
-        self.probe(super::parallel::statement_span(statement).start)?;
+        self.probe_statement(statement)?;
         match statement {
             Statement::Function(_) => {
                 unreachable!("local functions are lifted out before this phase")
@@ -506,7 +506,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             };
             steps.push((instance, index, kept, narrowed));
         }
-        if self.last_uses.contains(&expression.span)
+        if self.last_uses.contains(expression)
             && matches!(ty, CType::List(_) | CType::Map(..) | CType::Set(_))
         {
             return Ok(None);
@@ -959,7 +959,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let ExpressionKind::Name(name) = &first.kind else {
             return None;
         };
-        if !self.last_uses.contains(&first.span) {
+        if !self.last_uses.contains(first) {
             return None;
         }
         let local = self.lookup(name)?;

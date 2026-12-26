@@ -1,0 +1,8 @@
+error: `equals` needs a body
+ --> errors/written_comparison_parameters.dst:4:9
+  |
+4 |     fun equals(other: Two, more: Int) -> Bool
+  |         ^^^^^^ only one parameter lets the compiler write it
+  = help: without a body, `equals` and `compare` take the other object: `fun equals(other: Point) -> Bool`
+
+1 error found in errors/written_comparison_parameters.dst

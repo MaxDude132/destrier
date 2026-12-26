@@ -1,0 +1,7 @@
+foreign "c" {
+    struct Opened { result: Int32, database: Pointer, extra: Int32 }
+    callback Each(out number: Int32)
+    fun open(name: String, out database: Pointer) -> Int32
+    fun close(out database: Int64) -> Opened
+    fun nothing(out code: Int32)
+}

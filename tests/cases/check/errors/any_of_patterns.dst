@@ -1,0 +1,17 @@
+enum Shape {
+    Circle { radius: Int }
+    Square { side: Int }
+    Dot
+}
+fun size(shape: Shape) -> Int {
+    match shape {
+        Shape.Circle { radius } | Shape.Square { .. } => radius
+    }
+}
+fun other(word: String) -> Int {
+    match word {
+        "a" | 3 => 1
+        _ => 2
+    }
+}
+print(size(Shape.Dot))

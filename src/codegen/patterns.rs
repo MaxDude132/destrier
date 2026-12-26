@@ -83,6 +83,30 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     Ok(())
                 }
             },
+            PatternKind::AnyOf(patterns) => {
+                let possible: Vec<&Pattern> = patterns
+                    .iter()
+                    .filter(|item| self.may_match(ty, item))
+                    .collect();
+                let Some((last, others)) = possible.split_last() else {
+                    self.builder.build_unconditional_branch(fail)?;
+                    self.start_dead_block();
+                    return Ok(());
+                };
+                // They bind no names, so nothing is carried from the one that
+                // matched to what comes after.
+                let matched = self.append_block("pattern.any");
+                for item in others {
+                    let next = self.append_block("pattern.or");
+                    self.test_pattern(value, ty, item, covered, next, bindings)?;
+                    self.builder.build_unconditional_branch(matched)?;
+                    self.builder.position_at_end(next);
+                }
+                self.test_pattern(value, ty, last, covered, fail, bindings)?;
+                self.builder.build_unconditional_branch(matched)?;
+                self.builder.position_at_end(matched);
+                Ok(())
+            }
             _ => {
                 // Literals, ranges and classes look at the present value.
                 let plain = match ty {
@@ -269,6 +293,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             PatternKind::Wildcard
             | PatternKind::Binding(_)
             | PatternKind::None
+            | PatternKind::AnyOf(_)
             | PatternKind::Failure(_) => self.test_pattern(
                 value.value,
                 &value.ty,
@@ -360,6 +385,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         Ok(())
     }
 
+    /// Whether a value of type `ty` may match a pattern, in this copy of the
+    /// code.
+    fn may_match(&self, ty: &CType, pattern: &Pattern) -> bool {
+        // Nothing makes the variant.
+        if super::unmade::variant_of(pattern).is_some_and(|variant| self.unmade.contains(variant)) {
+            return false;
+        }
+        match (ty, &pattern.kind) {
+            // Another class than the value's.
+            (CType::Class(instance), PatternKind::Destructure { class, .. }) => {
+                self.class_names.get(&class.name).copied() == Some(self.class_of(*instance))
+            }
+            // The items of a list that never has any (`[]`).
+            (CType::List(element), PatternKind::List { before, after, .. }) => {
+                **element != CType::Never || (before.is_empty() && after.is_empty())
+            }
+            (_, PatternKind::AnyOf(patterns)) => {
+                patterns.iter().any(|item| self.may_match(ty, item))
+            }
+            _ => true,
+        }
+    }
+
     pub(super) fn lower_match(
         &mut self,
         subject: &Expression,
@@ -375,26 +423,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let start_ownership = self.ownership();
         let mut ownership = Vec::new();
         for arm in arms {
-            // An arm for another class than the value's, in this copy of the
-            // code: it can never run, and its bindings have no values.
-            if let (CType::Class(instance), PatternKind::Destructure { class, .. }) =
-                (&value.ty, &arm.pattern.kind)
-                && self.class_names.get(&class.name).copied() != Some(self.class_of(*instance))
-            {
-                continue;
-            }
-            // Nor one for the items of a list that never has any (`[]`).
-            if let (CType::List(element), PatternKind::List { before, after, .. }) =
-                (&value.ty, &arm.pattern.kind)
-                && **element == CType::Never
-                && !(before.is_empty() && after.is_empty())
-            {
-                continue;
-            }
-            // Nor one for a variant that nothing makes.
-            if super::unmade::variant_of(&arm.pattern)
-                .is_some_and(|variant| self.unmade.contains(variant))
-            {
+            // An arm that can never run in this copy of the code: its bindings
+            // have no values.
+            if !self.may_match(&value.ty, &arm.pattern) {
                 continue;
             }
             // The checker knows which arms above cover absence and failure

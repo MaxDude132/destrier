@@ -1,0 +1,35 @@
+error: a callback has no `out` parameters
+ --> errors/foreign_outs.dst:3:31
+  |
+3 |     callback Each(out number: Int32)
+  |                               ^^^^^ take a `Pointer`
+
+error: `open` has `out` parameters, so it gives a struct
+ --> errors/foreign_outs.dst:4:54
+  |
+4 |     fun open(name: String, out database: Pointer) -> Int32
+  |                                                      ^^^^^ a struct with a field `database` goes here
+  = help: declare what the call gives: `struct Opened { result: Int32, database: Pointer }`, `result` being what the C function returns, if anything, and the other fields its `out` parameters
+
+error: `Opened` has no field `database: Int64`
+ --> errors/foreign_outs.dst:5:19
+  |
+5 |     fun close(out database: Int64) -> Opened
+  |                   ^^^^^^^^ given nowhere
+  = help: declare what the call gives: `struct Opened { result: Int32, database: Pointer }`, `result` being what the C function returns, if anything, and the other fields its `out` parameters
+
+error: nothing gives the field `extra` of `Opened`
+ --> errors/foreign_outs.dst:5:29
+  |
+5 |     fun close(out database: Int64) -> Opened
+  |                             ^^^^^ no `out extra` here
+  = help: declare what the call gives: `struct Opened { result: Int32, database: Pointer }`, `result` being what the C function returns, if anything, and the other fields its `out` parameters
+
+error: `nothing` has `out` parameters, so it gives a struct
+ --> errors/foreign_outs.dst:6:21
+  |
+6 |     fun nothing(out code: Int32)
+  |                     ^^^^ a struct with a field `code` goes here
+  = help: declare what the call gives: `struct Opened { result: Int32, database: Pointer }`, `result` being what the C function returns, if anything, and the other fields its `out` parameters
+
+5 errors found in errors/foreign_outs.dst

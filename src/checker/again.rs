@@ -49,6 +49,7 @@ pub(super) struct Unit {
     spans: Vec<Span>,
     json_requests: Vec<JsonRequest>,
     equality_requests: Vec<EnumId>,
+    order_requests: Vec<EnumId>,
     default_requests: Vec<DefaultRequest>,
     value_requests: Vec<ValueRequest>,
     failure_requests: Vec<FailureRequest>,
@@ -242,6 +243,7 @@ impl Checker {
         if new.is_empty() && extended.is_empty() {
             return false;
         }
+        self.awaited_keys = Some(Vec::new());
         let first = self.functions.len();
         for function in &new {
             let name = function.name.name.clone();
@@ -271,6 +273,7 @@ impl Checker {
             self.resolve_function(first + index, function, &types);
         }
         if extended.is_empty() {
+            self.require_awaited_keys();
             return false;
         }
         for (item, count) in extended {
@@ -294,6 +297,14 @@ impl Checker {
             }
         }
         self.types.forget_members();
+        self.require_awaited_keys();
+        let (equality, order) = &mut self.declared_requests;
+        for (requests, name) in [(equality, "equals"), (order, "compare")] {
+            requests.retain(|&id| {
+                let methods = &self.types.enums[id].methods;
+                !methods.iter().any(|method| method.name == name)
+            });
+        }
         true
     }
 
@@ -339,7 +350,10 @@ impl Checker {
             .zip(&hashes.bodies)
             .map(|(unit, body)| {
                 unit.body != *body
-                    || (more_methods && (unit.took_shape || !unit.equality_requests.is_empty()))
+                    || (more_methods
+                        && (unit.took_shape
+                            || !unit.equality_requests.is_empty()
+                            || !unit.order_requests.is_empty()))
             })
             .collect();
         // (What the declarations went by is not a unit's.)
@@ -350,8 +364,8 @@ impl Checker {
             for (unit, body) in units.iter_mut().zip(&hashes.bodies) {
                 unit.body = *body;
             }
-            collect_requests(&units, checked);
         }
+        collect_requests(&units, &self.declared_requests, checked);
         self.units = units;
         self.hashes = hashes;
     }
@@ -434,6 +448,7 @@ impl Checker {
         unit.took_shape = took_shape();
         unit.json_requests = std::mem::take(&mut self.json_requests);
         unit.equality_requests = std::mem::take(&mut self.equality_requests);
+        unit.order_requests = std::mem::take(&mut self.order_requests);
         unit.default_requests = std::mem::take(&mut self.default_requests);
         unit.value_requests = std::mem::take(&mut self.value_requests);
         unit.failure_requests = std::mem::take(&mut self.failure_requests);
@@ -464,7 +479,7 @@ fn declarations(program: &Program) -> impl Iterator<Item = &Item> {
 }
 
 /// The requests of every unit, in the order of the program.
-fn collect_requests(units: &[Unit], checked: &mut Checked) {
+fn collect_requests(units: &[Unit], declared: &(Vec<EnumId>, Vec<EnumId>), checked: &mut Checked) {
     macro_rules! collect {
         ($($field:ident),*) => {$(
             checked.$field = units
@@ -481,9 +496,17 @@ fn collect_requests(units: &[Unit], checked: &mut Checked) {
         asset_paths
     );
     checked.equality_requests.clear();
-    for id in units.iter().flat_map(|unit| &unit.equality_requests) {
+    let found = units.iter().flat_map(|unit| &unit.equality_requests);
+    for id in declared.0.iter().chain(found) {
         if !checked.equality_requests.contains(id) {
             checked.equality_requests.push(*id);
+        }
+    }
+    checked.order_requests.clear();
+    let found = units.iter().flat_map(|unit| &unit.order_requests);
+    for id in declared.1.iter().chain(found) {
+        if !checked.order_requests.contains(id) {
+            checked.order_requests.push(*id);
         }
     }
 }
@@ -589,10 +612,11 @@ mod tests {
         out.insert(
             "requests".to_string(),
             format!(
-                "{:?} {:?} {:?} {:?}",
+                "{:?} {:?} {:?} {:?} {:?}",
                 checked.default_requests,
                 checked.failure_requests,
                 checked.equality_requests,
+                checked.order_requests,
                 checked.asset_paths
             ),
         );

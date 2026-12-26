@@ -23,6 +23,7 @@
   - [Hashes and UUIDs](library/hashes-and-ids.md)
   - [Images](library/images.md)
   - [CSV tables](library/csv.md)
+  - [TOML settings](library/toml.md)
   - [ZIP archives](library/zip.md)
   - [Apps that update themselves](library/updates.md)
   - [Maps, sets and pairs](library/maps-sets-pairs.md)

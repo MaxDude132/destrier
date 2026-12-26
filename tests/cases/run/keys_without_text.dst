@@ -1,0 +1,58 @@
+// Keys whose type has no `to_string`: looking one up works, and the failure
+// does without its text. And a generic function given a function, called
+// where the same names of types stand for others.
+enum Level {
+    Low
+    High
+}
+
+class Place {
+    x: Int
+    level: Level
+
+    fun equals(other: Place) -> Bool
+    fun compare(other: Place) -> Int
+}
+
+levels = Map(Level.Low -> 1)
+places = Map(Place(1, Level.High) -> 2)
+pairs = Map((Level.Low -> 3) -> "three")
+print(levels[Level.Low]! + places[Place(1, Level.High)]!)
+print(pairs[Level.Low -> 3]!)
+match levels[Level.High] {
+    Failure(error) => print(error)
+    found => print(found)
+}
+match places[Place(2, Level.High)] {
+    Failure(error) => print(error)
+    found => print(found)
+}
+
+class Machine<S, M> {
+    state: S
+    step: (S, M) -> S
+}
+
+fun machine<S, M>(state: S, step: (S, M) -> S) -> Machine<S, M> {
+    Machine(state, step)
+}
+
+class Wrapped<S> {
+    inner: S
+    count: Int
+}
+
+fun counting<S, M>(state: S, step: (S, M) -> S, message: M) -> Int {
+    fun counted(wrapped: Wrapped<S>, given: M) -> Wrapped<S> {
+        Wrapped(step(wrapped.inner, given), wrapped.count + 1)
+    }
+    made = machine(Wrapped(state, 0), counted)
+    act = made.step
+    act(act(made.state, message), message).count
+}
+
+fun joined(text: String, more: Int) -> String {
+    "{text}{more}"
+}
+
+print(counting("a", joined, 3))

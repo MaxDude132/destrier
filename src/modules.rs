@@ -43,7 +43,7 @@ pub const BUILT_IN_NAMES: [&str; 4] = ["Pair", "Pointer", "ForeignError", "TextE
 /// The library modules written in Destrier, imported by name like a project's
 /// own files (`from path import join`) when the project has no file of that
 /// name.
-const LIBRARY: [(&str, &str); 41] = [
+const LIBRARY: [(&str, &str); 42] = [
     ("admin", include_str!("../library/admin.dst")),
     ("bignum", include_str!("../library/bignum.dst")),
     ("browser", include_str!("../library/browser.dst")),
@@ -82,6 +82,7 @@ const LIBRARY: [(&str, &str); 41] = [
     ("storage", include_str!("../library/storage.dst")),
     ("system", include_str!("../library/system.dst")),
     ("time", include_str!("../library/time.dst")),
+    ("toml", include_str!("../library/toml.dst")),
     ("trace", include_str!("../library/trace.dst")),
     ("ui", include_str!("../library/ui.dst")),
     ("uuid", include_str!("../library/uuid.dst")),
@@ -221,6 +222,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 38] = [
         &[
             "temporary_folder_path",
             "file_facts",
+            "file_mode",
             "file_part",
             "piece_lines",
         ],
@@ -235,6 +237,9 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 38] = [
             "process_control",
             "process_lines",
             "measured",
+            "input_bytes",
+            "output_bytes",
+            "system_fact",
         ],
         true,
     ),
@@ -380,6 +385,7 @@ pub fn built_in_function(name: &str) -> Option<&'static str> {
         "panic",
         "expect",
         crate::expect::COMPARED,
+        crate::equality::ORDER,
     ]
     .into_iter()
     .find(|function| *function == name)
@@ -563,6 +569,7 @@ fn handle_class(library: &str, handle: &ForeignHandle) -> Class {
         library: library.to_string(),
         symbol: handle.release.clone(),
         parameters: vec![ty],
+        outs: Vec::new(),
         result: None,
         arguments: vec![Expression {
             kind: ExpressionKind::SelfValue,
@@ -625,9 +632,28 @@ fn foreign_function(library: &str, function: ForeignFunction) -> Function {
     let arguments = function
         .parameters
         .iter()
+        .filter(|(_, ty)| !ty.out)
         .map(|(name, _)| Expression {
             kind: ExpressionKind::Name(name.name.clone()),
             span: name.span,
+        })
+        .collect();
+    // Where each `out` parameter comes, and the field it is given in.
+    let given = function
+        .result
+        .as_ref()
+        .and_then(|result| result.structure.as_ref());
+    let outs = function
+        .parameters
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, ty))| ty.out)
+        .filter_map(|(position, (name, _))| {
+            let field = given?
+                .fields
+                .iter()
+                .position(|(field, _)| field.name == name.name)?;
+            Some((position, field))
         })
         .collect();
     let call = ForeignCall {
@@ -639,8 +665,10 @@ fn foreign_function(library: &str, function: ForeignFunction) -> Function {
         parameters: function
             .parameters
             .iter()
+            .filter(|(_, ty)| !ty.out)
             .map(|(_, ty)| ty.clone())
             .collect(),
+        outs,
         result: function.result.clone(),
         arguments,
         closes: false,
@@ -657,6 +685,7 @@ fn foreign_function(library: &str, function: ForeignFunction) -> Function {
         parameters: function
             .parameters
             .iter()
+            .filter(|(_, ty)| !ty.out)
             .map(|(name, ty)| Parameter::Named {
                 name: name.clone(),
                 type_expression: foreign_type_expression(ty),
@@ -2743,6 +2772,9 @@ impl Renamer {
                 self.bind(&name);
             }
             PatternKind::Failure(inner) => self.pattern(inner),
+            PatternKind::AnyOf(patterns) => {
+                patterns.iter_mut().for_each(|item| self.pattern(item));
+            }
             PatternKind::List {
                 before,
                 rest,

@@ -38,7 +38,7 @@ use crate::graph::{
     conflict, released_by_branch,
 };
 use crate::source::Span;
-use crate::stable::HashMap;
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use inkwell::IntPredicate;
 use inkwell::module::Linkage;
@@ -195,7 +195,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         }
         self.state().tail = false;
         let profile = self.split_profiles.get(&span).copied();
-        let value = self.emit_parallel(statements, &plan, count, used, &barriers, profile)?;
+        let value = self.emit_parallel(statements, &plan, count, used, &barriers, profile, tail)?;
         Ok(Some(value))
     }
 
@@ -382,6 +382,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         found
     }
 
+    /// `tail`: nothing of the function runs after the block.
+    #[allow(clippy::too_many_arguments)]
     fn emit_parallel(
         &mut self,
         statements: &[&Statement],
@@ -390,6 +392,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         used: bool,
         barriers: &[(usize, usize)],
         profile: Option<PointerValue<'ctx>>,
+        tail: bool,
     ) -> Result<Value<'ctx>> {
         // The names each statement reads, and which come from around the
         // block.
@@ -437,6 +440,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             edges.push((*earlier, *later, false));
             edge_reasons.push(Vec::new());
         }
+
+        // The statements that take a value out of the frame, to hand it on
+        // or add to it in place.
+        let taken = self.taken(
+            &statements[..count],
+            &reads,
+            &bound_by,
+            tail,
+            &mut edges,
+            &mut edge_reasons,
+        );
 
         let block_owner = self.enclosing_name().unwrap_or_else(|| "block".to_string());
         let block_name = self.fresh_inside("block");
@@ -526,12 +540,19 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     drops,
                 });
                 this.push_scope();
+                let mut held = Vec::new();
                 for (name, slot, ty) in &inputs {
                     let value = this.load_frame_slot(frame, *slot, ty)?;
-                    this.bind(name, value, ty.clone(), false);
+                    let takes = taken.contains(&(index, name.clone())) && can_be_taken(ty);
+                    if takes {
+                        let slot = this.frame_slot(frame, *slot)?;
+                        this.builder.build_store(slot, this.null())?;
+                        held.push((name.clone(), slot));
+                    }
+                    this.bind(name, value, ty.clone(), takes);
                 }
                 this.narrow_names(&narrowed)?;
-                this.probe(statement_span(statement).start)?;
+                this.probe_statement(statement)?;
                 let made = match statement {
                     _ if dead => None,
                     Statement::Binding { .. } => {
@@ -568,6 +589,16 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     }
                     _ => None,
                 };
+                // What the statement did not hand on goes back.
+                for (name, slot) in held {
+                    let scope = this.state().scopes.last_mut().expect("the node's scope");
+                    let local = scope.iter_mut().find(|local| local.name == name);
+                    if let Some(local) = local.filter(|local| local.owned) {
+                        local.owned = false;
+                        let value = local.value;
+                        this.builder.build_store(slot, value)?;
+                    }
+                }
                 this.pop_scope()?;
                 let zero = this.context.i32_type().const_zero();
                 this.builder.build_return(Some(&zero))?;
@@ -702,10 +733,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         // The frame, in this function's stack frame.
         let frame_array = pointer.array_type(frame_length);
         let frame = self.entry_alloca_llvm(frame_array.into())?;
-        for (index, (_, value, ty)) in captures.iter().enumerate() {
+        let mut lent = Vec::new();
+        for (index, (name, value, ty)) in captures.iter().enumerate() {
             let slot = self.entry_alloca(ty)?;
             self.builder.build_store(slot, *value)?;
             self.set_frame_slot(frame, index as u32, slot)?;
+            if can_be_taken(ty) && taken.iter().any(|(_, other)| other == name) {
+                lent.push((name, slot, ty));
+            }
         }
         let mut binding_slots = Vec::new();
         for (index, ty) in binding_types.iter().enumerate() {
@@ -735,6 +770,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let winner = self
             .call_runtime_value("destrier_run_block", &[info.into(), frame.into()])?
             .into_int_value();
+
+        // What is left of the values statements could take: nothing when one
+        // did.
+        for (name, slot, ty) in lent {
+            self.consume_local(name);
+            let value = self.builder.build_load(self.llvm_type(ty), slot, "")?;
+            self.bind(name, value, ty.clone(), true);
+        }
 
         // The bindings move into the block's scope.
         for (index, statement) in statements[..count].iter().enumerate() {
@@ -824,6 +867,107 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ty: CType::Unit,
             },
         })
+    }
+
+    /// The statements that read a binding for the last time on some path
+    /// (see reuse.rs), and that binding, when its value can leave the frame
+    /// then: the function or the frame holds it, and no statement reading it
+    /// can run at the same time. For that, new edges make a statement with no
+    /// work of its own wait for the others, and the statements after an `if`
+    /// that returns the value wait for it.
+    fn taken(
+        &self,
+        statements: &[&Statement],
+        reads: &[Vec<String>],
+        bound_by: &HashMap<String, usize>,
+        tail: bool,
+        edges: &mut Vec<(usize, usize, bool)>,
+        reasons: &mut Vec<Vec<Reason>>,
+    ) -> HashSet<(usize, String)> {
+        let count = statements.len();
+        let mut taken = HashSet::default();
+        let works: Vec<bool> = statements
+            .iter()
+            .map(|statement| self.does_work(statement))
+            .collect();
+        for (index, statement) in statements.iter().enumerate() {
+            let expression = match statement {
+                Statement::Binding { value, .. } => value,
+                Statement::Expression(expression) => expression,
+                Statement::Function(_) => continue,
+            };
+            let mut names: Vec<String> = Vec::new();
+            visit(expression, &mut |expression| {
+                let name = super::reuse::binding(expression)
+                    .or_else(|| super::reuse::binding_field(expression).map(|(name, _)| name));
+                if let Some(name) = name
+                    && self.last_uses.contains(expression)
+                    && !names.iter().any(|other| other == name)
+                {
+                    names.push(name.to_string());
+                }
+            });
+            for name in names {
+                // Named in the statement itself: not the block's binding.
+                if !reads[index].contains(&name) {
+                    continue;
+                }
+                let binder = bound_by.get(&name).copied();
+                let held = match binder {
+                    Some(binder) => binder < index,
+                    // The function's reference is the frame's only when the
+                    // function needs it no more once the block is done.
+                    None => {
+                        tail && self
+                            .lookup(&name)
+                            .is_some_and(|local| local.owned && can_be_taken(&local.ty))
+                    }
+                };
+                if !held {
+                    continue;
+                }
+                let before = waits(edges, reasons, count);
+                let mut added = Vec::new();
+                let readers = (0..count).filter(|other| *other != index);
+                let ordered = readers
+                    .filter(|other| reads[*other].contains(&name))
+                    .all(|other| {
+                        let (first, second) = (index.min(other), index.max(other));
+                        if !before[second][first] {
+                            added.push((first, second, false));
+                        }
+                        // A value read for the last time before another
+                        // statement reads it is on its way out of the
+                        // function: what follows can wait to know.
+                        before[second][first] || !works[first] || !works[second] || other > index
+                    });
+                if !ordered {
+                    continue;
+                }
+                let (old_edges, old_reasons) = (edges.len(), reasons.len());
+                reasons.extend(added.iter().map(|_| Vec::new()));
+                edges.extend(added);
+                // Work that could run at the same time still can.
+                let after = waits(edges, reasons, count);
+                let slower = (0..count).any(|second| {
+                    (0..second).any(|first| {
+                        let leaving = second > index && (first == index || before[index][first]);
+                        works[first]
+                            && works[second]
+                            && after[second][first]
+                            && !before[second][first]
+                            && !leaving
+                    })
+                });
+                if slower {
+                    edges.truncate(old_edges);
+                    reasons.truncate(old_reasons);
+                } else {
+                    taken.insert((index, name));
+                }
+            }
+        }
+        taken
     }
 
     /// The edges node `index` may release once it has chosen a branch, by
@@ -1474,4 +1618,36 @@ fn reads_together(statement: &Statement) -> bool {
         }
     });
     found
+}
+
+/// Whether a value of this type is one reference that a statement can take
+/// out of the frame, leaving null.
+fn can_be_taken(ty: &CType) -> bool {
+    matches!(
+        ty,
+        CType::List(_) | CType::Map(..) | CType::Set(_) | CType::Class(_)
+    )
+}
+
+/// `waits[later][earlier]`: whether a statement always starts after another
+/// one is done, directly or not. Edges for what the statements act on do not
+/// count: they may be released while the block runs.
+fn waits(edges: &[(usize, usize, bool)], reasons: &[Vec<Reason>], count: usize) -> Vec<Vec<bool>> {
+    let mut waits = vec![vec![false; count]; count];
+    for later in 0..count {
+        for (index, (from, to, droppable)) in edges.iter().enumerate() {
+            let stays = !droppable
+                || (reasons[index].iter())
+                    .any(|reason| matches!(reason, Reason::Data(_) | Reason::Guard));
+            if *to != later || *from >= later || !stays {
+                continue;
+            }
+            waits[later][*from] = true;
+            let further = waits[*from].clone();
+            for (reached, through) in waits[later].iter_mut().zip(further) {
+                *reached |= through;
+            }
+        }
+    }
+    waits
 }

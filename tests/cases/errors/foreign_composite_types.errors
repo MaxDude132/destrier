@@ -23,8 +23,8 @@ error: a list of `String` can't go to C
  --> errors/foreign_composite_types.dst:5:27
   |
 5 |     fun copy(values: List<String>, count: Size)
-  |                           ^^^^^^ not a number
-  = help: a list's elements are numbers: `List<Int32>`, `List<Float>`...
+  |                           ^^^^^^ not a number or a Pointer
+  = help: a list's elements are numbers or pointers: `List<Int32>`, `List<Float>`, `List<Pointer>`...
 
 error: a C function can't give a list
  --> errors/foreign_composite_types.dst:6:30

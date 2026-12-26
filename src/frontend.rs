@@ -404,6 +404,7 @@ fn build_from(
     head.offline = offline.filter(|_| reload.is_none());
     driver::timed("page: loaded and checked", started);
     lift::lift(&mut program, &mut checked);
+    crate::early::read_early(&mut program, &mut checked);
     let name = stem(Path::new(path));
     let shown = |error: BuildError| match error {
         BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),
