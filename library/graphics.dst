@@ -921,12 +921,24 @@ enum Gesture {
 
 // A scene's drawings sending other messages: each `on_click` message
 // passed through `change` (as when a part of a program draws with its own
-// messages, or a widget wraps a scene).
-fun map_drawings<M, N>(items: List<Drawing<M>>, change: (M) -> N) -> List<Drawing<N>> {
+// messages, or a widget wraps a scene). With `paint`, each color too.
+fun map_drawings<M, N>(
+    items: List<Drawing<M>>,
+    change: (M) -> N,
+    paint: (Color) -> Color = as_given,
+) -> List<Drawing<N>> {
     fun one(item: Drawing<M>) -> Drawing<N> {
-        mapped_drawing(item, change)
+        mapped_drawing(item, change, paint)
     }
     items.map(one)
+}
+
+private fun as_given(color: Color) -> Color {
+    color
+}
+
+private fun painted_stroke(stroke: Stroke, paint: (Color) -> Color) -> Stroke {
+    stroke.with(color = paint(stroke.color))
 }
 
 // The `on_click` messages of the topmost drawing at `point` (none or one),
@@ -945,40 +957,56 @@ private fun mapped_clicks<M, N>(clicked: List<Click<M>>, change: (M) -> N) -> Li
     clicked.map(one)
 }
 
-private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<N> {
+private fun mapped_drawing<M, N>(
+    item: Drawing<M>,
+    change: (M) -> N,
+    paint: (Color) -> Color,
+) -> Drawing<N> {
     match item {
-        Drawing.Group { place, items } => Drawing.Group(place, map_drawings(items, change))
-        Drawing.Shadowed { shadow, items } => Drawing.Shadowed(shadow, map_drawings(items, change))
+        Drawing.Group { place, items } => Drawing.Group(place, map_drawings(items, change, paint))
+        Drawing.Shadowed { shadow, items } => Drawing.Shadowed(
+            shadow.with(color = paint(shadow.color)),
+            map_drawings(items, change, paint),
+        )
         Drawing.Scroll { id, area, content, offset, items } => Drawing.Scroll(
             id,
             area,
             content,
             offset,
-            map_drawings(items, change),
+            map_drawings(items, change, paint),
         )
         Drawing.Polygon { points, fill, stroke, clicked } => Drawing.Polygon(
             points,
-            fill,
-            stroke,
+            paint(fill),
+            painted_stroke(stroke, paint),
             mapped_clicks(clicked, change),
         )
         Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
             moved = mapped_clicks(clicked, change)
-            Drawing.Rectangle(x, y, width, height, corner_radius, fill, stroke, moved)
+            Drawing.Rectangle(
+                x,
+                y,
+                width,
+                height,
+                corner_radius,
+                paint(fill),
+                painted_stroke(stroke, paint),
+                moved,
+            )
         }
         Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } => Drawing.Ellipse(
             x,
             y,
             radius_x,
             radius_y,
-            fill,
-            stroke,
+            paint(fill),
+            painted_stroke(stroke, paint),
             mapped_clicks(clicked, change),
         )
         Drawing.Line { points, width, color, closed, dash } => Drawing.Line(
             points,
             width,
-            color,
+            paint(color),
             closed,
             dash,
         )
@@ -997,6 +1025,9 @@ private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<
             swap,
         } => {
             moved = mapped_clicks(clicked, change)
+            fun swapped(each: ColorSwap) -> ColorSwap {
+                ColorSwap(paint(each.from), paint(each.to))
+            }
             Drawing.Sprite(
                 image,
                 x,
@@ -1004,12 +1035,12 @@ private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<
                 width,
                 height,
                 part,
-                tint,
+                paint(tint),
                 moved,
                 smooth,
                 flip_x,
                 flip_y,
-                swap,
+                swap.map(swapped),
             )
         }
         Drawing.Text { text, x, y, style, width, color, clicked } => Drawing.Text(
@@ -1018,31 +1049,38 @@ private fun mapped_drawing<M, N>(item: Drawing<M>, change: (M) -> N) -> Drawing<
             y,
             style,
             width,
-            color,
+            paint(color),
             mapped_clicks(clicked, change),
         )
         Drawing.View { camera, light, solids, area, fog, tone, exposure } => {
             fun solid(each: Solid<M>) -> Solid<N> {
-                mapped_solid(each, change)
+                mapped_solid(each, change, paint)
             }
-            Drawing.View(camera, light, solids.map(solid), area, fog, tone, exposure)
+            ground = light.ground? { paint(light.ground) } else { none }
+            lit = light.with(color = paint(light.color), ground = ground)
+            faded = fog? { fog.with(color = paint(fog.color)) } else { none }
+            Drawing.View(camera, lit, solids.map(solid), area, faded, tone, exposure)
         }
         Drawing.Clip { area, items, corner_radius } => Drawing.Clip(
             area,
-            map_drawings(items, change),
+            map_drawings(items, change, paint),
             corner_radius,
         )
         Drawing.Gradient { x, y, width, height, corner_radius, angle, colors, shape } => {
-            Drawing.Gradient(x, y, width, height, corner_radius, angle, colors, shape)
+            Drawing.Gradient(x, y, width, height, corner_radius, angle, colors.map(paint), shape)
         }
     }
 }
 
-private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
+private fun mapped_solid<M, N>(
+    item: Solid<M>,
+    change: (M) -> N,
+    paint: (Color) -> Color,
+) -> Solid<N> {
     match item {
         Solid.Group3 { pose, solids } => {
             fun solid(each: Solid<M>) -> Solid<N> {
-                mapped_solid(each, change)
+                mapped_solid(each, change, paint)
             }
             Solid.Group3(pose, solids.map(solid))
         }
@@ -1060,7 +1098,7 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
             width,
             height,
             depth,
-            color,
+            paint(color),
             material,
             mapped_clicks(clicked, change),
             corner_radius,
@@ -1068,15 +1106,15 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
         Solid.Shaped { pose, shape, color, material, clicked } => Solid.Shaped(
             pose,
             shape,
-            color,
+            paint(color),
             material,
             mapped_clicks(clicked, change),
         )
         Solid.Instances { solids, poses, colors } => {
             fun solid(each: Solid<M>) -> Solid<N> {
-                mapped_solid(each, change)
+                mapped_solid(each, change, paint)
             }
-            Solid.Instances(solids.map(solid), poses, colors)
+            Solid.Instances(solids.map(solid), poses, colors.map(paint))
         }
         Solid.Image { at, image, width, height, turn, color, smooth, glow, clicked } => Solid.Image(
             at,
@@ -1084,14 +1122,14 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
             width,
             height,
             turn,
-            color,
+            paint(color),
             smooth,
             glow,
             mapped_clicks(clicked, change),
         )
         Solid.Line { points, color, width, closed, glow } => Solid.Line(
             points,
-            color,
+            paint(color),
             width,
             closed,
             glow,
@@ -1099,7 +1137,7 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
         Solid.Sphere { pose, radius, color, material, clicked, sides } => Solid.Sphere(
             pose,
             radius,
-            color,
+            paint(color),
             material,
             mapped_clicks(clicked, change),
             sides,
@@ -1108,7 +1146,7 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
             pose,
             width,
             depth,
-            color,
+            paint(color),
             material,
             mapped_clicks(clicked, change),
         )
@@ -1126,7 +1164,7 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
             pose,
             points,
             triangles,
-            color,
+            paint(color),
             material,
             mapped_clicks(clicked, change),
             smooth,
@@ -1136,7 +1174,7 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
         Solid.Model { pose, file, color, clicked, motion } => Solid.Model(
             pose,
             file,
-            color,
+            paint(color),
             mapped_clicks(clicked, change),
             motion,
         )
@@ -1144,15 +1182,15 @@ private fun mapped_solid<M, N>(item: Solid<M>, change: (M) -> N) -> Solid<N> {
             at,
             text,
             style,
-            color,
+            paint(color),
             mapped_clicks(clicked, change),
         )
-        Solid.Sun { direction, color, intensity } => Solid.Sun(direction, color, intensity)
-        Solid.Lamp { at, color, intensity, range } => Solid.Lamp(at, color, intensity, range)
+        Solid.Sun { direction, color, intensity } => Solid.Sun(direction, paint(color), intensity)
+        Solid.Lamp { at, color, intensity, range } => Solid.Lamp(at, paint(color), intensity, range)
         Solid.Spot { at, direction, color, intensity, range, angle, softness } => Solid.Spot(
             at,
             direction,
-            color,
+            paint(color),
             intensity,
             range,
             angle,
@@ -2184,16 +2222,7 @@ fun pointer_lines(pointer: Pointer) -> List<String> {
     }
     at = pointer.at
     moved = pointer.moved
-    lines = [
-        change,
-        "{at.x}",
-        "{at.y}",
-        "{button}",
-        "{pointer.id}",
-        kind,
-        "{moved.x}",
-        "{moved.y}",
-    ]
+    lines = [change, "{at.x}", "{at.y}", "{button}", "{pointer.id}", kind, "{moved.x}", "{moved.y}"]
     // (Where a page's script puts the size of a fitted drawing.)
     size = pointer.size
     if size.width > 0.0 { lines + ["", "{size.width}", "{size.height}"] } else { lines }
@@ -2209,6 +2238,15 @@ class DrawingEvents<M> {
     on_pointer_up: ((Point) -> M)? = none
     on_pointer_move: ((Point) -> M)? = none
     on_pointer: ((Pointer) -> M)? = none
+    on_wheel: ((Point) -> M)? = none
+    on_wheel_at: ((Point, Point) -> M)? = none
+
+    // Whether the wheel over the drawing is its own (it scrolls nothing).
+    fun wheels() -> Bool {
+        plain = self.on_wheel? { true } else { false }
+        placed = self.on_wheel_at? { true } else { false }
+        plain || placed
+    }
 
     fun frames() -> Bool {
         self.on_frame? { true } else { false }
@@ -2221,8 +2259,8 @@ class DrawingEvents<M> {
     }
 
     // The messages of an event's lines: "frame seconds", "key_down name",
-    // "key_up name", or a pointer's (see `pointer_of`), in a drawing of
-    // this size.
+    // "key_up name", "wheel dx dy x y", or a pointer's (see `pointer_of`),
+    // in a drawing of this size.
     fun heard(lines: List<String>, size: Size) -> List<M> {
         given = lines.get(1) ?? ""
         fun at(make: ((Point) -> M)?) -> List<M> {
@@ -2246,6 +2284,16 @@ class DrawingEvents<M> {
             "pointer_down" => at(self.on_pointer_down) + whole
             "pointer_up" => at(self.on_pointer_up) + whole
             "pointer_move" => at(self.on_pointer_move) + whole
+            "wheel" => {
+                turned = Point(number(lines, 1), number(lines, 2))
+                match self.on_wheel_at {
+                    none => match self.on_wheel {
+                        none => []
+                        make => [make(turned)]
+                    }
+                    make => [make(Point(number(lines, 3), number(lines, 4)), turned)]
+                }
+            }
             _ => []
         }
     }
@@ -5050,7 +5098,7 @@ private fun windows_list<M>(windows: List<Window<M>>, first: Int) -> Encoded {
         fun more(item: Drawing<M>, images: Int, picks: Int) -> Encoded {
             drawing_list(item, identity_affine(), first + done.images.length() + images)
         }
-        cleared = plain([1.0] + color_numbers(window.scene.background))
+        cleared = plain([1.0] + color_numbers(window.scene.background, []))
         own = all_encoded(cleared, window.scene.items, more)
         head = [102.0] +
             text(window.id) +
@@ -5737,8 +5785,23 @@ private fun flag(value: Bool) -> Float {
     if value { 1.0 } else { 0.0 }
 }
 
-private fun color_numbers(color: Color) -> List<Float> {
-    [color.red, color.green, color.blue, color.alpha]
+private fun color_numbers(color: Color, theme: List<Color>) -> List<Float> {
+    shown = themed(color, theme)
+    [shown.red, shown.green, shown.blue, shown.alpha]
+}
+
+// `color`, or the one of `theme` it stands for: a color of `ui`'s `theme()`
+// has an alpha below 0, and its place among the theme's colors as its red.
+// (A page gives them as it draws; in a window, `ui` has put its colors in
+// the scene, and `theme` is empty.)
+private fun themed(color: Color, theme: List<Color>) -> Color {
+    if color.alpha >= 0.0 {
+        return color
+    }
+    match color.red.round().to_int() {
+        Failure(_) => color
+        place => theme.get(place) ?? color
+    }
 }
 
 // What a 2D shape starts with, `kind`, its transform, its colors and the
@@ -5749,8 +5812,10 @@ private fun shape_numbers(
     fill: Color,
     stroke: Stroke,
     own: List<Float>,
+    theme: List<Color>,
 ) -> List<Float> {
-    line = stroke.color
+    inside = themed(fill, theme)
+    line = themed(stroke.color, theme)
     start = [
         kind,
         around.a,
@@ -5759,10 +5824,10 @@ private fun shape_numbers(
         around.d,
         around.e,
         around.f,
-        fill.red,
-        fill.green,
-        fill.blue,
-        fill.alpha,
+        inside.red,
+        inside.green,
+        inside.blue,
+        inside.alpha,
         line.red,
         line.green,
         line.blue,
@@ -5784,16 +5849,18 @@ private fun shadowed_list<M>(
     item: Drawing<M>,
     around: Affine,
     first: Int,
+    theme: List<Color>,
 ) -> Encoded {
     match item {
         Drawing.Group { place, items } => drawing_list(
             Drawing.Shadowed(shadow, items),
             around.times(placed(place)),
             first,
+            theme,
         )
-        _ => plain([19.0] + color_numbers(shadow.color) + [shadow.x, shadow.y, shadow.blur]).then(
-            drawing_list(item, around, first),
-        )
+        _ => plain(
+            [19.0] + color_numbers(shadow.color, theme) + [shadow.x, shadow.y, shadow.blur],
+        ).then(drawing_list(item, around, first, theme))
     }
 }
 
@@ -5805,21 +5872,27 @@ private fun point_numbers(points: List<Point>) -> List<Float> {
     points.fold(none_yet, add)
 }
 
-private fun encode<M>(scene: Scene<M>, size: Size) -> Encoded {
+// `theme`: the colors that `ui`'s `theme()` stands for (see `themed`).
+private fun encode<M>(scene: Scene<M>, size: Size, theme: List<Color> = []) -> Encoded {
     fun one(item: Drawing<M>, images: Int, picks: Int) -> Encoded {
-        drawing_list(item, identity_affine(), images)
+        drawing_list(item, identity_affine(), images, theme)
     }
-    all_encoded(plain([1.0] + color_numbers(scene.background)), scene.items, one)
+    all_encoded(plain([1.0] + color_numbers(scene.background, theme)), scene.items, one)
 }
 
 // An item's numbers and images, the first of its images being the frame's
 // image number `first`.
-private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Encoded {
+private fun drawing_list<M>(
+    item: Drawing<M>,
+    around: Affine,
+    first: Int,
+    theme: List<Color> = [],
+) -> Encoded {
     match item {
         Drawing.Group { place, items } => {
             inner = around.times(placed(place))
             fun one(each: Drawing<M>, images: Int, picks: Int) -> Encoded {
-                drawing_list(each, inner, first + images)
+                drawing_list(each, inner, first + images, theme)
             }
             none_yet: List<Float> = []
             all_encoded(plain(none_yet), items, one)
@@ -5827,11 +5900,11 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
         // A clip, its items moved by the offset.
         Drawing.Scroll { id, area, content, offset, items } => {
             moved = Drawing.Group(Place(area.x - offset.x, area.y - offset.y), items)
-            drawing_list(Drawing.Clip(area, [moved], 0.0), around, first)
+            drawing_list(Drawing.Clip(area, [moved], 0.0), around, first, theme)
         }
         Drawing.Shadowed { shadow, items } => {
             fun one(each: Drawing<M>, images: Int, picks: Int) -> Encoded {
-                shadowed_list(shadow, each, around, first + images)
+                shadowed_list(shadow, each, around, first + images, theme)
             }
             none_yet: List<Float> = []
             all_encoded(plain(none_yet), items, one)
@@ -5839,19 +5912,19 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
         Drawing.Polygon { points, fill, stroke, clicked } => {
             count = points.length().to_float()
             along = point_numbers(points) + dash_numbers(stroke.dash)
-            plain(shape_numbers(10.0, around, fill, stroke, [count] + along))
+            plain(shape_numbers(10.0, around, fill, stroke, [count] + along, theme))
         }
         Drawing.Rectangle { x, y, width, height, corner_radius, fill, stroke, clicked } => {
             box = [x, y, width, height, corner_radius, stroke.dash.length().to_float()]
-            plain(shape_numbers(11.0, around, fill, stroke, box + stroke.dash))
+            plain(shape_numbers(11.0, around, fill, stroke, box + stroke.dash, theme))
         }
         Drawing.Ellipse { x, y, radius_x, radius_y, fill, stroke, clicked } => {
             shape = [x, y, radius_x, radius_y, stroke.dash.length().to_float()]
-            plain(shape_numbers(12.0, around, fill, stroke, shape + stroke.dash))
+            plain(shape_numbers(12.0, around, fill, stroke, shape + stroke.dash, theme))
         }
         Drawing.Clip { area, items, corner_radius } => {
             fun one(each: Drawing<M>, images: Int, picks: Int) -> Encoded {
-                drawing_list(each, around, first + images)
+                drawing_list(each, around, first + images, theme)
             }
             opened = plain(
                 [16.0] +
@@ -5863,7 +5936,13 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
         Drawing.Line { points, width, color, closed, dash } => {
             closing = if closed { 1.0 } else { 0.0 }
             shape = [width, closing, points.length().to_float()] + point_numbers(points)
-            plain([14.0] + around.numbers() + color_numbers(color) + shape + dash_numbers(dash))
+            plain(
+                [14.0] +
+                    around.numbers() +
+                    color_numbers(color, theme) +
+                    shape +
+                    dash_numbers(dash),
+            )
         }
         Drawing.Sprite {
             image,
@@ -5880,6 +5959,7 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             swap,
         } => {
             area = part ?? Area(0.0, 0.0, -1.0, -1.0)
+            colored = themed(tint, theme)
             start = [
                 13.0,
                 around.a,
@@ -5888,10 +5968,10 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
                 around.d,
                 around.e,
                 around.f,
-                tint.red,
-                tint.green,
-                tint.blue,
-                tint.alpha,
+                colored.red,
+                colored.green,
+                colored.blue,
+                colored.alpha,
                 first.to_float(),
                 x,
                 y,
@@ -5907,7 +5987,7 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
                 swap.length().to_float(),
             ]
             fun add(done: List<Float>, each: ColorSwap) -> List<Float> {
-                done + color_numbers(each.from) + color_numbers(each.to)
+                done + color_numbers(each.from, theme) + color_numbers(each.to, theme)
             }
             Encoded(swap.fold(start, add), [image])
         }
@@ -5916,14 +5996,14 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
             font_number = if fonts.is_empty() { -1.0 } else { first.to_float() }
             numbers = [15.0] +
                 around.numbers() +
-                color_numbers(color) +
+                color_numbers(color, theme) +
                 [font_number, style.size, width ?? -1.0]
             looks = [style.slant, style.spacing, flag(style.crisp), x, y]
             Encoded(numbers + style_numbers(style) + looks + text_numbers(text), fonts)
         }
         Drawing.Gradient { x, y, width, height, corner_radius, angle, colors, shape } => {
             fun add(done: List<Float>, color: Color) -> List<Float> {
-                done + color_numbers(color)
+                done + color_numbers(color, theme)
             }
             spread = [if shape.radial { 1.0 } else { 0.0 }, shape.center_x, shape.center_y]
             box = [x, y, width, height, corner_radius, angle]
@@ -5932,9 +6012,11 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
         }
         Drawing.View { camera, light, solids, area, fog, tone, exposure } => {
             ambient = light.ambient
-            ground = light.ground ?? light.color
+            shining = themed(light.color, theme)
+            ground = themed(light.ground ?? light.color, theme)
             fog_numbers = fog? {
-                [fog.color.red, fog.color.green, fog.color.blue, fog.near, fog.far.maximum(0.001)]
+                far = themed(fog.color, theme)
+                [far.red, far.green, far.blue, fog.near, fog.far.maximum(0.001)]
             } else {
                 [0.0, 0.0, 0.0, 0.0, 0.0]
             }
@@ -5956,9 +6038,9 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
                 camera.field_of_view,
                 camera.near,
                 camera.far,
-                ambient * light.color.red,
-                ambient * light.color.green,
-                ambient * light.color.blue,
+                ambient * shining.red,
+                ambient * shining.green,
+                ambient * shining.blue,
                 ambient * ground.red,
                 ambient * ground.green,
                 ambient * ground.blue,
@@ -5970,13 +6052,13 @@ private fun drawing_list<M>(item: Drawing<M>, around: Affine, first: Int) -> Enc
                 light.direction.x,
                 light.direction.y,
                 light.direction.z,
-                light.color.red,
-                light.color.green,
-                light.color.blue,
+                shining.red,
+                shining.green,
+                shining.blue,
                 light.intensity,
             ]
             fun one(solid: Solid<M>, images: Int, picks: Int) -> Encoded {
-                solid_list(solid, first + images, picks)
+                solid_list(solid, first + images, picks, theme)
             }
             // "5 left top width height": the part of the surface it fills.
             within = area? { [5.0] + placed_area(around, area) } else { [] }
@@ -6078,7 +6160,9 @@ private fun solid_numbers<M>(
     pick: Int,
     clicked: List<Click<M>>,
     own: List<Float>,
+    theme: List<Color>,
 ) -> Encoded {
+    shown = themed(color, theme)
     physical = material.metalness > 0.0 || (material.roughness? { true } else { false })
     // (GRAPHICS_EMISSIVE and the others in runtime/graphics.c.)
     flags = (if material.emissive { 1.0 } else { 0.0 }) +
@@ -6109,10 +6193,10 @@ private fun solid_numbers<M>(
         turned.y,
         turned.z,
         pose.scale,
-        color.red,
-        color.green,
-        color.blue,
-        color.alpha,
+        shown.red,
+        shown.green,
+        shown.blue,
+        shown.alpha,
         first_part,
         second_part,
         flags,
@@ -6138,17 +6222,17 @@ private fun side_number(sides: Int?) -> Float {
 
 // A solid's numbers and images; its first image is the frame's image
 // `first`, and its first solid taking clicks is pick number `pick`.
-private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
+private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int, theme: List<Color>) -> Encoded {
     match solid {
         Solid.Group3 { pose, solids } => {
             fun one(each: Solid<M>, images: Int, picks: Int) -> Encoded {
-                solid_list(each, first + images, pick + picks)
+                solid_list(each, first + images, pick + picks, theme)
             }
             all_encoded(plain([32.0] + posed(pose)), solids, one).then(plain([33.0]))
         }
         Solid.Instances { solids, poses, colors } => {
             fun one(each: Solid<M>, images: Int, picks: Int) -> Encoded {
-                solid_list(each, first + images, pick + picks)
+                solid_list(each, first + images, pick + picks, theme)
             }
             none_yet: List<Float> = []
             inner = all_encoded(plain(none_yet), solids, one)
@@ -6156,7 +6240,11 @@ private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
             white = Color(1.0, 1.0, 1.0)
             fun place(done: List<Float>, index: Int) -> List<Float> {
                 at = posed(poses.get(index) ?? Pose())
-                more = if colored { at + color_numbers(colors.get(index) ?? white) } else { at }
+                more = if colored {
+                    at + color_numbers(colors.get(index) ?? white, theme)
+                } else {
+                    at
+                }
                 done + more
             }
             places = (0..poses.length()).fold(none_yet, place)
@@ -6177,7 +6265,7 @@ private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
                 sides: Int? = none,
             ) -> Encoded {
                 numbers = [shape_kind, one, two, three, side_number(sides)]
-                solid_numbers(26.0, pose, color, material, first, pick, clicked, numbers)
+                solid_numbers(26.0, pose, color, material, first, pick, clicked, numbers, theme)
             }
             match shape {
                 Shape.Cylinder { top_radius, bottom_radius, height, sides } => shaped(
@@ -6199,20 +6287,20 @@ private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
                     round = if closed { 1.0 } else { 0.0 }
                     along = [radius, round, side_number(sides), points.length().to_float()] +
                         vectors(points)
-                    solid_numbers(27.0, pose, color, material, first, pick, clicked, along)
+                    solid_numbers(27.0, pose, color, material, first, pick, clicked, along, theme)
                 }
             }
         }
         Solid.Box { pose, width, height, depth, color, material, clicked, corner_radius } => {
             own = [width, height, depth, corner_radius]
-            solid_numbers(20.0, pose, color, material, first, pick, clicked, own)
+            solid_numbers(20.0, pose, color, material, first, pick, clicked, own, theme)
         }
         Solid.Sphere { pose, radius, color, material, clicked, sides } => {
             own = [radius, side_number(sides)]
-            solid_numbers(21.0, pose, color, material, first, pick, clicked, own)
+            solid_numbers(21.0, pose, color, material, first, pick, clicked, own, theme)
         }
         Solid.Plane { pose, width, depth, color, material, clicked } => {
-            solid_numbers(22.0, pose, color, material, first, pick, clicked, [width, depth])
+            solid_numbers(22.0, pose, color, material, first, pick, clicked, [width, depth], theme)
         }
         Solid.Mesh {
             pose,
@@ -6234,10 +6322,10 @@ private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
             turned = [normals.length().to_float()] + vectors(normals)
             placed = [places.length().to_float()] + point_numbers(places)
             own = start + indices + turned + placed
-            solid_numbers(23.0, pose, color, material, first, pick, clicked, own)
+            solid_numbers(23.0, pose, color, material, first, pick, clicked, own, theme)
         }
         Solid.Model { pose, file, color, clicked, motion } => {
-            head = [24.0] + posed(pose) + color_numbers(color) + [first.to_float()]
+            head = [24.0] + posed(pose) + color_numbers(color, theme) + [first.to_float()]
             name = text_numbers(motion.animation)
             moment = [motion.seconds ?? -1.0, if motion.loops { 1.0 } else { 0.0 }]
             Encoded(head, [file]).then(picked_list(pick, clicked)).then(plain(moment + name))
@@ -6248,28 +6336,33 @@ private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
             crisp = if style.crisp { 1.0 } else { 0.0 }
             numbers = [25.0] +
                 [at.x, at.y, at.z] +
-                color_numbers(color) +
+                color_numbers(color, theme) +
                 [font_number, style.size] +
                 style_numbers(style) +
                 [crisp]
             Encoded(numbers, fonts).then(picked_list(pick, clicked)).then(plain(text_numbers(text)))
         }
-        Solid.Sun { direction, color, intensity } => plain(
-            [
-                30.0,
-                direction.x,
-                direction.y,
-                direction.z,
-                color.red,
-                color.green,
-                color.blue,
-                intensity,
-            ],
-        )
-        Solid.Lamp { at, color, intensity, range } => {
+        Solid.Sun { direction, color: given, intensity } => {
+            color = themed(given, theme)
+            plain(
+                [
+                    30.0,
+                    direction.x,
+                    direction.y,
+                    direction.z,
+                    color.red,
+                    color.green,
+                    color.blue,
+                    intensity,
+                ],
+            )
+        }
+        Solid.Lamp { at, color: given, intensity, range } => {
+            color = themed(given, theme)
             plain([31.0, at.x, at.y, at.z, color.red, color.green, color.blue, intensity, range])
         }
-        Solid.Spot { at, direction, color, intensity, range, angle, softness } => {
+        Solid.Spot { at, direction, color: given, intensity, range, angle, softness } => {
+            color = themed(given, theme)
             // The cosines where its light ends and where it starts to fade.
             half = angle.maximum(0.1).minimum(179.0) * 3.141592653589793 / 360.0
             full = half * (1.0 - softness.maximum(0.0).minimum(1.0))
@@ -6294,7 +6387,7 @@ private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
         }
         Solid.Image { at, image, width, height, turn, color, smooth, glow, clicked } => {
             numbers = [34.0, at.x, at.y, at.z] +
-                color_numbers(color) +
+                color_numbers(color, theme) +
                 [
                     first.to_float(),
                     width,
@@ -6307,7 +6400,7 @@ private fun solid_list<M>(solid: Solid<M>, first: Int, pick: Int) -> Encoded {
         }
         Solid.Line { points, color, width, closed, glow } => {
             head = [29.0] +
-                color_numbers(color) +
+                color_numbers(color, theme) +
                 [
                     width,
                     if closed { 1.0 } else { 0.0 },
@@ -6386,8 +6479,9 @@ private fun commands_list<M>(commands: List<Command<M>>) -> List<Float> {
 //
 // The events are an `App`'s, for this drawing: `on_frame` each frame while
 // it is in sight, the keys while it has the focus (it takes it when
-// pressed) or nothing has, and the pointers over it, or pressed on it until
-// they are let go, wherever they go.
+// pressed) or nothing has, the pointers over it, or pressed on it until
+// they are let go, wherever they go, and the wheel turned over it, which then
+// does not scroll the page.
 fun canvas<M>(
     scene: Scene<M>,
     width: Float = 300.0,
@@ -6402,6 +6496,8 @@ fun canvas<M>(
     on_pointer_up: ((Point) -> M)? = none,
     on_pointer_move: ((Point) -> M)? = none,
     on_pointer: ((Pointer) -> M)? = none,
+    on_wheel: ((Point) -> M)? = none,
+    on_wheel_at: ((Point, Point) -> M)? = none,
 ) -> Html<M> {
     events = DrawingEvents(
         on_frame,
@@ -6411,6 +6507,8 @@ fun canvas<M>(
         on_pointer_up,
         on_pointer_move,
         on_pointer,
+        on_wheel,
+        on_wheel_at,
     )
     canvas_with(scene, width, height, classes, id, style, events)
 }
@@ -6428,8 +6526,8 @@ fun canvas_with<M>(
     display: String = "display:block;",
 ) -> Html<M> {
     size = Size(width, height)
-    fun paint(across: Float, down: Float) -> Painted {
-        encoded = encode(scene, size)
+    fun paint(across: Float, down: Float, colors: List<String>) -> Painted {
+        encoded = encode(scene, size, colors.map(Color.hex))
         Painted(graphics_frame(encoded.numbers, encoded.images, width, height))
     }
     fun hear(lines: List<String>, pointing: Pointing<M>) -> Pointed<M> {
@@ -6458,9 +6556,9 @@ fun fitted_canvas<M>(
 ) -> Html<M> {
     // (A width in percents alone would let a row be as narrow as the canvas.)
 
-    fun paint(across: Float, down: Float) -> Painted {
+    fun paint(across: Float, down: Float, colors: List<String>) -> Painted {
         tall = height? { height(across) } else { down }
-        encoded = encode(scene(Size(across, tall)), Size(across, tall))
+        encoded = encode(scene(Size(across, tall)), Size(across, tall), colors.map(Color.hex))
         Painted(
             graphics_frame(encoded.numbers, encoded.images, across, tall),
             height? { tall } else { 0.0 },
@@ -6501,10 +6599,15 @@ private fun canvas_element<M>(
     id: String,
     style: String,
     events: DrawingEvents<M>,
-    paint: (Float, Float) -> Painted,
+    paint: (Float, Float, List<String>) -> Painted,
     hear: (List<String>, Pointing<M>) -> Pointed<M>,
 ) -> Html<M> {
-    listens = ["pointer", if events.frames() { "frame" }, if events.keys() { "keys" }].join(" ")
+    listens = [
+        "pointer",
+        if events.frames() { "frame" },
+        if events.keys() { "keys" },
+        if events.wheels() { "wheel" },
+    ].join(" ")
     own: List<Attribute<M>> = [
         Attribute.Property("style", if style == "" { sizing } else { sizing + ";" + style }),
         if classes != "" { Attribute.Property("class", classes) },

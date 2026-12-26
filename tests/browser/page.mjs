@@ -8,7 +8,10 @@
 // the title and the tags added to the head instead), `{"key": "Escape"}` (a
 // key pressed where the focus is), `{"shortcut": "Shift+s"}` (with Control), `{"focus": 1}` (prints what has the
 // focus instead), `{"grip": [index, "ArrowDown"]}` (a key pressed on the
-// handle of a `reorderable_list`'s item), `{"link": "link text"}`
+// handle of a `reorderable_list`'s item), `{"theme": "dark"}` (the system's
+// theme; prints the background of the first canvas instead), `{"wheel": [x, y,
+// dx, dy]}` (over the first canvas; prints whether the page kept from
+// scrolling too), `{"link": "link text"}`
 // (a click on an `a`), `{"back": true}`, `{"forward": true}`. Prints the
 // page's text (`#app`'s HTML) after the start and after each step; after a
 // link, Back or Forward, the URL first (`at /blog/hello`, or `load <url>`
@@ -186,6 +189,10 @@ class Element extends Node {
   }
   focus() {
     document.activeElement = this;
+    for (const listener of documentFocus) listener({ target: this });
+  }
+  blur() {
+    if (document.activeElement === this) document.activeElement = document.body;
   }
   // Only `.class > [name=value]`: the elements with that attribute whose
   // parent has that class; `[name]`; and `.class`.
@@ -317,10 +324,15 @@ class Element extends Node {
   }
 }
 
-// The document's own listeners: only keys are told to them (`shortcut`).
+// The document's own listeners: only keys (`shortcut`) and the focus are
+// told to them.
 const documentKeys = [];
+const documentFocus = [];
 globalThis.document = {
-  addEventListener: (name, listener) => name === "keydown" && documentKeys.push(listener),
+  addEventListener: (name, listener) => {
+    if (name === "keydown") documentKeys.push(listener);
+    if (name === "focusin") documentFocus.push(listener);
+  },
   createElement: (tag) => new Element(tag),
   querySelector: () => null,
   createElementNS: (namespace, tag) => new Element(tag, namespace),
@@ -398,7 +410,22 @@ globalThis.history = {
 globalThis.window = {
   addEventListener: (name, listener) => (windowListeners[name] ??= []).push(listener),
   scrollTo: () => (scrolled = "top"),
+  matchMedia: () => ({ addEventListener: (name, listener) => themeListeners.push(listener) }),
 };
+// The theme's variables in the page's style sheet, the dark ones when the
+// system is (`theme`), and nothing else of an element's style.
+let dark = false;
+const themeListeners = [];
+globalThis.getComputedStyle = () => ({
+  getPropertyValue(name) {
+    const css = document.body.getElementsByTagName("style").map((style) => style.textContent).join("");
+    const [light, night] = css.split("prefers-color-scheme: dark");
+    const of = (text) => new RegExp(`${name}:([^;}]*)`).exec(text ?? "")?.[1];
+    const found = (dark ? of(night) : undefined) ?? of(light) ?? "";
+    const other = /^var\((.*)\)$/.exec(found);
+    return other ? this.getPropertyValue(other[1]) : found;
+  },
+});
 // Web Audio, as far as destrier.js uses it: the pieces of sound it queues
 // are noted (how many, and the loudest sample), and shown at the end.
 const sounds = { pieces: 0, peak: 0 };
@@ -724,8 +751,9 @@ for (const step of JSON.parse(stepsText)) {
     document.body.childNodes = document.body.childNodes.filter((child) => child.className !== "ui-moved");
   } else if (step.board !== undefined) {
     // Keys pressed from the button at an index of a grid with
-    // `arrow_keys`, laid out in so many columns; then what has the focus,
-    // and how many keys were kept from scrolling the page.
+    // `arrow_keys`, laid out in so many columns ("click": that button
+    // clicked instead); then what has the focus, and how many keys were kept
+    // from scrolling the page.
     const [columns, index, ...keys] = step.board;
     const buttons = root.querySelectorAll("button");
     buttons.forEach((button, place) => {
@@ -736,12 +764,34 @@ for (const step of JSON.parse(stepsText)) {
     let kept = 0;
     buttons[index].focus();
     for (const key of keys) {
+      if (key === "click") {
+        document.activeElement.click();
+        await settle(20);
+        continue;
+      }
+      // (A browser takes the focus from what is gone.)
+      if (!document.activeElement.isConnected) document.activeElement = document.body;
       for (const listener of documentKeys) {
         listener({ target: document.activeElement, key, preventDefault() { kept += 1; } });
       }
     }
-    console.log(`focus: ${document.activeElement.textContent}; kept: ${kept}`);
+    const active = document.activeElement;
+    console.log(`focus: ${active === document.body ? "nothing" : active.textContent}; kept: ${kept}`);
     continue;
+  } else if (step.theme !== undefined) {
+    dark = step.theme === "dark";
+    for (const listener of themeListeners) listener({});
+    const clear = [...all(root, "canvas")[0].__drawing.frame.clear];
+    console.log(`background: ${clear.map((part) => part.toFixed(2)).join(" ")}`);
+    continue;
+  } else if (step.wheel !== undefined) {
+    const [clientX, clientY, deltaX, deltaY] = step.wheel;
+    const canvas = all(root, "canvas")[0];
+    let kept = false;
+    for (const listener of canvas.listeners.wheel ?? []) {
+      listener({ target: canvas, clientX, clientY, deltaX, deltaY, deltaMode: 0, preventDefault: () => (kept = true) });
+    }
+    console.log(`kept: ${kept}`);
   } else if (step.focus !== undefined) {
     // What has the focus, instead of the page: its id, else its class.
     const active = document.activeElement;

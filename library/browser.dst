@@ -90,8 +90,9 @@ enum Handler<M> {
     // drawing: where it is).
     Maybe { make: (String) -> M? }
     // A drawing's frame (graphics `canvas`): made for the page to draw
-    // when it shows the element, given the element's width and height.
-    Draw { paint: (Float, Float) -> Painted }
+    // when it shows the element, given the element's width and height, and
+    // the colors of `ui`'s theme there, in hex (none for other pages).
+    Draw { paint: (Float, Float, List<String>) -> Painted }
     // The messages of what the pointer, the keys and the time do to a
     // drawing (graphics `canvas`): the event's lines, and what the pointer
     // was doing to it.
@@ -3985,6 +3986,7 @@ private fun react_to<S, M>(running: Running<S, M>, event: String) -> Reacted<S, 
             Handler.Draw { paint } => paint(
                 (head.get(2) ?? "").to_float() ?? 0.0,
                 (head.get(3) ?? "").to_float() ?? 0.0,
+                head.skip(4),
             )
             _ => Painted(-1)
         }

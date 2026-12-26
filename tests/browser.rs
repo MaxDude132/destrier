@@ -731,6 +731,116 @@ App(0, view, update).start()
     );
 }
 
+/// The arrows go on from a button of a board turned off, or gone, since it
+/// took the focus (issue #512).
+#[test]
+fn arrow_keys_go_on_after_a_button_is_played() {
+    if !tools() {
+        return;
+    }
+    let work = work("played");
+    std::fs::write(
+        work.join("board.dst"),
+        r#"from ui import App, Step, Ui, button, grid
+
+fun update(played: List<Int>, place: Int) -> Step<List<Int>, Int> {
+    Step(if place == 8 { [8] } else { played.append(place) })
+}
+
+fun view(played: List<Int>) -> Ui<Int> {
+    // Playing the last one leaves only eight.
+    grid(columns = 3, arrow_keys = true) {
+        for place in 0..(if played.contains(8) { 8 } else { 9 }) {
+            button("b{place}", on_click = place, enabled = !played.contains(place))
+        }
+    }
+}
+
+App([4], view, update).start()
+"#,
+    )
+    .unwrap();
+    let shown = page(
+        &work,
+        "board.dst",
+        r#"[
+            {"board": [3, 3, "click"]},
+            {"board": [3, 5, "click", "ArrowUp"]},
+            {"board": [3, 1, "click", "ArrowDown"]},
+            {"board": [3, 7, "click", "Home"]},
+            {"board": [3, 8, "click", "ArrowLeft"]}
+        ]"#,
+    );
+    let told: Vec<&str> = shown
+        .iter()
+        .filter(|line| line.starts_with("focus: "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "focus: nothing; kept: 0",
+            "focus: b2; kept: 1",
+            // (Nothing is right under it: the nearest further down.)
+            "focus: b7; kept: 1",
+            "focus: b0; kept: 1",
+            "focus: b7; kept: 1",
+        ],
+        "{shown:?}"
+    );
+}
+
+/// The colors of `theme()` in a drawing's scene are those of the theme in use
+/// (issue #510), and a drawing with `on_wheel` keeps the wheel (issue #511).
+#[test]
+fn a_page_drawing_follows_the_theme_and_hears_the_wheel() {
+    if !tools() {
+        return;
+    }
+    let work = work("drawing_theme");
+    let source = |events: &str| {
+        format!(
+            r##"from ui import App, Step, Theme, Ui, column, drawing, text, theme
+from graphics import Color, Point, scene
+
+enum Msg {{
+    Turned {{ at: Point, by: Point }}
+}}
+
+fun view(said: String) -> Ui<Msg> {{
+    column {{
+        drawing(scene(background = theme().primary) {{}}, width = 100.0, height = 50.0{events})
+        text(said)
+    }}
+}}
+
+fun update(said: String, message: Msg) -> Step<String, Msg> {{
+    match message {{
+        Msg.Turned {{ at, by }} => Step("at {{at.x}} {{at.y}} by {{by.x}} {{by.y}}")
+    }}
+}}
+
+light = Theme(primary = Color.hex("#ff0000"))
+App("still", view, update, theme = light, dark_theme = Theme(primary = Color.hex("#00ff00"))).start()
+"##
+        )
+    };
+    std::fs::write(work.join("wheel.dst"), source(", on_wheel_at = Msg.Turned")).unwrap();
+    let shown = page(
+        &work,
+        "wheel.dst",
+        r#"[{"theme":"light"},{"theme":"dark"},{"wheel":[30,20,1,-50]}]"#,
+    );
+    assert_eq!(shown[1], "background: 1.00 0.00 0.00 1.00", "{shown:?}");
+    assert_eq!(shown[2], "background: 0.00 1.00 0.00 1.00", "{shown:?}");
+    assert_eq!(shown[3], "kept: true", "{shown:?}");
+    assert!(shown[4].contains("at 30.0 20.0 by 1.0 -50.0"), "{shown:?}");
+    std::fs::write(work.join("still.dst"), source("")).unwrap();
+    let shown = page(&work, "still.dst", r#"[{"wheel":[30,20,1,-50]}]"#);
+    assert_eq!(shown[1], "kept: false", "{shown:?}");
+    assert!(shown[2].contains("still"), "{shown:?}");
+}
+
 /// A content security policy without `'unsafe-inline'` lets the scripts of
 /// the server's own pages run, with no hash written in the app (issue #501).
 #[test]

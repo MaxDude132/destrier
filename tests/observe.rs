@@ -484,7 +484,8 @@ fn what_goes_wrong_is_reported() {
             "bo@",
             "10.1.2.3",
             "10.0.0.1",
-            "fe80",
+            // (Not "fe80" alone: the ids are random, in hex.)
+            "fe80:",
             "1.2.3.4",
             "127.0.0.1",
             "hidden",

@@ -9,3 +9,7 @@ a field keeps them:
 outside: key-Tab key-Down
 1
 alone: 3
+played, right: [1, 2] heard 3
+played, down, right: [0, 3, 4] heard 4
+played, end: [0, 8] heard 3
+gone, down: [1, 5] heard 3
