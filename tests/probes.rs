@@ -212,7 +212,8 @@ fn every_run_case_prints_the_same_with_probes() {
                         for mode in ["coverage", "debug"] {
                             // The debugger keeps every value to show it, so
                             // each step copies what these cases hand on: it
-                            // would take gigabytes and minutes.
+                            // would take gigabytes and minutes. The same programs with
+                            // fewer steps are `state_handed_a_little*`.
                             if mode == "debug" && name.starts_with("run/state_handed_on") {
                                 continue;
                             }
