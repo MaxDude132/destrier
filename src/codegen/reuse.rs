@@ -23,10 +23,19 @@
 //! field is emptied just before the append (`destrier_give_up_field`), and
 //! the list has one holder again. Nothing reads the empty field: the object
 //! is only dropped after that, or read for its other fields.
+//!
+//! Handing a value on counts as well: `add(state, item)` reading `state` for
+//! the last time gives the callee the caller's reference when the callee
+//! owns that parameter (borrow.rs), instead of one more. The value then has
+//! one holder in the callee too, however many functions it goes through. An
+//! argument that is a field (`add(made.lines, item)`) is given up by its
+//! object in the same way.
 
+use crate::checker::Checked;
 use crate::source::Span;
 use crate::stable::HashSet;
 use crate::syntax::*;
+use crate::types::Type;
 
 /// What code reads of a binding.
 #[derive(Clone, PartialEq, Eq)]
@@ -72,17 +81,39 @@ impl Live {
     }
 }
 
-/// The names of every method, which a field of the same name is not told
-/// from here: `made.items` reads all of `made` if `items` is a method.
-pub type Methods = HashSet<String>;
+/// The names of every method: `made.items` reads all of `made` if `items` is
+/// a method. A field with the name of some method is told from it by the
+/// class of `made`.
+pub struct Methods<'a> {
+    names: HashSet<String>,
+    checked: &'a Checked,
+}
 
-pub fn methods<'a>(functions: impl Iterator<Item = &'a Function>) -> Methods {
-    functions
+impl Methods<'_> {
+    /// Whether `object.name` may be a method.
+    fn may_be(&self, object: &Expression, name: &str) -> bool {
+        self.names.contains(name)
+            && !match self.checked.expression_types.get(&object.span) {
+                Some(&Type::Class(class)) => self.checked.types.classes[class]
+                    .fields
+                    .iter()
+                    .any(|(field, _)| field == name),
+                _ => false,
+            }
+    }
+}
+
+pub fn methods<'a, 'f>(
+    functions: impl Iterator<Item = &'f Function>,
+    checked: &'a Checked,
+) -> Methods<'a> {
+    let names = functions
         .map(|function| {
             let name = function.name.name.as_str();
             name.rsplit_once('.').map_or(name, |(_, last)| last).into()
         })
-        .collect()
+        .collect();
+    Methods { names, checked }
 }
 
 /// `made.items`: the binding and the field, when it is a field of a binding.
@@ -93,7 +124,7 @@ pub fn binding_field(expression: &Expression) -> Option<(&str, &str)> {
     Some((binding(object)?, &field.name))
 }
 
-fn binding(expression: &Expression) -> Option<&str> {
+pub fn binding(expression: &Expression) -> Option<&str> {
     match &expression.kind {
         ExpressionKind::Name(name) => Some(name),
         ExpressionKind::SelfValue => Some("self"),
@@ -113,7 +144,7 @@ pub fn last_uses(body: &Block, methods: &Methods, found: &mut HashSet<Span>) {
 }
 
 struct Finder<'a> {
-    methods: &'a Methods,
+    methods: &'a Methods<'a>,
     found: &'a mut HashSet<Span>,
 }
 
@@ -141,7 +172,7 @@ impl Finder<'_> {
                     let Some((name, field)) = binding_field(expression) else {
                         return;
                     };
-                    if self.methods.contains(field) {
+                    if self.methods.may_be(object, field) {
                         return;
                     }
                     seen.push(std::ptr::from_ref(&**object));
@@ -167,7 +198,7 @@ impl Finder<'_> {
             .map(|argument| argument.name.as_ref().map(|name| name.name.clone()))
             .collect();
         let part = match given {
-            Some(given) if method == "with" && !self.methods.contains(method) => {
+            Some(given) if method == "with" && !self.methods.names.contains(method) => {
                 Part::AllBut(given)
             }
             _ => Part::Whole,
@@ -215,14 +246,14 @@ impl Finder<'_> {
 
     fn expression(&mut self, expression_: &Expression, after: &Live) {
         match &expression_.kind {
-            ExpressionKind::Name(name) => {
-                if !after.reads(name) {
+            ExpressionKind::Name(_) | ExpressionKind::SelfValue => {
+                if binding(expression_).is_some_and(|name| !after.reads(name)) {
                     self.found.insert(expression_.span);
                 }
             }
             ExpressionKind::Field { object, .. } => {
                 if let Some((name, field)) = binding_field(expression_)
-                    && !self.methods.contains(field)
+                    && !self.methods.may_be(object, field)
                     && !after.reads_field(name, field)
                 {
                     self.found.insert(expression_.span);

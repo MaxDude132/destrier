@@ -85,6 +85,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         for (slot, expression) in ordered {
             let (value, owned) = if lent.get(slot).copied().unwrap_or(false) {
                 self.lower_operand(expression)?
+            } else if let Some(value) = self.lower_handed_on(expression, !lent.is_empty())? {
+                (value, true)
             } else {
                 (
                     self.lower_with_hint(
@@ -110,6 +112,66 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .map(|value| value.expect("the checker made sure every parameter has an argument"))
                 .collect(),
         ))
+    }
+
+    /// An argument for a parameter the callee owns, when it is a binding
+    /// read for the last time whose reference the function owns: that
+    /// reference, handed on (see reuse.rs). With `fields`, a field of such a
+    /// binding too, which its object gives up when nothing else holds it.
+    fn lower_handed_on(
+        &mut self,
+        expression: &Expression,
+        fields: bool,
+    ) -> Result<Option<Value<'ctx>>> {
+        if !self.last_uses.contains(&expression.span) {
+            return Ok(None);
+        }
+        if let Some(name) = super::reuse::binding(expression) {
+            let Some(local) = self.lookup(name).cloned() else {
+                return Ok(None);
+            };
+            if !local.owned {
+                return Ok(None);
+            }
+            self.consume_local(name);
+            return Ok(Some(Value {
+                value: local.value,
+                ty: local.ty,
+            }));
+        }
+        if !fields || self.checked.narrowed_fields.contains_key(&expression.span) {
+            return Ok(None);
+        }
+        let Some((ty, holder, offset)) = self.last_read_field(expression) else {
+            return Ok(None);
+        };
+        let value = self.lower(expression)?;
+        debug_assert!(value.ty == ty);
+        self.give_up_field(&Some(Consumable::Field(holder, offset)))?;
+        Ok(Some(value))
+    }
+
+    /// Before a call of a program's method whose `self` is owned, once the
+    /// arguments are evaluated: hands the receiver on like an argument.
+    fn hand_receiver_on(
+        &mut self,
+        callable: Callable,
+        receiver: (Value<'ctx>, bool),
+        taken: Option<Consumable<'ctx>>,
+    ) -> Result<(Value<'ctx>, bool)> {
+        let lent = self.borrowed_parameters(callable).first().copied();
+        if receiver.1 || lent.unwrap_or(true) {
+            return Ok(receiver);
+        }
+        match taken {
+            Some(Consumable::Binding(name)) => self.consume_local(&name),
+            Some(Consumable::Field(..)) => {
+                self.retain(receiver.0.value, &receiver.0.ty)?;
+                self.give_up_field(&taken)?;
+            }
+            _ => return Ok(receiver),
+        }
+        Ok((receiver.0, true))
     }
 
     pub(super) fn never(&mut self) -> Value<'ctx> {
@@ -349,6 +411,28 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if let Some(value) = built_in? {
             return Ok(value);
         }
+        self.handed_receiver = self.consumable(object, &receiver, owned).or_else(|| {
+            let (ty, holder, offset) = self.last_read_field(object)?;
+            (ty == receiver.ty).then_some(Consumable::Field(holder, offset))
+        });
+        let result =
+            self.call_program_method(receiver, owned, object, field, arguments, span, tail);
+        self.handed_receiver = None;
+        result
+    }
+
+    /// `receiver.method(arguments)` for a method the program declares.
+    #[allow(clippy::too_many_arguments)]
+    fn call_program_method(
+        &mut self,
+        receiver: Value<'ctx>,
+        owned: bool,
+        object: &Expression,
+        field: &Identifier,
+        arguments: &[Argument],
+        span: Span,
+        tail: bool,
+    ) -> Result<Value<'ctx>> {
         if let Some(function) = self.enum_method(&receiver.ty, &field.name) {
             return self.call_enum_method(function, (receiver, owned), arguments, span, tail);
         }
@@ -551,6 +635,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         span: Span,
         tail: bool,
     ) -> Result<Value<'ctx>> {
+        let taken = self.handed_receiver.take();
         let callable = Callable::Function(function);
         let signature = self.callable_signature(callable);
         let names: Vec<String> = signature.parameters[1..]
@@ -570,7 +655,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             self.done_with(&receiver.0, receiver.1)?;
             return Ok(self.never());
         };
-        let mut all = vec![receiver];
+        let mut all = vec![self.hand_receiver_on(callable, receiver, taken)?];
         all.extend(values);
         self.call_with_arguments(callable, None, all, span, tail)
     }
@@ -687,6 +772,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         span: Span,
         tail: bool,
     ) -> Result<Value<'ctx>> {
+        let taken = self.handed_receiver.take();
         let signature = self.callable_signature(callable);
         let names: Vec<String> = signature
             .parameters
@@ -747,6 +833,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.done_with(&receiver, owned)?;
             }
             return Ok(self.never());
+        };
+        let receiver = match receiver {
+            Some(receiver) if matches!(callable, Callable::Method { has_self: true, .. }) => {
+                Some(self.hand_receiver_on(callable, receiver, taken)?)
+            }
+            receiver => receiver,
         };
         let Some(frame) = frame else {
             return self.call_with_arguments(callable, receiver, values, span, tail);
@@ -983,7 +1075,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         };
         let mut field_types = Vec::new();
         for (value, (_, ty)) in values.iter().zip(&declared) {
-            field_types.push(self.adapt(ty, &value.ty, span)?);
+            let actual = self.adapt(ty, &value.ty, span)?;
+            field_types.push(self.widen_nested(class, ty, actual));
         }
         let instance = self.instance(class, field_types.clone());
         self.build_object(instance, values, span)
@@ -3457,22 +3550,33 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     .unwrap_or(Consumable::Temporary),
             );
         }
-        let ExpressionKind::Name(name) = &object.kind else {
-            return None;
-        };
+        let name = super::reuse::binding(object)?;
         if !self.last_uses.contains(&object.span) {
             return None;
         }
         let local = self.lookup(name)?;
-        (local.owned && local.value == receiver.value).then(|| Consumable::Binding(name.clone()))
+        (local.owned && local.value == receiver.value)
+            .then(|| Consumable::Binding(name.to_string()))
     }
 
     /// `made.items` read for the last time, as the owned value `receiver`.
     fn held_field(&self, object: &Expression, receiver: &Value<'ctx>) -> Option<Consumable<'ctx>> {
+        if !matches!(receiver.ty, CType::List(_) | CType::Map(..) | CType::Set(_)) {
+            return None;
+        }
+        let (ty, holder, offset) = self.last_read_field(object)?;
+        (ty == receiver.ty).then_some(Consumable::Field(holder, offset))
+    }
+
+    /// `made.items` read for the last time, when the function owns `made`:
+    /// the field's type, and the object and offset it is at. Only a field
+    /// that is one counted pointer, which can be emptied.
+    fn last_read_field(
+        &self,
+        object: &Expression,
+    ) -> Option<(CType, PointerValue<'ctx>, IntValue<'ctx>)> {
         let (holder, field) = super::reuse::binding_field(object)?;
-        if !self.last_uses.contains(&object.span)
-            || !matches!(receiver.ty, CType::List(_) | CType::Map(..) | CType::Set(_))
-        {
+        if !self.last_uses.contains(&object.span) {
             return None;
         }
         let local = self.lookup(holder)?;
@@ -3480,7 +3584,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             return None;
         };
         let index = self.field_index(instance, field)?;
-        if !local.owned || self.instances[instance].fields[index] != receiver.ty {
+        let ty = self.instances[instance].fields[index].clone();
+        let pointer = matches!(
+            ty,
+            CType::List(_) | CType::Map(..) | CType::Set(_) | CType::Class(_)
+        );
+        if !local.owned || !pointer {
             return None;
         }
         let layout = self.instances[instance].llvm;
@@ -3489,7 +3598,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .build_struct_gep(layout, self.null(), index as u32 + 2, "")
             .ok()?;
         let offset = field.const_to_int(self.context.i64_type());
-        Some(Consumable::Field(local.value.into_pointer_value(), offset))
+        Some((ty, local.value.into_pointer_value(), offset))
     }
 
     /// Right before a runtime call that takes the receiver's reference to
@@ -4106,6 +4215,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             .and_then(|members| members.method("call").cloned())
             .and_then(|call| call.parameters.into_iter().next())
             .and_then(|(_, total)| self.concretize(&total));
+        let declared_total = total.clone();
         let initial = match total {
             Some(ty)
                 if initial.ty == CType::None
@@ -4121,11 +4231,31 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             _ => initial,
         };
         self.hold(initial.value, &initial.ty);
-        let function = self.lower_function_value(
+        let mut function = self.lower_function_value(
             function_expression,
             Some(&[initial.ty.clone(), element.clone()]),
         )?;
         self.end_hold();
+        let mut initial = initial;
+        // A total that starts as one variant of an enum becomes another: the
+        // copy of the function for the enum itself, or for the class or the
+        // shape it declares.
+        if let CType::Function(function_type) = &function.ty
+            && function_type.return_type != function_type.parameters[0]
+            && let Some(ty) = declared_total
+            && ty != initial.ty
+        {
+            self.discard(function)?;
+            initial = Value {
+                value: self.convert(initial, &ty, span)?,
+                ty: ty.clone(),
+            };
+            self.push_scope();
+            self.hold(initial.value, &initial.ty);
+            function = self
+                .lower_function_value(function_expression, Some(&[ty.clone(), element.clone()]))?;
+            self.end_hold();
+        }
         let CType::Function(function_type) = function.ty.clone() else {
             return Err(CodegenError::new(
                 "internal error: `fold` needs a function",
@@ -4431,7 +4561,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     continue;
                 }
             };
-            let value = self.lower_with_hint(&argument.value, Some(&field_types[index]))?;
+            let value = match self.lower_handed_on(&argument.value, false)? {
+                Some(value) => value,
+                None => self.lower_with_hint(&argument.value, Some(&field_types[index]))?,
+            };
             self.hold(value.value, &value.ty);
             if value.ty == CType::Never {
                 self.end_hold();

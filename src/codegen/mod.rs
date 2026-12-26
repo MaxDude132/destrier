@@ -480,7 +480,7 @@ pub struct Generator<'ctx, 'program> {
     /// (see reuse.rs), for the function bodies lowered so far.
     last_uses: HashSet<Span>,
     /// The names of every method (see reuse.rs).
-    methods: reuse::Methods,
+    methods: reuse::Methods<'program>,
     /// Which parameters of each function and method are borrowed (see
     /// borrow.rs).
     borrowing: borrow::Borrowing,
@@ -499,6 +499,9 @@ pub struct Generator<'ctx, 'program> {
     /// Set by a library method that took its temporary receiver's reference,
     /// so that it is not released after the call.
     receiver_moved: bool,
+    /// What a call of a program's method may take its receiver from, when
+    /// the method owns `self` (see reuse.rs).
+    handed_receiver: Option<calls::Consumable<'ctx>>,
     /// The dependency graph of every block, by the block's span (the default
     /// span for the top-level statements).
     plans: HashMap<Span, Rc<parallel::BlockPlan>>,
@@ -599,11 +602,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 ));
             }
         }
-        let methods = reuse::methods(callables.iter().filter_map(|(callable, function)| {
-            let method =
-                matches!(callable, Callable::Method { .. }) || function.name.name.contains('.');
-            method.then_some(*function)
-        }));
+        let methods = reuse::methods(
+            callables.iter().filter_map(|(callable, function)| {
+                let method =
+                    matches!(callable, Callable::Method { .. }) || function.name.name.contains('.');
+                method.then_some(*function)
+            }),
+            checked,
+        );
         let borrowing = borrow::infer(
             &callables,
             &function_names,
@@ -693,6 +699,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             held_receiver: None,
             tracked_map_finds: 0,
             receiver_moved: false,
+            handed_receiver: None,
             plans,
             pure_functions,
             function_effects,
@@ -2827,6 +2834,47 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 CType::optional(self.widen_item(inner, (**given).clone()))
             }
             _ => actual,
+        }
+    }
+
+    /// The concrete type of a field of a new object of `class`, given a value
+    /// of type `actual`. A copy of a class for its fields' exact classes is
+    /// not made inside a copy of the same class: `Node(Node(Leaf()))` holds
+    /// the declared type in the outer one, a shape or an enum. Otherwise a
+    /// function that wraps what it is given and calls itself with it
+    /// (`build(count - 1, Tree.Node(tree))`) would need one copy for each
+    /// depth, without end.
+    fn widen_nested(&mut self, class: ClassId, declared: &Type, actual: CType) -> CType {
+        if !self.holds_copy_of(&actual, class, &mut Vec::new()) {
+            return actual;
+        }
+        self.concretize(declared).unwrap_or(actual)
+    }
+
+    /// Whether values of a type hold, however deep, an object of `class` in a
+    /// copy made for the exact classes of its fields.
+    fn holds_copy_of(&self, ty: &CType, class: ClassId, seen: &mut Vec<InstanceId>) -> bool {
+        match ty {
+            CType::List(inner)
+            | CType::Generator(inner)
+            | CType::Set(inner)
+            | CType::Optional(inner) => self.holds_copy_of(inner, class, seen),
+            CType::Map(key, value) | CType::Fallible(key, value) => {
+                self.holds_copy_of(key, class, seen) || self.holds_copy_of(value, class, seen)
+            }
+            CType::Class(instance) => {
+                let own = self.class_of(*instance);
+                if seen.contains(instance)
+                    || self.default_instances.get(&own) == Some(&Some(*instance))
+                {
+                    return false;
+                }
+                seen.push(*instance);
+                own == class
+                    || (self.instances[*instance].fields.iter())
+                        .any(|field| self.holds_copy_of(field, class, seen))
+            }
+            _ => false,
         }
     }
 

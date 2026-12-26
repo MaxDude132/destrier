@@ -25,6 +25,13 @@
 //!   `items` or `text` for the last time, see reuse.rs). That needs the
 //!   only reference, which a lender still holds. The same goes for a field
 //!   of the parameter read for the last time (`made.items.append(item)`).
+//! - The function hands the parameter, read for the last time, or a field of
+//!   it, to a parameter that is owned: `add(state, item)` where `add` adds to
+//!   a list of `state` in place. Only an owned value can be handed on, so
+//!   that the callee may hold the only reference.
+//! - The function puts the parameter, read for the last time, in an object
+//!   it makes. The object counts it either way; owned, the caller's
+//!   reference goes into it, and the caller holds the value no longer.
 //! - A call in tail position passes something other than a borrowed
 //!   parameter of its own, or a constant, for the parameter. The caller
 //!   would have to release that value after the call, so the call could not
@@ -78,6 +85,7 @@ pub fn infer(
         .collect();
 
     // Parameters a method reuses in place.
+    let mut last_uses = Vec::new();
     for (callable, function) in callables {
         let mut last = HashSet::default();
         super::reuse::last_uses(&function.body, methods, &mut last);
@@ -120,6 +128,7 @@ pub fn infer(
                 borrowing.get_mut(callable).expect("callable")[index] = false;
             }
         });
+        last_uses.push(last);
     }
 
     // Methods and enum functions by name, for calls on a value.
@@ -157,8 +166,73 @@ pub fn infer(
         tail_calls.push((*callable, calls));
     }
 
+    // Parameters handed on, read for the last time: which one, and the
+    // callee's parameter each goes to.
+    let mut handed: Vec<(Callable, usize, Callable, usize)> = Vec::new();
+    let mut kept: Vec<(Callable, usize)> = Vec::new();
+    for ((callable, function), last) in callables.iter().zip(&last_uses) {
+        let names = &parameters[callable];
+        visit_block(&function.body, &mut |expression| {
+            let ExpressionKind::Call { callee, arguments } = &expression.kind else {
+                return;
+            };
+            let given = |value: &Expression| {
+                (last.contains(&value.span))
+                    .then(|| holder_of(value))
+                    .flatten()
+                    .and_then(|name| names.iter().position(|other| other == name))
+            };
+            let receiver = match &callee.kind {
+                ExpressionKind::Field { object, .. } => given(object),
+                _ => None,
+            };
+            let values: Vec<Option<usize>> = (arguments.iter())
+                .map(|argument| given(&argument.value))
+                .collect();
+            if receiver.is_none() && values.iter().all(Option::is_none) {
+                return;
+            }
+            // A parameter that goes into a new object is counted there
+            // anyway. Owned, it goes with the caller's reference, and the
+            // object has the only one.
+            if makes_object(callee, class_names, names) {
+                for (argument, index) in arguments.iter().zip(&values) {
+                    if let Some(index) = index
+                        && name_of(&argument.value).is_some()
+                    {
+                        kept.push((*callable, *index));
+                    }
+                }
+                return;
+            }
+            for target in callees(callee, function_names, class_names, &by_name, names) {
+                let Some(target_names) = parameters.get(&target.callable) else {
+                    continue;
+                };
+                if let (Some(slot), Some(index)) = (target.receiver, receiver) {
+                    handed.push((*callable, index, target.callable, slot));
+                }
+                for (value, slot) in values.iter().zip(slots(&target, target_names, arguments)) {
+                    if let (Some(index), Some(slot)) = (value, slot) {
+                        handed.push((*callable, *index, target.callable, slot));
+                    }
+                }
+            }
+        });
+    }
+
+    for (callable, index) in kept {
+        borrowing.get_mut(&callable).expect("callable")[index] = false;
+    }
+
     loop {
         let mut changed = false;
+        for (caller, index, target, slot) in &handed {
+            if borrowing[target].get(*slot) == Some(&false) && borrowing[caller][*index] {
+                borrowing.get_mut(caller).expect("callable")[*index] = false;
+                changed = true;
+            }
+        }
         for (caller, calls) in &tail_calls {
             let names = &parameters[caller];
             for call in calls {
@@ -177,15 +251,8 @@ pub fn infer(
                     {
                         unsafe_slots.push(slot);
                     }
-                    let mut position = target.first;
-                    for argument in arguments {
-                        let slot = match &argument.name {
-                            Some(name) => target_names.iter().position(|other| *other == name.name),
-                            None => {
-                                position += 1;
-                                Some(position - 1)
-                            }
-                        };
+                    let given = slots(&target, target_names, arguments);
+                    for (argument, slot) in arguments.iter().zip(given) {
                         if let Some(slot) = slot
                             && !lent(&argument.value, names, &borrowing[caller])
                         {
@@ -209,6 +276,36 @@ pub fn infer(
         }
     }
     borrowing
+}
+
+/// Whether a call makes an object of its arguments: `Code(lines, text)`, or
+/// `code.with(lines = lines)`.
+fn makes_object(
+    callee: &Expression,
+    class_names: &HashMap<String, usize>,
+    caller_parameters: &[String],
+) -> bool {
+    match &callee.kind {
+        ExpressionKind::Name(name) => {
+            class_names.contains_key(name) && !caller_parameters.contains(name)
+        }
+        ExpressionKind::Field { field, .. } => field.name == "with",
+        _ => false,
+    }
+}
+
+/// The parameter of `target` each argument of a call goes to.
+fn slots(target: &Callee, names: &[String], arguments: &[Argument]) -> Vec<Option<usize>> {
+    let mut position = target.first;
+    (arguments.iter())
+        .map(|argument| match &argument.name {
+            Some(name) => names.iter().position(|other| *other == name.name),
+            None => {
+                position += 1;
+                Some(position - 1)
+            }
+        })
+        .collect()
 }
 
 /// Whether a parameter is declared as a list.
