@@ -20,8 +20,8 @@ The extension in [editors/vscode](../../editors/vscode) adds syntax colors, star
 ```sh
 cd editors/vscode
 npm install
-npm run package                       # writes destrier-1.5.0.vsix
-code --install-extension destrier-1.5.0.vsix
+npm run package                       # writes destrier-1.6.0.vsix
+code --install-extension destrier-1.6.0.vsix
 ```
 
 If `dst` is not on your `PATH`, set `destrier.path` in your settings to its full path. To format on save:
