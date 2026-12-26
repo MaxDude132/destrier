@@ -182,6 +182,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 38] = [
     (
         "server",
         &[
+            "url_unescape",
             "server_run",
             "server_publish",
             "server_stream",

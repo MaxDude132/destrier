@@ -3389,10 +3389,13 @@ fun location_of(url: String) -> Location {
         none => ""
         at => before_hash.slice(at + 1, before_hash.length())
     }
-    fun add(found: Map<String, String>, each: String) -> Map<String, String> {
-        if each.is_empty() {
+    fun add(found: Map<String, String>, part: String) -> Map<String, String> {
+        if part.is_empty() {
             return found
         }
+        // Forms, and what other apps share, have `+` for a space; a `+` of a
+        // value's own is `%2B`.
+        each = part.replace("+", " ")
         match each.index_of("=") {
             none => found.with(url_decode(each), "")
             at => found.with(

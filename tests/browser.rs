@@ -5567,6 +5567,84 @@ App(none_yet, draw, update, width = 20, height = 20, on_gamepad = Msg.Pad).start
     );
 }
 
+/// `[web] share_target`: the manifest tells the browser where the page takes
+/// what other apps share.
+#[test]
+fn an_installed_page_takes_what_is_shared() {
+    if !tools() {
+        return;
+    }
+    let work = work("share-target");
+    let page = "\
+from ui import App, Ui, Step, text
+
+enum Msg {
+    Never
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    text(\"{state}\")
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+app = App(1, view, update)
+
+@app.route(\"/lists/{list}/new\")
+fun new_gift(state: Int, list: Int, url: String?) -> Ui<Msg> {
+    text(\"{list} {url ?? \"\"}\")
+}
+
+app.start()
+";
+    std::fs::write(work.join("page.dst"), page).unwrap();
+    let build = |settings: &str| {
+        std::fs::write(
+            work.join("destrier.toml"),
+            format!("[package]\nname = \"gifts\"\n\n[web]\n{settings}\n"),
+        )
+        .unwrap();
+        let built = dst(
+            &work,
+            &["build", "--target", "web", "page.dst", "-o", "site"],
+        );
+        (
+            built.status.success(),
+            String::from_utf8_lossy(&built.stderr).into_owned(),
+        )
+    };
+    let (_, errors) = build("offline = true\nshare_target = \"/new\"");
+    assert!(
+        errors.contains(
+            "`share_target` in `[web]` is `/new`, which is no route of the page: \
+             it has `/lists/{list}/new`"
+        ),
+        "{errors}"
+    );
+    let (_, errors) = build("offline = true\nshare_target = \"new\"");
+    assert!(
+        errors.contains("`share_target` in `[web]` is the path of a route, such as \"/new\""),
+        "{errors}"
+    );
+    let (_, errors) = build("share_target = \"/lists/1/new\"");
+    assert!(errors.contains("needs `offline = true`"), "{errors}");
+    let (done, errors) = build("offline = true\nshare_target = \"/lists/1/new\"");
+    assert!(done, "{errors}");
+    let manifest = std::fs::read_to_string(work.join("site/manifest.webmanifest")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    assert_eq!(
+        manifest["share_target"],
+        serde_json::json!({
+            "action": "./lists/1/new",
+            "method": "GET",
+            "params": {"title": "title", "text": "text", "url": "url"},
+        })
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// `[web] offline = true`: the page's worker keeps its files and answers
 /// without a network; it shows the notifications of the server's `push`
 /// module in every page.
@@ -5674,7 +5752,7 @@ App(1, view, update).start()
     assert!(!work.join("site/manifest.webmanifest").exists());
     let refused = worker("[web]\nofline = true\n");
     assert!(
-        refused.contains("`[web]` has no `ofline`: it takes `offline`, `name`, `icon` and `color`"),
+        refused.contains("`[web]` has no `ofline`: it takes `offline`, `name`, `icon`, `color` and `share_target`"),
         "{refused}"
     );
     let _ = std::fs::remove_dir_all(&work);

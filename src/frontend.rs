@@ -377,6 +377,9 @@ fn build_from(
     let mut head = head.map_err(|problems| render_all(&problems, &sources))?;
     // (`dst dev`'s page is always the newest.)
     let offline = crate::offline::read(Path::new(path))?;
+    if let Some(offline) = &offline {
+        offline.check(&program.page_paths)?;
+    }
     head.offline = offline.filter(|_| reload.is_none());
     driver::timed("page: loaded and checked", started);
     lift::lift(&mut program, &mut checked);

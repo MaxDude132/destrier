@@ -600,7 +600,7 @@ class App {
     // `url` is the path and query, `/users/3?full=true`.
     fun test(request: Request) -> Response {
         split = request.url.index_of("?")
-        path = split ? request.url.slice(0, split) : request.url
+        path = url_unescape(split ? request.url.slice(0, split) : request.url)
         query = split ? request.url.slice(split + 1, request.url.length()) : ""
         // Header names in small letters, as the runtime gives them.
         fun lower(found: Map<String, String>, header: Pair<String, String>) -> Map<String, String> {
@@ -2787,9 +2787,16 @@ private fun values_from(
 }
 
 private fun query_of(text: String) -> Map<String, List<String>> {
+    fun decoded(part: String) -> String {
+        url_unescape(part.replace("+", " "))
+    }
     fun split(part: String) -> List<String> {
         equal = part.index_of("=")
-        equal? { [part.slice(0, equal), part.slice(equal + 1, part.length())] } else { [part, ""] }
+        equal? {
+            [decoded(part.slice(0, equal)), decoded(part.slice(equal + 1, part.length()))]
+        } else {
+            [decoded(part), ""]
+        }
     }
     fun flat(total: List<String>, more: List<String>) -> List<String> {
         total.append_all(more)
