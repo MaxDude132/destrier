@@ -19,6 +19,11 @@ case "$abi" in
     *) echo "no Destrier programs for $abi"; exit 1 ;;
 esac
 
+# On a busy emulator the home screen may stop answering while the programs
+# run. Android would then show "isn't responding" over the app of the test,
+# and that dialog would take its taps.
+adb shell settings put global hide_error_dialogs 1
+
 # The programs of tests/cases.
 DESTRIER_CASES_ANDROID=adb DESTRIER_ANDROID_TARGET=$target cargo test --test cases
 
@@ -45,6 +50,13 @@ if ! adb shell pidof org.destrier.tap >/dev/null; then
     adb logcat -d | tail -100
     exit 1
 fi
+# A dialog shown before all the same goes with the app it is about.
+silent=$(adb shell dumpsys window | sed -n 's/.*mCurrentFocus=.*Application Not Responding: \([a-zA-Z0-9_.]*\).*/\1/p' | head -1)
+if [ -n "$silent" ]; then
+    echo "$silent does not respond: stopping it"
+    adb shell am force-stop "$silent"
+    sleep 2
+fi
 # A tap on the button (at the window's top left, below the status bar), in
 # pixels: the density's scale times its place in the app.
 density=$(adb shell wm density | sed -n 's/.*: \([0-9]*\).*/\1/p' | tail -1 | tr -d '\r')
@@ -62,7 +74,9 @@ adb exec-out screencap -p > target/android-app.png
 adb logcat -d -s destrier:* > "$work/log.txt" || true
 cat "$work/log.txt"
 if ! grep -q "tapped 2" "$work/log.txt"; then
-    echo "the app did not get the taps; its log:"
+    echo "the app did not get the taps; the window in front, and the app's log:"
+    adb shell dumpsys window | grep -E "mCurrentFocus|mFocusedApp" || true
+    adb logcat -d | grep -E "ANR in|not responding" | tail -5 || true
     adb logcat -d | grep -iE "destrier|SDL|wgpu|DEBUG|AndroidRuntime" | tail -150
     exit 1
 fi
