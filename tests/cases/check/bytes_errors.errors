@@ -52,6 +52,6 @@ error: `Bytes` has no static method `from_text`
    |
 17 | print(Bytes.from_text("x"))
    |             ^^^^^^^^^ not found
-   = help: make bytes with `Bytes.of`, `Bytes.from_hex`, `Bytes.from_base64`, `Bytes.from_list`, `Bytes.from_int`, `Bytes.join` or `text.to_bytes()`
+   = help: make bytes with `Bytes.of`, `Bytes.from_hex`, `Bytes.from_base64`, `Bytes.from_base32`, `Bytes.from_list`, `Bytes.from_int`, `Bytes.join` or `text.to_bytes()`
 
 8 errors found in check/bytes_errors.dst
