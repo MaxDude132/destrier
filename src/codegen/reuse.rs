@@ -33,7 +33,7 @@
 
 use crate::checker::Checked;
 use crate::source::Span;
-use crate::stable::HashSet;
+use crate::stable::{HashMap, HashSet};
 use crate::syntax::*;
 use crate::types::Type;
 
@@ -136,7 +136,10 @@ pub fn binding(expression: &Expression) -> Option<&str> {
 /// and what they read: a call that the compiler wrote may have the span of
 /// its argument (`sql.encode_instant(noon)` has that of `noon`).
 #[derive(Default)]
-pub struct LastUses(HashSet<(Span, String)>);
+pub struct LastUses(HashSet<Place>);
+
+/// Where an expression is, and what it reads.
+type Place = (Span, String);
 
 impl LastUses {
     /// Whether this expression, a binding or a field of one, reads it for
@@ -145,11 +148,7 @@ impl LastUses {
         Self::key(expression).is_some_and(|key| self.0.contains(&key))
     }
 
-    fn insert(&mut self, expression: &Expression) {
-        self.0.extend(Self::key(expression));
-    }
-
-    fn key(expression: &Expression) -> Option<(Span, String)> {
+    fn key(expression: &Expression) -> Option<Place> {
         let read = match binding(expression) {
             Some(name) => name.to_string(),
             None => {
@@ -164,20 +163,52 @@ impl LastUses {
 /// The `Name` expressions in a function body that read their binding for the
 /// last time, and the `Field` expressions on a binding that read that field
 /// for the last time.
+///
+/// A body may hold the same code twice, with the same spans: a block with its
+/// calls apart, and as it was written (split.rs). `"{made.text()} {f(made)}"`
+/// reads `made` last in `f(made)` as written, and in `made.text()` once
+/// `f(made)` has a statement of its own before. What is found is known by its
+/// span, so a read counts only when it is the last one in every copy.
 pub fn last_uses(body: &Block, methods: &Methods, found: &mut LastUses) {
     // Under the debugger a value is never taken over: it shows them all.
     if crate::probes::mode() == Some(crate::probes::Mode::Debug) {
         return;
     }
-    Finder { methods, found }.block(body, &Live::default());
+    let mut finder = Finder {
+        methods,
+        found: HashMap::default(),
+    };
+    finder.block(body, &Live::default());
+    let mut copies: HashMap<Place, usize> = HashMap::default();
+    super::borrow::visit_block(body, &mut |expression| {
+        if let Some(place) = LastUses::key(expression)
+            && finder.found.contains_key(&place)
+        {
+            *copies.entry(place).or_default() += 1;
+        }
+    });
+    found.0.extend(
+        finder
+            .found
+            .into_iter()
+            .filter(|(place, times)| copies.get(place).is_none_or(|copies| copies == times))
+            .map(|(place, _)| place),
+    );
 }
 
 struct Finder<'a> {
     methods: &'a Methods<'a>,
-    found: &'a mut LastUses,
+    /// The last uses, and in how many copies of the code each is one.
+    found: HashMap<Place, usize>,
 }
 
 impl Finder<'_> {
+    fn insert(&mut self, expression: &Expression) {
+        if let Some(place) = LastUses::key(expression) {
+            *self.found.entry(place).or_default() += 1;
+        }
+    }
+
     /// What evaluating an expression may read, now or later.
     fn reads_in(&self, expression: &Expression) -> Vec<Read> {
         let mut reads: Vec<Read> = Vec::new();
@@ -277,7 +308,7 @@ impl Finder<'_> {
         match &expression_.kind {
             ExpressionKind::Name(_) | ExpressionKind::SelfValue => {
                 if binding(expression_).is_some_and(|name| !after.reads(name)) {
-                    self.found.insert(expression_);
+                    self.insert(expression_);
                 }
             }
             ExpressionKind::Field { object, .. } => {
@@ -285,7 +316,7 @@ impl Finder<'_> {
                     && !self.methods.may_be(object, field)
                     && !after.reads_field(name, field)
                 {
-                    self.found.insert(expression_);
+                    self.insert(expression_);
                 }
                 self.expression(object, after)
             }

@@ -2902,7 +2902,8 @@ Build step 5 (the thread pool) needed these.
     - **Numbers:** 40,000 steps through two functions took 1.8 s, 200,000 now take under 0.1 s.
     - **Fixed on the way:** the last reads were told by their place in the text alone, and a call written by the compiler has the place of its argument; they are now told by name too.
     - **Not covered:** the top level of a script, where a field read after the object was handed on still makes a copy, and loops: a `for` has no last read.
-    - **Tests:** `state_handed_on.dst` and `state_handed_on_in_blocks.dst` in `tests/cases/run`.
+    - **Corrected in 1.6.3:** a statement whose calls run apart (`src/codegen/split.rs`) is compiled twice, with its calls moved before the rest and as written, and what was read last in the first was taken in the second too: `"{reader.words.longer()} {reader.money(3)} {reader.money(4)}"` ended with "stack overflow". A read is now the last one only if it is in both.
+    - **Tests:** `state_handed_on.dst`, `state_handed_on_in_blocks.dst` and `split_expressions_last_use.dst` in `tests/cases/run`.
 
 436. **Recursive functions that wrap their enum argument, and `fold` from a variant.** Fixed on 2026-12-26. `loop(n - 1, E.Node(e))` made the compiler write a copy of `loop` for each depth, until memory ran out. A value whose type would nest in itself is now taken as the enum as a whole. `items.fold(E.Leaf, step)` with a `step` that gives an `E` did not compile. **Tests:** `recursive_builders.dst` in `tests/cases/run`.
 

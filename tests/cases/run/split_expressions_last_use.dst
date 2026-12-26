@@ -1,0 +1,35 @@
+// The two calls of `money` run as statements of their own when a thread is
+// free, before `longer`, which then reads `reader.words` last. In the code as
+// written, which stays beside them, `money` reads it after `longer`, so
+// `longer` may not take it.
+class Words {
+    language: String
+    title: String
+
+    fun longer() -> Words {
+        self.with(title = "x{self.title}")
+    }
+}
+
+class Reader {
+    words: Words
+    count: Int
+
+    fun money(cents: Int) -> String {
+        shown(cents, self.words.language, 3)
+    }
+}
+
+fun shown(cents: Int, language: String, times: Int) -> String {
+    if times > 0 { shown(cents, language, times - 1) } else { "{cents} {language}" }
+}
+
+fun line(words: Words, cents: Int) -> String {
+    reader = Reader(words, 1)
+    "{reader.words.longer().title} {reader.money(cents)} {reader.money(cents + 1)}"
+}
+
+words = Words("en", "Paid")
+print(line(words, 3))
+print(line(words, 5))
+print(words.title)
