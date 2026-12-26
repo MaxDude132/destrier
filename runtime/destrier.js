@@ -1270,7 +1270,7 @@ function moveLists(root) {
       status.setAttribute("role", "status");
       status.style.cssText =
         "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap";
-      document.body.append(status);
+      document.body.appendChild(status);
     }
     status.textContent = words;
   };
