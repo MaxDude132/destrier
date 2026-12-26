@@ -1,0 +1,112 @@
+// `reorderable_list`: items put in order by dragging their handles, with the
+// keys, and in tests by their labels.
+from ui import App, Ui, Step, column, reorderable_list, reordered, text, scroll, Style, Align
+from graphics import Key, Pointer, PointerChange, Point
+
+class Gift {
+    id: Int
+    title: String
+}
+
+enum Msg {
+    Moved { from: Int, to: Int }
+}
+
+class State {
+    gifts: List<Gift>
+    log: List<String> = []
+}
+
+fun title_of(gift: Gift) -> String {
+    gift.title
+}
+
+fun key_of(gift: Gift) -> String {
+    "gift-{gift.id}"
+}
+
+fun row(gift: Gift) -> Ui<Msg> {
+    text(gift.title)
+}
+
+fun keyed(state: State) -> Ui<Msg> {
+    column {
+        reorderable_list(state.gifts, row, Msg.Moved, label = title_of, key = key_of)
+    }
+}
+
+fun plain(state: State) -> Ui<Msg> {
+    reorderable_list(state.gifts, row, Msg.Moved, label = title_of)
+}
+
+fun off(state: State) -> Ui<Msg> {
+    reorderable_list(state.gifts, row, Msg.Moved, enabled = false)
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Moved { from, to } => Step(
+            State(reordered(state.gifts, from, to), state.log.append("{from}-{to}")),
+        )
+    }
+}
+
+fun shown(state: State) -> String {
+    "{state.gifts.map(title_of).join(" ")} ({state.log.join(" ")})"
+}
+
+start = State([Gift(1, "Lamp"), Gift(2, "Book"), Gift(3, "Vase"), Gift(4, "Mug")])
+print(reordered([1, 2, 3], 0, 2))
+print(reordered([1, 2, 3], 2, 0))
+print(reordered([1, 2, 3], 1, 9))
+print(reordered([1, 2, 3], 5, 0))
+
+app = App(start, keyed, update)
+print(app.test().ui_text())
+print(app.test().html())
+print(App(start, off, update).test().ui_text())
+test = app.test().move_item("Mug", 0).move_item("Lamp", 9).move_item("Nothing", 1)
+print(shown(test.state))
+
+for view in [keyed, plain] {
+    window = App(start, view, update).test().window(400.0, 400.0)
+    print(shown(window.drag(16.0, 16.0, 16.0, 100.0).state()))
+    print(shown(window.drag(16.0, 130.0, 16.0, 10.0).state()))
+    print(shown(window.drag(16.0, 16.0, 16.0, 20.0).state()))
+    // The focus follows the item.
+    keys = window.press(Key.Tab).press(Key.Down).press(Key.Down).press(Key.Up)
+    print(shown(keys.state()))
+    ends = window.press(Key.Tab).press(Key.Other("End")).press(Key.Down).press(Key.Other("Home"))
+    print(shown(ends.state()))
+}
+
+// As it is dragged, and taken back with Escape.
+window = App(start, plain, update).test().window(400.0, 400.0)
+held = window
+    .pointer(Pointer(1, Point(16.0, 16.0), PointerChange.Down))
+    .pointer(Pointer(1, Point(16.0, 60.0), PointerChange.Moved))
+print(held.text())
+back = held.press(Key.Escape).pointer(Pointer(1, Point(16.0, 60.0), PointerChange.Up))
+print(shown(back.state()))
+
+// Held near an edge, the list scrolls, until its end.
+fun long(state: State) -> Ui<Msg> {
+    scroll(style = Style(height = 200, align = Align.Stretch)) {
+        reorderable_list(state.gifts, row, Msg.Moved, label = title_of)
+    }
+}
+
+fun numbered(index: Int) -> Gift {
+    Gift(index, "{index}")
+}
+
+many = State((0..12).map(numbered).to_list())
+long_window = App(many, long, update).test().window(400.0, 400.0)
+near = long_window
+    .pointer(Pointer(1, Point(16.0, 16.0), PointerChange.Down))
+    .pointer(Pointer(1, Point(16.0, 190.0), PointerChange.Moved))
+print(near.scrolled())
+print(near.wait(160).scrolled())
+last = near.wait(2000)
+print(last.scrolled())
+print(shown(last.pointer(Pointer(1, Point(16.0, 190.0), PointerChange.Up)).state()))

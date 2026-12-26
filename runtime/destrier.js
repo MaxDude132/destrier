@@ -647,8 +647,9 @@ function pressForApp(element, happened, send) {
   const shortcut = happened.ctrlKey || happened.metaKey;
   const target = happened.target;
   const uses =
-    ["INPUT", "TEXTAREA", "SELECT"].includes(String(target.tagName).toUpperCase()) &&
-    !["checkbox", "button", "submit"].includes(target.type);
+    (["INPUT", "TEXTAREA", "SELECT"].includes(String(target.tagName).toUpperCase()) &&
+      !["checkbox", "button", "submit"].includes(target.type)) ||
+    Boolean(target.classList?.contains("ui-grip"));
   if (!shortcut && (uses || drawingForKeys(target))) return;
   const key = graphicsKey(happened);
   if (!uses && !shortcut && ["Left", "Right", "Up", "Down"].includes(key)) happened.preventDefault();
@@ -1244,6 +1245,153 @@ function closeMenus(root) {
   });
   document.addEventListener("keydown", (happened) => {
     if (happened.key === "Escape") close(null);
+  });
+}
+
+// The lists whose items can be moved (`reorderable_list`): an item follows
+// the pointer that drags its handle (`.ui-grip`), the others making room, and
+// the list scrolls when it is held near an edge; the arrow keys, Home and End
+// move the item whose handle has the focus. The handle hears `move`, with the
+// new place for value.
+function moveLists(root) {
+  let held = null;
+  const gripOf = (target) => {
+    const grip = target?.closest?.(".ui-grip");
+    return grip && !grip.disabled && root.contains(grip) && grip.__destrier?.move !== undefined ? grip : null;
+  };
+  const rowOf = (grip) => grip.closest(".ui-moving");
+  const rowsOf = (grip) => Array.from(rowOf(grip)?.parentElement?.children ?? []);
+  // What a screen reader says once an item moved by keys is in its place.
+  const say = (words) => {
+    let status = document.querySelector("body > .ui-moved");
+    if (!status) {
+      status = document.createElement("div");
+      status.className = "ui-moved";
+      status.setAttribute("role", "status");
+      status.style.cssText =
+        "position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap";
+      document.body.append(status);
+    }
+    status.textContent = words;
+  };
+  const move = (grip, to, told) => {
+    const list = rowOf(grip).parentElement;
+    grip.value = String(to);
+    grip.dispatchEvent(new Event("move"));
+    grip.removeAttribute("value");
+    // (The view may be patched a little later.)
+    requestAnimationFrame(() => {
+      const now = list.children[to]?.querySelector(".ui-grip");
+      if (!now) return;
+      if (document.activeElement !== now) now.focus({ preventScroll: !told });
+      if (told) say(now.getAttribute("aria-label") ?? "");
+    });
+  };
+  // What scrolls the list: the nearest area that can, or the page.
+  const scrollerOf = (element) => {
+    for (let at = element.parentElement; at && at !== document.body; at = at.parentElement) {
+      if (at.scrollHeight > at.clientHeight && /auto|scroll/.test(getComputedStyle(at).overflowY)) return at;
+    }
+    return document.scrollingElement ?? document.documentElement;
+  };
+  const show = () => {
+    const { rows, areas, index, scroller } = held;
+    held.by = held.y - held.from + scroller.scrollTop - held.scrolled;
+    const own = areas[index];
+    held.to = areas.filter((area, at) => {
+      if (at === index) return false;
+      const middle = (area.top + area.bottom) / 2;
+      return middle < (at < index ? own.top : own.bottom) + held.by;
+    }).length;
+    const next = areas[index + 1];
+    const before = areas[index - 1];
+    const room = next ? next.top - own.top : before ? own.bottom - before.bottom : 0;
+    rows.forEach((row, at) => {
+      let shift = 0;
+      if (at === index) shift = held.by;
+      else if (at > index && at <= held.to) shift = -room;
+      else if (at < index && at >= held.to) shift = room;
+      row.style.transform = shift ? `translateY(${shift / held.scale}px)` : "";
+    });
+  };
+  // Lets go of the item: put where it is, or back in its place.
+  const letGo = (placed) => {
+    const { grip, rows, index, to } = held;
+    held = null;
+    for (const row of rows) row.style.transform = "";
+    rows[index].classList.remove("ui-lifted");
+    if (placed && to !== index && grip.isConnected) move(grip, to, false);
+  };
+  // (A view shown meanwhile may have other rows.)
+  const stillThere = () => {
+    const rows = rowsOf(held.grip);
+    if (rows.length === held.rows.length && rows.every((row, at) => row === held.rows[at])) return true;
+    letGo(false);
+    return false;
+  };
+  const scroll = () => {
+    if (!held || !stillThere()) return;
+    const { scroller } = held;
+    const page = scroller === document.scrollingElement || scroller === document.documentElement;
+    const area = page ? { top: 0, bottom: window.innerHeight } : scroller.getBoundingClientRect();
+    const up = Math.max(area.top, 0) + 48 - held.y;
+    const down = held.y - (Math.min(area.bottom, window.innerHeight) - 48);
+    // (An item taken near an edge waits to be moved.)
+    if (held.dragged && (up > 0 || down > 0)) {
+      const most = scroller.scrollHeight - scroller.clientHeight;
+      const by = up > 0 ? -Math.min(up / 4, 16) : Math.min(down / 4, 16);
+      const to = Math.min(Math.max(scroller.scrollTop + by, 0), most);
+      if (to !== scroller.scrollTop) scroller.scrollTo({ top: to, behavior: "instant" });
+    }
+    if (held.dragged) show();
+    requestAnimationFrame(scroll);
+  };
+  document.addEventListener("pointerdown", (happened) => {
+    const grip = gripOf(happened.target);
+    if (!grip || held || happened.button !== 0) return;
+    const rows = rowsOf(grip);
+    const row = rowOf(grip);
+    const index = rows.indexOf(row);
+    if (index < 0) return;
+    const areas = rows.map((each) => each.getBoundingClientRect());
+    const scroller = scrollerOf(row);
+    grip.setPointerCapture?.(happened.pointerId);
+    held = {
+      grip, rows, areas, index, scroller, to: index, by: 0, dragged: false,
+      pointer: happened.pointerId, from: happened.clientY, y: happened.clientY,
+      scrolled: scroller.scrollTop, scale: areas[index].height / row.offsetHeight || 1,
+    };
+    row.classList.add("ui-lifted");
+    requestAnimationFrame(scroll);
+  });
+  document.addEventListener("pointermove", (happened) => {
+    if (!held || happened.pointerId !== held.pointer || !stillThere()) return;
+    held.y = happened.clientY;
+    held.dragged = held.dragged || Math.abs(held.y - held.from) > 3;
+    if (held.dragged) show();
+  });
+  document.addEventListener("pointerup", (happened) => {
+    if (held && happened.pointerId === held.pointer && stillThere()) letGo(true);
+  });
+  document.addEventListener("pointercancel", (happened) => {
+    if (held && happened.pointerId === held.pointer) letGo(false);
+  });
+  document.addEventListener("keydown", (happened) => {
+    if (held && happened.key === "Escape") {
+      letGo(false);
+      return;
+    }
+    const grip = gripOf(happened.target);
+    if (!grip || held || happened.ctrlKey || happened.metaKey || happened.altKey) return;
+    const rows = rowsOf(grip);
+    const index = rows.indexOf(rowOf(grip));
+    const to = {
+      ArrowUp: index - 1, ArrowLeft: index - 1, ArrowDown: index + 1, ArrowRight: index + 1,
+      Home: 0, End: rows.length - 1,
+    }[happened.key];
+    if (to === undefined) return;
+    happened.preventDefault();
+    if (to !== index && to >= 0 && to < rows.length) move(grip, to, true);
   });
 }
 
@@ -4855,6 +5003,7 @@ export async function run(url, root) {
   if (typeof document.addEventListener === "function") {
     closeMenus(root);
     keepTabInDialogs(root);
+    moveLists(root);
     listenForDrawingKeys(root, send);
   }
   // Files dropped beside the page's drop zones (`on_drop`) are not opened

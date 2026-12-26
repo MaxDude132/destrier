@@ -9282,6 +9282,10 @@ static CurlSocket http_open_public(void *data, int purpose, CurlAddress *place) 
         http_rules.refused = true;
         return (CurlSocket)-1;
     }
+#ifdef DESTRIER_WEB
+    // (A page's requests are the browser's.)
+    return (CurlSocket)-1;
+#else
     int made = socket(place->family, place->kind, place->protocol);
 #ifndef DESTRIER_WINDOWS
     if (made >= 0) {
@@ -9289,6 +9293,7 @@ static CurlSocket http_open_public(void *data, int purpose, CurlAddress *place) 
     }
 #endif
     return (CurlSocket)made;
+#endif
 }
 
 // Says in `problem` when a rule of the request stopped it.

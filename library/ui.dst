@@ -220,6 +220,18 @@ enum Ui<M> {
         moved: List<Slide<M>>
         look: Look<M>
     }
+    // What moves an item of a `reorderable_list` when dragged: the `index`th
+    // of `rows` (the names of the list's rows in its path). `item` is the
+    // item's own label, `label` what a screen reader says.
+    Grip {
+        index: Int
+        rows: List<String>
+        item: String
+        label: String
+        enabled: Bool
+        moved: List<Reorder<M>>
+        look: Look<M>
+    }
     // A day, chosen in a calendar: written as `2026-12-23`, or "" for none,
     // from `first` to `last` ("" for no limit).
     Day {
@@ -318,6 +330,9 @@ enum Role {
     Article
     List { ordered: Bool }
     Item
+    // A list whose items can be moved, and one of them.
+    Movable
+    Moving
     // A table (its cells in a grid), a header cell, a cell.
     Table
     HeaderCell
@@ -385,6 +400,11 @@ class Toggle<M> {
 // The message a slider moved sends.
 class Slide<M> {
     make: (Float) -> M
+}
+
+// The message an item moved sends, made from the places it had and has.
+class Reorder<M> {
+    make: (Int, Int) -> M
 }
 
 // What a text field holds, for the keyboard a phone shows and how the text
@@ -1214,6 +1234,87 @@ fun list<M>(
         Look(style.merge(Style(gap = gap)), id, "", false, label, []),
         items.map(item),
     )
+}
+
+// A list whose items a person puts in order: each has a handle, dragged with
+// the mouse or a finger, or moved with the arrow keys, Home and End when it
+// has the focus. `on_move` gets the place the item had and the one it has now,
+// from 0; `reordered(items, from, to)` gives the items in their new order.
+//
+// `label` says what an item is, for screen readers and tests; `key` gives
+// each a name of its own, so that what the renderer keeps of its widgets
+// (the focus, a scroll offset) follows it.
+//
+//     reorderable_list(state.gifts, view = gift_row, on_move = Msg.Moved, label = title_of)
+fun reorderable_list<T, M>(
+    items: List<T>,
+    view: (T) -> Ui<M>,
+    on_move: ((Int, Int) -> M)? = none,
+    label: ((T) -> String)? = none,
+    key: ((T) -> String)? = none,
+    handle_label: (String, Int, Int) -> String = handle_words,
+    enabled: Bool = true,
+    gap: Int = 8,
+    style: Style = Style(),
+    id: String = "",
+    hidden: Bool = false,
+) -> Ui<M> {
+    fun name_of(entry: Pair<Int, T>) -> String {
+        key? { key(entry.second) } else { "{entry.first}" }
+    }
+    numbered = items.with_index()
+    names = numbered.map(name_of)
+    count = items.length()
+    moved: List<Reorder<M>> = if enabled {
+        on_move? { [Reorder(on_move)] } else { [] }
+    } else {
+        []
+    }
+    fun row(entry: Pair<Int, T>) -> Ui<M> {
+        named = label? { label(entry.second) } else { "" }
+        handle: Ui<M> = Ui.Grip(
+            entry.first,
+            names,
+            named,
+            handle_label(named, entry.first + 1, count),
+            enabled && !moved.is_empty(),
+            moved,
+            Look(),
+        )
+        content: Ui<M> = Ui.Layout(
+            Kind.Column,
+            Role.Plain,
+            Look(Style(grow = 1, min_width = 0, align = Align.Stretch)),
+            [view(entry.second)],
+        )
+        Ui.Layout(
+            Kind.Row,
+            Role.Moving,
+            Look(
+                Style(gap = 4, align = Align.Center),
+                if is_none(key) { "" } else { name_of(entry) },
+            ),
+            [handle, content],
+        )
+    }
+    base = Style(gap = gap, align = Align.Stretch, fill_width = true)
+    Ui.Layout(Kind.Column, Role.Movable, Look(base.merge(style), id, "", hidden), numbered.map(row))
+}
+
+// What a screen reader says of the handle of an item: "Move Lamp, 2 of 5".
+fun handle_words(item: String, place: Int, count: Int) -> String {
+    if item == "" { "Move item {place} of {count}" } else { "Move {item}, {place} of {count}" }
+}
+
+// `items` with the one at `from` moved to `to`: what `on_move` of a
+// `reorderable_list` asks for.
+fun reordered<T>(items: List<T>, from: Int, to: Int) -> List<T> {
+    if from < 0 || from >= items.length() {
+        return items
+    }
+    others = items.take(from) + items.skip(from + 1)
+    place = to.maximum(0).minimum(others.length())
+    others.take(place) + items.slice(from, from + 1) + others.skip(place)
 }
 
 // ----- Structure ------------------------------------------------------------------
@@ -3095,6 +3196,25 @@ class AppTest<S, M> {
         }
     }
 
+    // The app after the item labelled `item` of a `reorderable_list` was moved
+    // to place `to`, from 0.
+    fun move_item(item: String, to: Int) -> AppTest<S, M> {
+        match grip_by(self.view(), item) {
+            Ui.Grip { index, rows, moved, .. } => {
+                place = to.maximum(0).minimum(rows.length() - 1)
+                match moved.first() {
+                    none => self
+                    reorder => if place == index {
+                        self
+                    } else {
+                        self.send(reorder.make(index, place))
+                    }
+                }
+            }
+            _ => self
+        }
+    }
+
     // The app after `edit` (when there is one) made a message of `text`.
     fun sent(edit: Edit<M>?, text: String) -> AppTest<S, M> {
         edit? { self.send(edit.make(text)) } else { self }
@@ -3412,10 +3532,17 @@ class WindowTest<S, M> {
 
     // The window `milliseconds` later: its transitions and animations
     // moved on by that many frames' ticks (one each 16 milliseconds), as
-    // the window sends them while something moves.
+    // the window sends them while something moves or scrolls by itself.
     fun wait(milliseconds: Int) -> WindowTest<S, M> {
         fun tick(sofar: WindowTest<S, M>, index: Int) -> WindowTest<S, M> {
-            if moving_now(sofar.desk) { sofar.felt(of_app(sofar.app, Felt.Tick)) } else { sofar }
+            ticked = if moving_now(sofar.desk) {
+                sofar.felt(of_app(sofar.app, Felt.Tick))
+            } else {
+                sofar
+            }
+            carried = ticked.desk.carried
+            scrolls = carried? { carried.scrolling } else { false }
+            if scrolls { ticked.felt(of_app(sofar.app, Felt.Carrying)) } else { ticked }
         }
         (0..(milliseconds / 16)).fold(self, tick)
     }
@@ -3592,6 +3719,19 @@ private fun opener_of<M>(ui: Ui<M>) -> M? {
     }
 }
 
+// The handle of the item labelled `item`.
+private fun grip_by<M>(ui: Ui<M>, item: String) -> Ui<M>? {
+    match ui {
+        Ui.Grip { item: named, .. } => if named == item { return ui }
+        _ => {}
+    }
+    fun inner(found: Ui<M>?, each: Ui<M>) -> Ui<M>? {
+        found ?? grip_by(each, item)
+    }
+    none_yet: Ui<M>? = none
+    children_of(ui).fold(none_yet, inner)
+}
+
 private fun look_of<M>(ui: Ui<M>) -> Look<M> {
     match ui {
         Ui.Layout { kind, role, look, items } => look
@@ -3605,6 +3745,7 @@ private fun look_of<M>(ui: Ui<M>) -> Look<M> {
         Ui.Check { look, .. } => look
         Ui.Choice { look, .. } => look
         Ui.Slider { look, .. } => look
+        Ui.Grip { look, .. } => look
         Ui.Day { look, .. } => look
         Ui.Lazy { look, .. } => look
         Ui.Layer { look, .. } => look
@@ -3744,6 +3885,9 @@ private fun outline<M>(ui: Ui<M>, indent: String) -> List<String> {
             off = if enabled { "" } else { " (off)" }
             ["{indent}slider{titled} {value} of {minimum}..{maximum}{off}{look_text(look)}"]
         }
+        Ui.Grip { label, enabled, .. } => {
+            ["{indent}handle \"{label}\"{if enabled { "" } else { " (off)" }}"]
+        }
         Ui.Day { value, label, error, enabled, look, .. } => {
             titled = if label != "" { " \"{label}\"" } else { "" }
             off = if enabled { "" } else { " (off)" }
@@ -3809,6 +3953,8 @@ private fun role_name(role: Role) -> String {
         Role.Article => "article"
         Role.List { ordered } => if ordered { "list (ordered)" } else { "list" }
         Role.Item => "item"
+        Role.Movable => "reorderable_list"
+        Role.Moving => "item"
         Role.Table => "table"
         Role.HeaderCell => "header_cell"
         Role.Cell => "cell"
@@ -4018,6 +4164,8 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                     table_rows(all(items), look.style.columns ?? 1),
                 )
                 Role.Quote => element("blockquote", "quote", look, [], all(items))
+                Role.Movable => element("ul", "column ui-moves", look, [], all(items))
+                Role.Moving => element("li", "row ui-moving", look, [], all(items))
                 Role.Form { action, method } => element(
                     "form",
                     kind_name,
@@ -4303,6 +4451,27 @@ private fun lower_here<M>(ui: Ui<M>, theme: Theme) -> Lowered<M> {
                 [],
             )
             element("label", "field", look, [], field_parts(label, box, ""))
+        }
+        Ui.Grip { index, label, enabled, moved, look, .. } => {
+            // (Dragged by the page's script, which tells the new place.)
+            fun placed(reorder: Reorder<M>) -> Attribute<M> {
+                fun read(text: String) -> M {
+                    reorder.make(index, text.to_int() ?? index)
+                }
+                Attribute.Event("move", Handler.Value(read))
+            }
+            element(
+                "button",
+                "grip",
+                look,
+                [
+                    Attribute.Property("type", "button"),
+                    Attribute.Property("aria-label", label),
+                    Attribute.Flag("disabled", !enabled),
+                ] +
+                    moved.map(placed),
+                [],
+            )
         }
         Ui.Day { value, first, last, label, error, enabled, changed, look } => {
             fun picked(edit: Edit<M>) -> Attribute<M> {
@@ -4895,6 +5064,8 @@ private fun role_tag(role: Role, plain: String) -> String {
         Role.Article => "article"
         Role.List { ordered } => if ordered { "ol" } else { "ul" }
         Role.Item => "li"
+        Role.Movable => "ul"
+        Role.Moving => "li"
         Role.Table => "table"
         Role.HeaderCell => "th"
         Role.Cell => "td"
@@ -5565,6 +5736,26 @@ private fun base_rules() -> List<BaseRule> {
             "ul.ui-column,ol.ui-column\{padding-left:1.5em}li.ui-column\{display:list-item}",
         ),
         BaseRule(["text"], ".ui-text\{white-space:pre-wrap}"),
+        BaseRule(
+            ["moves"],
+            "ul.ui-moves\{list-style:none;padding-left:0}" +
+                ".ui-lifted\{position:relative;z-index:1;background:var(--ui-surface);" +
+                "border-radius:var(--ui-corner);box-shadow:{shadow_css(2)}}" +
+                ".ui-lifted .ui-grip\{cursor:grabbing}",
+        ),
+        BaseRule(["moving"], "li.ui-moving\{display:flex}"),
+        BaseRule(
+            ["grip"],
+            ".ui-grip\{flex:none;width:32px;height:32px;display:flex;align-items:center;" +
+                "justify-content:center;margin:0;padding:0;border:none;background:none;" +
+                "color:var(--ui-muted);border-radius:var(--ui-corner);cursor:grab;user-select:none;" +
+                "touch-action:none}" +
+                ".ui-grip::before\{content:'';width:12px;height:18px;" +
+                "background:radial-gradient(circle,currentColor 1.6px,transparent 2px) 0 0/6px 6px}" +
+                ".ui-grip:hover\{color:var(--ui-on-surface)}" +
+                ".ui-grip:focus-visible\{outline:2px solid var(--ui-primary)}" +
+                ".ui-grip:disabled\{opacity:.4;cursor:default}",
+        ),
         BaseRule(["paragraph"], ".ui-paragraph\{margin:0;white-space:pre-wrap}"),
         BaseRule(
             ["h1", "h2", "h3", "h4", "h5", "h6"],
@@ -5833,6 +6024,8 @@ private class Desk<S> {
     dragging: String? = none
     drag_from: Float = 0.0
     drag_offset: Float = 0.0
+    // The item of a `reorderable_list` being dragged.
+    carried: Carried? = none
     // The animations' clock, in milliseconds: it moves only while
     // something moves. The widgets changing look (by path), and the look
     // each widget with a transition or an animation had when last laid
@@ -5854,6 +6047,54 @@ private class Desk<S> {
     // they are (see `menu_lines`).
     system_menus: Bool = false
     menus: String = ""
+}
+
+// An item of a `reorderable_list` being dragged.
+private class Carried {
+    // Its handle's path, the paths of the list's rows, and where they were
+    // when it was taken, in the window's pixels.
+    grip: String
+    paths: List<String>
+    rows: List<Area>
+    // Its place then, and the one it would take now.
+    index: Int
+    to: Int
+    // Where the pointer took it, and how far it moved since, down.
+    from: Float
+    by: Float = 0.0
+    // The scrolling area it is in, its offset when the item was taken, and
+    // whether it scrolls by itself, the pointer being near an edge.
+    scroller: String = ""
+    offset: Float = 0.0
+    scrolling: Bool = false
+
+    // How far down the row at `path` is drawn from its place, in pixels.
+    fun shift(path: String) -> Float {
+        at = self.paths.index_of(path) ?? return 0.0
+        if at == self.index {
+            return self.by
+        }
+        // The others make room, as much as the row leaves.
+        own = self.rows.get(self.index)
+        next = self.rows.get(self.index + 1)
+        before = self.rows.get(self.index - 1)
+        room = own? {
+            next? {
+                next.y - own.y
+            } else {
+                before? { own.y + own.height - before.y - before.height } else { own.height }
+            }
+        } else {
+            0.0
+        }
+        if at > self.index && at <= self.to {
+            -room
+        } else if at < self.index && at >= self.to {
+            room
+        } else {
+            0.0
+        }
+    }
 }
 
 // A widget going from one look to another, from `start` on the clock.
@@ -5915,6 +6156,8 @@ private enum Felt<M> {
     Access { line: String }
     // The image of the head's `icon`, read from its URL.
     Iconed { bytes: Bytes? }
+    // The list scrolls under an item held near an edge.
+    Carrying
     // A frame's time passed while widgets move (see `Desk.clock`).
     Tick
     // For the drawings that listen: a frame, the seconds since the last
@@ -6383,6 +6626,7 @@ private fun heard_key<S, M>(
             Ui.Slider => true
             Ui.Choice => true
             Ui.Day => true
+            Ui.Grip => true
             _ => false
         }
     }
@@ -7123,6 +7367,7 @@ private fun access_node<S, M>(hit: Hit<M>, desk: Desk<S>, title: String) -> List
             share = if maximum > minimum { (value - minimum) / (maximum - minimum) } else { 0.0 }
             node("slider", 0, on(enabled, "f+"), named, "{share}")
         }
+        Ui.Grip { label, enabled, .. } => node("button", 0, on(enabled, "f+"), label, "")
         Ui.Day { value, first, last, enabled, .. } => {
             if hit.option >= day_back() {
                 way = if hit.option == day_back() { -1 } else { 1 }
@@ -7195,6 +7440,8 @@ private fun access_role(role: Role) -> String {
         Role.Article => "article"
         Role.List => "list"
         Role.Item => "list_item"
+        Role.Movable => "list"
+        Role.Moving => "list_item"
         Role.Table => "table"
         Role.HeaderCell => "cell"
         Role.Cell => "cell"
@@ -7345,6 +7592,7 @@ private fun felt_moved<S, M>(
         // (The clock moves in `looks_moved`.)
         Felt.Tick => stay(app, desk)
         Felt.Today { at } => stay(app, desk.with(today = local_day(at)))
+        Felt.Carrying => scrolled_under(app, desk)
         Felt.Framed { seconds } => {
             fun told(hit: Hit<M>) -> List<Order<Felt<M>>> {
                 events = events_of(hit)
@@ -7433,6 +7681,10 @@ private fun felt_moved<S, M>(
                         stay(app, held.with(caret = caret, anchor = caret))
                     }
                     Ui.Slider => slid_to(app, held, found, at.x)
+                    Ui.Grip { index, rows, .. } => stay(
+                        app,
+                        held.with(carried = taken_up(app, desk, found.path, index, rows, at)),
+                    )
                     _ => stay(app, held)
                 }
             } else {
@@ -7443,6 +7695,10 @@ private fun felt_moved<S, M>(
             match desk.dragging {
                 none => {}
                 _ => return stay(app, desk.with(pointer = at, down = "", dragging = none))
+            }
+            match desk.carried {
+                none => {}
+                carried => return put_down(app, desk.with(pointer = at, down = ""), carried)
             }
             found = pressable_at(laid_out(app, desk).hits, at)
             released = desk.with(pointer = at, down = "")
@@ -7472,7 +7728,11 @@ private fun felt_moved<S, M>(
                 offset = ((desk.offsets.get(found.path) ?? 0.0) + by.y)
                     .maximum(0.0)
                     .minimum(found.scroll)
-                stay(app, desk.with(offsets = desk.offsets.with(found.path, offset)))
+                scrolled = desk.with(offsets = desk.offsets.with(found.path, offset))
+                match desk.carried {
+                    none => stay(app, scrolled)
+                    carried => carried_to(app, scrolled, carried)
+                }
             } else {
                 stay(app, desk)
             }
@@ -7575,6 +7835,10 @@ private fun pointer_moved<S, M>(
         } else {
             stay(app, moved.with(dragging = none))
         }
+    }
+    match desk.carried {
+        none => {}
+        carried => return carried_to(app, moved, carried)
     }
     // Dragging a slider.
     if desk.down == "" {
@@ -7691,6 +7955,7 @@ private fun pressed_on<S, M>(
         }
         Ui.Field => stay(app, desk)
         Ui.Slider => stay(app, desk)
+        Ui.Grip => stay(app, desk)
         Ui.Media { video, source, .. } => media_pressed(app, desk, hit, video, source)
         _ => match hit.clicked.first() {
             none => if hit.link != "" {
@@ -7900,6 +8165,159 @@ private fun sending<S, M>(app: App<S, M>, desk: Desk<S>, message: M) -> Moved<De
     Moved(desk, [Order.Send(sent)])
 }
 
+// The item whose handle is at `grip` taken up by the pointer at `at`.
+private fun taken_up<S, M>(
+    app: App<S, M>,
+    desk: Desk<S>,
+    grip: String,
+    index: Int,
+    names: List<String>,
+    at: Point,
+) -> Carried? {
+    laid = laid_out(app, desk)
+    paths = rows_of(grip, index, names)
+    fun area(path: String) -> Area? {
+        fun this_one(box: Hit<M>) -> Bool {
+            box.path == path
+        }
+        box = laid.boxes.filter(this_one).first()
+        box? { Area(box.x, box.y, box.width, box.height) } else { none }
+    }
+    rows = paths.map(area).present()
+    if rows.length() != paths.length() {
+        return none
+    }
+    within = scroller_at(laid.hits, at)
+    path = within? { within.path } else { "" }
+    Carried(
+        grip,
+        paths,
+        rows,
+        index,
+        index,
+        at.y,
+        scroller = path,
+        offset = desk.offsets.get(path) ?? 0.0,
+    )
+}
+
+// The paths of the rows of the list whose `index`th row has its handle at
+// `grip`: the handle is its row's first widget.
+private fun rows_of(grip: String, index: Int, names: List<String>) -> List<String> {
+    own = names.get(index) ?? ""
+    list = grip.slice(0, grip.length() - 2 - own.length())
+    fun path(name: String) -> String {
+        list + name
+    }
+    names.map(path)
+}
+
+// The window with the item carried to where the pointer is: the place it
+// takes is after every other row whose middle is above its own.
+private fun carried_to<S, M>(
+    app: App<S, M>,
+    desk: Desk<S>,
+    carried: Carried,
+) -> Moved<Desk<S>, Felt<M>> {
+    scrolled = (desk.offsets.get(carried.scroller) ?? 0.0) - carried.offset
+    by = desk.pointer.y - carried.from + scrolled
+    own = carried.rows.get(carried.index) ?? Area(0.0, 0.0, 0.0, 0.0)
+    fun above(at: Int) -> Bool {
+        row = carried.rows.get(at) ?? own
+        middle = row.y + row.height / 2.0
+        // The edge that goes first passes the middle of the row.
+        if at < carried.index {
+            middle < own.y + by
+        } else {
+            at != carried.index && middle < own.y + own.height + by
+        }
+    }
+    to = (0..carried.rows.length()).filter(above).to_list().length()
+    edge = edge_speed(app, desk, carried.scroller)
+    now = carried.with(by = by, to = to, scrolling = edge != 0.0)
+    waiting: List<Order<Felt<M>>> = if edge != 0.0 && !carried.scrolling {
+        [Order.After(16, of_app(app, Felt.Carrying), 0)]
+    } else {
+        []
+    }
+    Moved(desk.with(carried = now), waiting)
+}
+
+// How far the area at `path` scrolls in 16 milliseconds with an item held
+// where the pointer is: more the nearer it is to the top or the bottom.
+private fun edge_speed<S, M>(app: App<S, M>, desk: Desk<S>, path: String) -> Float {
+    area = scroller_by(laid_out(app, desk).hits, path)
+    area? {
+        offset = desk.offsets.get(path) ?? 0.0
+        up = area.y + 48.0 - desk.pointer.y
+        down = desk.pointer.y - (area.y + area.height - 48.0)
+        if up > 0.0 && offset > 0.0 {
+            -(up / 4.0).minimum(16.0)
+        } else if down > 0.0 && offset < area.scroll {
+            (down / 4.0).minimum(16.0)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
+    }
+}
+
+private fun scrolled_under<S, M>(app: App<S, M>, desk: Desk<S>) -> Moved<Desk<S>, Felt<M>> {
+    carried = match desk.carried {
+        none => return stay(app, desk)
+        carried => carried
+    }
+    path = carried.scroller
+    most = scroller_by(laid_out(app, desk).hits, path)
+    room = most? { most.scroll } else { 0.0 }
+    offset = ((desk.offsets.get(path) ?? 0.0) + edge_speed(app, desk, path))
+        .maximum(0.0)
+        .minimum(room)
+    carried_to(
+        app,
+        desk.with(offsets = desk.offsets.with(path, offset)),
+        carried.with(scrolling = false),
+    )
+}
+
+// The item put down where it is: its message, when that is another place.
+private fun put_down<S, M>(
+    app: App<S, M>,
+    desk: Desk<S>,
+    carried: Carried,
+) -> Moved<Desk<S>, Felt<M>> {
+    placed = desk.with(carried = none)
+    found = hit_by(laid_out(app, placed).hits, carried.grip)
+    found? { moved_to(app, placed, found, carried.to) } else { stay(app, placed) }
+}
+
+// The item of the handle `hit` moved to place `to`, the focus with it.
+private fun moved_to<S, M>(
+    app: App<S, M>,
+    desk: Desk<S>,
+    hit: Hit<M>,
+    to: Int,
+) -> Moved<Desk<S>, Felt<M>> {
+    match hit.ui {
+        Ui.Grip { index, rows, moved, .. } => {
+            if to == index || to < 0 || to >= rows.length() {
+                return stay(app, desk)
+            }
+            match moved.first() {
+                none => stay(app, desk)
+                reorder => {
+                    // (A row with a name of its own keeps its path.)
+                    keyed = rows.get(index) ?? "" != "{index}"
+                    row = rows_of(hit.path, index, rows).get(if keyed { index } else { to }) ?? ""
+                    sending(app, desk.with(focus = "{row}/0"), reorder.make(index, to))
+                }
+            }
+        }
+        _ => stay(app, desk)
+    }
+}
+
 // A slider moved to where `x` is along it.
 private fun slid_to<S, M>(
     app: App<S, M>,
@@ -8049,6 +8467,10 @@ private fun keyed<S, M>(app: App<S, M>, desk: Desk<S>, press: KeyPress) -> Moved
             }
         }
         Key.Escape => {
+            // An item being dragged goes back.
+            if !is_none(desk.carried) {
+                return stay(app, desk.with(carried = none, down = ""))
+            }
             if desk.opened != "" {
                 return stay(app, desk.with(opened = "", submenu = ""))
             }
@@ -8118,6 +8540,23 @@ private fun key_on<S, M>(
                     stay(app, desk)
                 }
             }
+        }
+        Ui.Grip { index, rows, .. } => {
+            to = match press.key {
+                Key.Up => index - 1
+                Key.Left => index - 1
+                Key.Down => index + 1
+                Key.Right => index + 1
+                Key.Other { name } => if name == "Home" {
+                    0
+                } else if name == "End" {
+                    rows.length() - 1
+                } else {
+                    index
+                }
+                _ => index
+            }
+            moved_to(app, desk, hit, to)
         }
         Ui.Day { value, first, last, changed, .. } => {
             days = match press.key {
@@ -8625,6 +9064,7 @@ private class Hit<M> {
             Ui.Check { enabled, .. } => enabled
             Ui.Choice { enabled, popup, .. } => enabled && (popup || self.option >= 0)
             Ui.Slider { enabled, .. } => enabled
+            Ui.Grip { enabled, .. } => enabled
             Ui.Day { enabled, .. } => enabled
             // A dialog's panel and backdrop stop clicks reaching what is
             // under them; a menu's button opens it.
@@ -8824,6 +9264,8 @@ private class Scope {
     holder_bottom: Float = 1000000000.0
     // The scrolling area whose bar is dragged, by its path.
     dragging: String? = none
+    // The item of a `reorderable_list` being dragged.
+    carried: Carried? = none
     // The animations' clock, the widgets changing look and the looks last
     // laid out (see `Desk`).
     clock: Float = 0.0
@@ -8977,6 +9419,7 @@ private fun lay_out<S, M>(app: App<S, M>, desk: Desk<S>) -> Laid<M> {
         desk.composing,
         Area(0.0, 0.0, desk.size.width, desk.size.height),
         dragging = desk.dragging,
+        carried = desk.carried,
         clock = desk.clock,
         motions = desk.motions,
         looks = desk.looks,
@@ -9723,6 +10166,7 @@ private fun content_size<M>(
             count = options.length().to_float()
             Size(options.fold(0.0, widest), legend + count * row + (count - 1.0).maximum(0.0) * 4.0)
         }
+        Ui.Grip => Size(32.0, 32.0)
         Ui.Slider { label, .. } => {
             small = pen.with(size = pen.size * 0.875)
             top = if label != "" { words_size(label, small, room).height + 4.0 } else { 0.0 }
@@ -10076,6 +10520,7 @@ private fun place<M>(
         Ui.Choice => false
         Ui.Day => false
         Ui.Slider => false
+        Ui.Grip => false
         Ui.Media => false
         Ui.Layer => false
         _ => true
@@ -10239,6 +10684,12 @@ private fun place<M>(
             inner_height,
         )
         Ui.Slider => slider_laid(ui, inner_pen, scope, path, inner_x, inner_y, inner_width)
+        Ui.Grip { enabled: movable, .. } => {
+            light = opacity * (if movable { 1.0 } else { 0.4 })
+            carried = scope.carried
+            shining = carried? { carried.grip == path } else { over && movable }
+            grip_laid(ui, theme, shining, light, scope, path, inner_x, inner_y)
+        }
         _ => laid_items(
             ui,
             style,
@@ -10255,7 +10706,12 @@ private fun place<M>(
         none => own.then(inside)
         amount => saturated(own.then(inside), amount)
     }
-    drawn = transformed(painted_all, style, left, top, across, down)
+    turned = transformed(painted_all, style, left, top, across, down)
+    drawn = if is_moving(ui) {
+        carried_row(turned, scope, path, left, top, across, down, corner)
+    } else {
+        turned
+    }
     match style.sticky {
         none => drawn
         offset => stuck(drawn, offset.to_float(), top, down, scope)
@@ -13061,6 +13517,106 @@ private fun choice_laid<M>(
         }
         _ => nothing_laid(shown_items(ui, path, scope))
     }
+}
+
+private fun is_moving<M>(ui: Ui<M>) -> Bool {
+    match ui {
+        Ui.Layout { role: Role.Moving, .. } => true
+        _ => false
+    }
+}
+
+// A row of a `reorderable_list` where it shows while one is dragged: that one
+// over everything else, under the pointer, the others making room for it.
+private fun carried_row<M>(
+    laid: Laid<M>,
+    scope: Scope,
+    path: String,
+    left: Float,
+    top: Float,
+    across: Float,
+    down: Float,
+    corner: Float,
+) -> Laid<M> {
+    carried = match scope.carried {
+        none => return laid
+        carried => carried
+    }
+    shift = carried.shift(path) / scope.zoom
+    fun moved(hit: Hit<M>) -> Hit<M> {
+        hit.with(y = hit.y + shift, text_y = hit.text_y + shift)
+    }
+    if carried.paths.get(carried.index) == path {
+        theme = scope.theme
+        no_clicks: List<Click<Felt<M>>> = []
+        plate: Drawing<Felt<M>> = Drawing.Rectangle(
+            left,
+            top,
+            across,
+            down,
+            corner.maximum(theme.corner.to_float()),
+            painted(theme.surface, theme, 1.0),
+            Stroke(painted(theme.primary, theme, 1.0), 1.0),
+            no_clicks,
+        )
+        none_drawn: List<Drawing<Felt<M>>> = []
+        no_hits: List<Hit<M>> = []
+        lifted = Drawing.Group(Place(0.0, shift), [plate] + laid.drawings + laid.over)
+        return Laid(
+            none_drawn,
+            no_hits,
+            [lifted],
+            (laid.hits + laid.over_hits).map(moved),
+            laid.modal,
+            laid.boxes.map(moved),
+            laid.looks,
+        )
+    }
+    if shift == 0.0 {
+        return laid
+    }
+    Laid(
+        [Drawing.Group(Place(0.0, shift), laid.drawings)],
+        laid.hits.map(moved),
+        laid.over,
+        laid.over_hits,
+        laid.modal,
+        laid.boxes.map(moved),
+        laid.looks,
+    )
+}
+
+// The handle of an item that can be moved: two columns of three dots.
+private fun grip_laid<M>(
+    ui: Ui<M>,
+    theme: Theme,
+    lit: Bool,
+    opacity: Float,
+    scope: Scope,
+    path: String,
+    x: Float,
+    y: Float,
+) -> Laid<M> {
+    color = painted(if lit { theme.on_surface } else { theme.muted }, theme, opacity)
+    no_clicks: List<Click<Felt<M>>> = []
+    fun dot(index: Int) -> Drawing<Felt<M>> {
+        Drawing.Ellipse(
+            x + 13.0 + (index % 2).to_float() * 6.0,
+            y + 10.0 + (index / 2).to_float() * 6.0,
+            1.6,
+            1.6,
+            color,
+            Stroke(Color(0.0, 0.0, 0.0, 0.0), 0.0),
+            no_clicks,
+        )
+    }
+    ring = if scope.ringed && scope.focus == path {
+        [focus_ring(x, y, 32.0, 32.0, theme.corner.to_float(), theme)]
+    } else {
+        []
+    }
+    no_taps: List<Tap<M>> = []
+    Laid((0..6).map(dot).to_list() + ring, [Hit(path, x, y, 32.0, 32.0, no_taps, "", 0.0, ui)])
 }
 
 // A slider: its label, its track (filled up to the value) and its thumb.

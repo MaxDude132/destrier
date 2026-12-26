@@ -573,6 +573,88 @@ Page(State(), view, update).start()
     assert!(none.contains("<p>guest  false 0 0</p>"), "{none}");
 }
 
+/// The items of a `reorderable_list` move with the keys in a page: the focus
+/// follows the item, and its new place is said (issue #482).
+#[test]
+fn a_list_is_put_in_order_in_a_page() {
+    if !tools() {
+        return;
+    }
+    let work = work("reorder");
+    std::fs::write(
+        work.join("gifts.dst"),
+        r#"from ui import App, Step, Ui, column, reorderable_list, reordered, text
+
+class State {
+    gifts: List<String>
+}
+
+enum Msg {
+    Moved { from: Int, to: Int }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Moved { from, to } => Step(State(reordered(state.gifts, from, to)))
+    }
+}
+
+fun same(gift: String) -> String {
+    gift
+}
+
+fun row(gift: String) -> Ui<Msg> {
+    text(gift)
+}
+
+fun view(state: State) -> Ui<Msg> {
+    column {
+        text("order: {state.gifts.join(" ")}")
+        reorderable_list(state.gifts, row, Msg.Moved, label = same, key = same)
+    }
+}
+
+App(State(["Lamp", "Book", "Vase"]), view, update).start()
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "gifts.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let ran = Command::new("node")
+        .arg(root().join("tests/browser/page.mjs"))
+        .arg(work.join("gifts-web"))
+        .arg("gifts")
+        .arg(r#"[{"grip": [0, "ArrowDown"]}, {"grip": [2, "Home"]}, {"grip": [2, "ArrowDown"]}]"#)
+        .output()
+        .expect("node runs");
+    let page = String::from_utf8_lossy(&ran.stdout);
+    let told: Vec<&str> = page
+        .lines()
+        .flat_map(|line| match line.split_once("order: ") {
+            Some((_, rest)) => rest.split('<').next(),
+            None => line.starts_with("said: ").then_some(line),
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "Lamp Book Vase",
+            "said: Move Lamp, 2 of 3; focus: Move Lamp, 2 of 3",
+            "Book Lamp Vase",
+            "said: Move Vase, 1 of 3; focus: Move Vase, 1 of 3",
+            "Vase Book Lamp",
+            "said: nothing; focus: Move Lamp, 3 of 3",
+            "Vase Book Lamp",
+        ],
+        "{page}\n{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+}
+
 /// A browser writes a slider's value its own way, `3` where the page has
 /// `3.0`: that is not a change someone made (issue #451).
 #[test]
