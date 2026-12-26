@@ -5482,6 +5482,16 @@ static int web_poller_wait(uint64_t *token, int milliseconds) {
     if (got <= 0) {
         return 0;
     }
+    // The ready pipe's own report is never kept for another thread: until it
+    // is answered the pipe is not watched, and the byte written below would
+    // wake nobody, however many threads wait.
+    for (int index = 1; index < got; index++) {
+        if (tokens[index] == WEB_TOKEN_READY) {
+            tokens[index] = tokens[0];
+            tokens[0] = WEB_TOKEN_READY;
+            break;
+        }
+    }
     *token = tokens[0];
     if (got > 1) {
         size_t kept = web_pending_keep(tokens + 1, (size_t)got - 1);
