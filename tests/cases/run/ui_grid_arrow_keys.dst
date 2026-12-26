@@ -94,3 +94,55 @@ fun choose(chosen: Int, place: Int) -> Step<Int, Int> {
 
 alone = App(0, whole, choose).test().window(600.0, 400.0).press(Key.Tab)
 print("alone: {alone.press(Key.Right).press(Key.Down).press(Key.Space).state()}")
+
+// Issue #512: a cell turned off once played, or gone, is still where the
+// arrows go on from, and the app does not hear them.
+class Played {
+    places: List<Int> = []
+    heard: Int = 0
+    shrinks: Bool = false
+}
+
+fun cells(state: Played) -> Ui<Msg> {
+    gone = if state.shrinks { state.places } else { [] }
+    fun stays(place: Int) -> Bool {
+        !gone.contains(place)
+    }
+    fun cell(place: Int) -> Ui<Msg> {
+        button(
+            "{place}",
+            on_click = Msg.Chosen(place),
+            enabled = !state.places.contains(place),
+            id = "cell-{place}",
+        )
+    }
+    column {
+        grid(columns = 3, arrow_keys = true, items = (0..9).filter(stays).to_list().map(cell))
+    }
+}
+
+fun play(state: Played, message: Msg) -> Step<Played, Msg> {
+    match message {
+        Msg.Chosen { place } => Step(state.with(places = state.places.append(place)))
+        Msg.Pressed => Step(state.with(heard = state.heard + 1))
+        _ => Step(state)
+    }
+}
+
+fun playing(shrinks: Bool, keys: List<Key>) -> String {
+    fun pressed(window: WindowTest<Played, Msg>, key: Key) -> WindowTest<Played, Msg> {
+        window.press(key)
+    }
+    game = App(Played(shrinks = shrinks), cells, play, on_key = Msg.Pressed)
+    start = game.test().window(600.0, 400.0).press(Key.Tab)
+    played = keys.fold(start, pressed).state()
+    "{played.places} heard {played.heard}"
+}
+
+print("played, right: {playing(false, [Key.Right, Key.Space, Key.Right, Key.Space])}")
+print(
+    "played, down, right: {playing(false, [Key.Space, Key.Down, Key.Space, Key.Right, Key.Space])}",
+)
+print("played, end: {playing(false, [Key.Space, Key.Other("End"), Key.Space])}")
+// (0 1 2, 3 4 5, 6 7 8 without 1: 0 2 3, 4 5 6, 7 8.)
+print("gone, down: {playing(true, [Key.Right, Key.Space, Key.Down, Key.Space])}")

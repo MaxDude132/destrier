@@ -881,7 +881,7 @@ column
 
 In a page, the scene is drawn again each time the view changes, with WebGPU or WebGL2 like a graphics app; an app may hold several drawings. The scene is a plain value of the view, so it changes with the state, as the rest of the app does. When only the drawing changed, the page draws its canvas again and leaves the rest as it is.
 
-A drawing hears what a graphics app hears, with the same names and meanings: `on_frame`, `on_key_down`, `on_key_up`, `on_pointer_down`, `on_pointer_up`, `on_pointer_move` and `on_pointer`, with points in the scene's own pixels. So a page holds a game, or a pad to draw on, beside its text and inputs:
+A drawing hears what a graphics app hears, with the same names and meanings: `on_frame`, `on_key_down`, `on_key_up`, `on_pointer_down`, `on_pointer_up`, `on_pointer_move`, `on_pointer`, `on_wheel` and `on_wheel_at`, with points in the scene's own pixels. So a page holds a game, or a pad to draw on, beside its text and inputs:
 
 ```destrier
 from ui import App, Ui, Step, column, text_field, drawing
@@ -937,6 +937,8 @@ print(app.key_down(Key.Right).frame(0.5).key_up(Key.Right).frame(0.5).state.x)
 - A press keeps its pointer: a drag goes on outside the drawing until it is let go.
 - A drawing with key events takes the focus, by a click or Tab, and hears the keys while it has it. While nothing in the app has the focus, the first drawing with key events hears them. A key held when the focus goes elsewhere is let go: `on_key_up` is sent.
 - Frames come only while the drawing is in sight and its window or tab is shown.
+- A drawing with `on_wheel` or `on_wheel_at` (to zoom a board, say) keeps the wheel: the page, or the list it is in, does not scroll under it. Over any other drawing they scroll as usual.
+- The colors of `ui`'s [`theme()`](ui.md#themes) are those of the theme in use.
 
 `click_drawing(x, y)` on an `AppTest` clicks the app's first drawing at a point of its scene. `examples/seat_picker.dst` picks seats in a drawing and lists them beside it.
 

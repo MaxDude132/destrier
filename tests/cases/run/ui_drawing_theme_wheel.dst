@@ -1,0 +1,105 @@
+// The colors of `theme()` in a drawing's scene (issue #510), and the wheel
+// over a drawing (issue #511).
+from ui import App, Step, Style, Theme, Ui, column, drawing, fitted_drawing, text, theme
+from graphics import Color,
+    DropShadow,
+    Fog,
+    Light,
+    Point,
+    Scene,
+    Size,
+    box,
+    circle,
+    gradient,
+    group,
+    instances,
+    label,
+    label3d,
+    rectangle,
+    scene,
+    scene3d,
+    sun
+
+enum Msg {
+    Turned { by: Point }
+    TurnedAt { at: Point, by: Point }
+}
+
+fun board() -> Scene<Msg> {
+    scene(background = theme().card) {
+        rectangle(width = 10.0, height = 10.0, fill = theme().primary, stroke = theme().error)
+        group(x = 20.0) {
+            circle(5.0, 5.0, 5.0, fill = theme().accent, shadow = DropShadow(theme().outline))
+        }
+        label("words", color = theme().muted)
+        gradient(colors = [theme().on_primary, Color.hex("#123456")])
+        scene3d(
+            light = Light(color = theme().surface, ground = theme().muted),
+            fog = Fog(theme().surface),
+        ) {
+            box(color = theme().primary)
+            instances(box(), [], [theme().error])
+            label3d("1", color = theme().on_surface)
+            sun(color = theme().error)
+        }
+    }
+}
+
+fun fitted(size: Size) -> Scene<Msg> {
+    scene(background = theme().surface) {
+        rectangle(width = size.width, height = 1.0, fill = theme().on_surface)
+    }
+}
+
+fun view(said: List<String>) -> Ui<Msg> {
+    column {
+        column(style = Style(accent = Color.hex("#00aa00"))) {
+            drawing(board(), 100.0, 50.0, id = "board", on_wheel = Msg.Turned)
+        }
+        fitted_drawing(
+            fitted,
+            id = "fitted",
+            style = Style(height = 50),
+            on_wheel_at = Msg.TurnedAt,
+        )
+        drawing(scene {}, 100.0, 50.0, id = "deaf")
+        for _ in 0..30 { text("row") }
+    }
+}
+
+fun update(said: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    Step(
+        said.append(match message {
+            Msg.Turned { by } => "by {by.x} {by.y}"
+            Msg.TurnedAt { at, by } => "at {at.x} {at.y} by {by.x} {by.y}"
+        }),
+    )
+}
+
+fun in_theme(theme: Theme) -> App<List<String>, Msg> {
+    none_said: List<String> = []
+    App(none_said, view, update, theme = theme)
+}
+
+fun shown(theme: Theme) -> String {
+    fun of_drawings(line: String) -> Bool {
+        !line.contains("row")
+    }
+    in_theme(theme).test().window_text(200.0, 200.0).lines().filter(of_drawings).join("\n")
+}
+
+print(shown(Theme.light()))
+print(shown(Theme.dark()))
+
+// In a page's test, by the drawing's id.
+page = in_theme(Theme()).test().wheel(1.0, 2.0, 0.0, 50.0).wheel(3.0, 4.0, 5.0, 6.0, "fitted")
+print(page.state)
+
+// In a window, what the drawing hears scrolls nothing; the others do.
+window = in_theme(Theme()).test().window(200.0, 200.0)
+heard = window.wheel(10.0, 20.0, 30.0).wheel(10.0, 70.0, -30.0)
+print(heard.state())
+print(heard.text() == window.text())
+scrolled = heard.wheel(10.0, 120.0, 30.0)
+print(scrolled.state().length())
+print(scrolled.text() == window.text())

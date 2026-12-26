@@ -1,0 +1,53 @@
+scene #ffffff
+  clip 0,0 100x50
+    rectangle 0,0 100x50 fill #ffffff
+    group at 0,0
+      rectangle 0,0 10x10 fill #3b5bdb stroke #c92a2a 1
+      group at 20,0
+        shadow #d0d4dc 0,4 blur 8
+          circle 5,5 radius 5 fill #00aa00
+      text "words" at 0,0 size 16 color #5c6370
+      gradient 0,0 100x100 angle 0 colors #ffffff #123456
+      scene3d eye 0,1.5,5 target 0,0,0 light -0.4,-1,-0.6 #ffffff 0.7 ambient 0.3 fog #ffffff 10 to 50
+        box at 0,0,0 1x1x1 color #3b5bdb
+        0 instances
+          box at 0,0,0 1x1x1 color #ffffff
+        label3d "1" at 0,0,0 size 0.3 center color #1d2030
+        sun 0,-1,0 #c92a2a 1
+  clip 0,50 200x50
+    rectangle 0,50 200x50 fill #ffffff
+    group at 0,50
+      rectangle 0,0 200x1 fill #1d2030
+  clip 0,100 100x50
+    rectangle 0,100 100x50 fill #000000
+    group at 0,100
+  rectangle 192,2 6x41.977 corners 3 fill #1d203059
+scene #171922
+  clip 0,0 100x50
+    rectangle 0,0 100x50 fill #171922
+    group at 0,0
+      rectangle 0,0 10x10 fill #748ffc stroke #ff6b6b 1
+      group at 20,0
+        shadow #3d414f 0,4 blur 8
+          circle 5,5 radius 5 fill #00aa00
+      text "words" at 0,0 size 16 color #9da4b0
+      gradient 0,0 100x100 angle 0 colors #0f111a #123456
+      scene3d eye 0,1.5,5 target 0,0,0 light -0.4,-1,-0.6 #171922 0.7 ambient 0.3 fog #171922 10 to 50
+        box at 0,0,0 1x1x1 color #748ffc
+        0 instances
+          box at 0,0,0 1x1x1 color #ffffff
+        label3d "1" at 0,0,0 size 0.3 center color #e8eaef
+        sun 0,-1,0 #ff6b6b 1
+  clip 0,50 200x50
+    rectangle 0,50 200x50 fill #171922
+    group at 0,50
+      rectangle 0,0 200x1 fill #e8eaef
+  clip 0,100 100x50
+    rectangle 0,100 100x50 fill #000000
+    group at 0,100
+  rectangle 192,2 6x41.977 corners 3 fill #e8eaef59
+["by 0.0 50.0", "at 3.0 4.0 by 5.0 6.0"]
+["by 0.0 30.0", "at 10.0 20.0 by 0.0 -30.0"]
+true
+2
+false

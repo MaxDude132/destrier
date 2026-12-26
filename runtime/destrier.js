@@ -801,6 +801,7 @@ function setAttributes(element, old, attributes, send) {
       // What happens to a drawing: its pointers, keys and frames.
       if (!("hear" in element.__destrier)) listenToDrawing(element, send);
       element.__destrier.hear = value;
+      listenToWheel(element, (attributes["data-hears"] ?? "").split(" ").includes("wheel"), send);
     } else if (name.startsWith("on:")) {
       const event = name.slice(3);
       if (!(event in element.__destrier)) {
@@ -1014,6 +1015,32 @@ function listenToDrawing(element, send) {
   element.addEventListener("pointerleave", () => tellDrawing(element, "pointer_out", send));
 }
 
+// The wheel over a drawing that wants it (`on_wheel`), in its scene's own
+// pixels: it then scrolls nothing around it. (Listened to only while wanted:
+// a browser scrolls less smoothly over an element that may keep the wheel.)
+function listenToWheel(element, wanted, send) {
+  if (wanted === Boolean(element.__wheel)) return;
+  if (!wanted) {
+    element.removeEventListener("wheel", element.__wheel);
+    element.__wheel = undefined;
+    return;
+  }
+  element.__wheel = (happened) => {
+    if (element.__destrier.hear === undefined) return;
+    happened.preventDefault();
+    const box = element.getBoundingClientRect();
+    const [width, height] = sizeOf(element);
+    const across = (width || box.width) / (box.width || 1);
+    const down = (height || box.height) / (box.height || 1);
+    const turned = happened.deltaMode === 1 ? 16 : happened.deltaMode === 2 ? box.height : 1;
+    const x = (happened.clientX - box.left) * across;
+    const y = (happened.clientY - box.top) * down;
+    const [dx, dy] = [happened.deltaX * turned * across, happened.deltaY * turned * down];
+    tellDrawing(element, `wheel\n${dx}\n${dy}\n${x}\n${y}`, send);
+  };
+  element.addEventListener("wheel", element.__wheel, { passive: false });
+}
+
 // The drawing last pressed (`pointer_lock` locks the pointer to it).
 let lastPressed = null;
 
@@ -1035,7 +1062,7 @@ function listenForDrawingKeys(root, send) {
   const held = new Map();
   document.addEventListener("keydown", (happened) => {
     const element = drawingForKeys(happened.target);
-    if (!element) return;
+    if (!element || (element !== happened.target && boardOf(happened))) return;
     const key = graphicsKey(happened);
     // Those would scroll the page.
     if (["Left", "Right", "Up", "Down", "Space"].includes(key)) happened.preventDefault();
@@ -1398,10 +1425,42 @@ function moveLists(root) {
 // What has the focus in a grid whose widgets the arrow keys go through
 // (`grid(arrow_keys = true)`), when `happened` is one of its keys that the
 // widget has no use for itself.
+// The widget that had the focus last in such a grid, and where it was in it:
+// turned off (a cell just played) or gone, it no longer has the focus, and
+// the arrows go on from its place, until something else takes the focus or
+// the pointer is pressed elsewhere.
+let lastOnBoard = null;
+
+function rememberOnBoard(root, element) {
+  const board = root.contains(element) ? element.closest?.("[data-arrows]") : null;
+  if (!board || board === element) {
+    lastOnBoard = null;
+    return;
+  }
+  const at = element.getBoundingClientRect();
+  const from = board.getBoundingClientRect();
+  lastOnBoard = {
+    element, board, left: at.left - from.left, top: at.top - from.top, width: at.width, height: at.height,
+  };
+}
+
+// Where the arrows go on from in `board`, for a key pressed at `target`.
+function placeOnBoard(board, target) {
+  if (board.contains(target)) return target.getBoundingClientRect();
+  if (board.contains(lastOnBoard.element)) return lastOnBoard.element.getBoundingClientRect();
+  const from = board.getBoundingClientRect();
+  const { left, top, width, height } = lastOnBoard;
+  return { left: from.left + left, top: from.top + top, width, height };
+}
+
 function boardOf(happened) {
   if (happened.ctrlKey || happened.metaKey || happened.altKey || happened.shiftKey) return null;
   if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(happened.key)) return null;
   const target = happened.target;
+  if (target === document.body || target === document.documentElement) {
+    const left = lastOnBoard?.board;
+    return left?.isConnected && left.hasAttribute("data-arrows") ? left : null;
+  }
   const board = target?.closest?.("[data-arrows]");
   if (!board || board === target) return null;
   const tag = String(target.tagName).toUpperCase();
@@ -1417,9 +1476,13 @@ function boardOf(happened) {
 // first of those level with the one that has it, or to the first or last
 // (next_on_board of library/ui.dst is the same for windows).
 function moveOnBoards(root) {
+  document.addEventListener("focusin", (happened) => rememberOnBoard(root, happened.target));
+  document.addEventListener("pointerdown", (happened) => {
+    if (lastOnBoard && !lastOnBoard.element.contains(happened.target)) lastOnBoard = null;
+  });
   document.addEventListener("keydown", (happened) => {
-    const board = root.contains(happened.target) ? boardOf(happened) : null;
-    if (!board) return;
+    const board = boardOf(happened);
+    if (!board || !root.contains(board)) return;
     happened.preventDefault();
     const from = happened.target;
     // (Those of a grid inside it with keys of its own are not its own.)
@@ -1431,7 +1494,7 @@ function moveOnBoards(root) {
     const [across, down] = {
       ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
     }[happened.key];
-    const here = from.getBoundingClientRect();
+    const here = placeOnBoard(board, from);
     let best = null;
     for (const each of others) {
       if (each === from) continue;
@@ -3793,12 +3856,31 @@ function roomOf(canvas) {
 // Tells when a drawing gets a box or another size: one that was hidden is
 // then drawn, and a fitted one again for its new size.
 let drawingSizes = null;
+let themeWatched = false;
+
+// The colors of `theme()` (token_names of library/ui.dst, in its order)
+// where a widgets app's drawing is, as hex: the page's style sheet knows
+// whether the theme is dark, and the accent color there.
+const THEME_COLORS = ["primary", "on-primary", "surface", "on-surface", "muted", "outline", "error", "accent", "card"];
+
+function themeOf(canvas) {
+  if (!(canvas.getAttribute("class") ?? "").split(" ").includes("ui-drawing")) return "";
+  const style = getComputedStyle(canvas);
+  return THEME_COLORS.map((name) => ` ${style.getPropertyValue(`--ui-${name}`).trim()}`).join("");
+}
 
 function drawDrawings(exports, memory, ask) {
   if (!exports.destrier_graphics_vertices) return;
   if (!drawingSizes && typeof ResizeObserver !== "undefined") {
     drawingSizes = new ResizeObserver((entries) => {
       for (const { target } of entries) target.__redraw?.();
+    });
+  }
+  if (!themeWatched) {
+    themeWatched = true;
+    // The system's theme changed, and perhaps the colors drawn.
+    window.matchMedia?.("(prefers-color-scheme: dark)").addEventListener?.("change", () => {
+      for (const canvas of [...drawings]) canvas.__again?.();
     });
   }
   for (const canvas of [...drawings]) {
@@ -3837,7 +3919,7 @@ function drawOne(canvas, exports, memory, ask) {
     if (width === 0) return;
   }
   exports.destrier_graphics_known(canvas.__drawing?.frame ? canvas.__shown : 0, window.devicePixelRatio || 1);
-  const [count, tall] = ask(`draw ${id} ${width} ${height}`).split(" ").map(Number);
+  const [count, tall] = ask(`draw ${id} ${width} ${height}${themeOf(canvas)}`).split(" ").map(Number);
   if (fitted !== null) {
     canvas.__fitted = [width, tall > 0 ? tall : height];
     const wanted = `${tall}px`;
@@ -5015,6 +5097,10 @@ export async function run(url, root) {
       patch(root, root.firstChild, shown, reply.view, send);
       shown = reply.view;
       fitCanvas(root);
+      // (Some browsers leave the focus on a button turned off, and tell no
+      // key pressed there.)
+      const left = lastOnBoard?.element;
+      if (left?.disabled && left === document.activeElement) left.blur?.();
       focusDialog(root);
     }
     if (drawings.size > 0) {

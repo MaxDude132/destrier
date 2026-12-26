@@ -869,7 +869,7 @@ fun update(state: State, message: Msg) -> Step<State, Msg> {
 App(State(), view, update, theme = Theme(primary = Color.hex("#7048e8")), dark_theme = Theme.dark())
 ```
 
-`theme()` gives the colors of the theme in use, whichever it is: `theme().primary` is the light theme's primary color in light mode and the dark theme's in dark mode, without a new view. A color written out (`Color.hex("#7048e8")`) stays that color.
+`theme()` gives the colors of the theme in use, whichever it is: `theme().primary` is the light theme's primary color in light mode and the dark theme's in dark mode, without a new view. A color written out (`Color.hex("#7048e8")`) stays that color. The same colors work in the scene of a `drawing` or `fitted_drawing`: `label3d("1", color = theme().on_surface)` reads on the page's background in both modes.
 
 ### A font of the app's own
 
@@ -939,6 +939,8 @@ An app has routes, a head and commands exactly as a [page](browser.md) does: `@a
 
 `grid(arrow_keys = true)` is for a board of buttons: with the focus on one of its widgets, an arrow gives the focus to the nearest one in that direction that is enabled, first of those in the same row or column, and Home and End go to the first and the last. A text field, a slider or a list in it keeps its own keys. Anywhere else the arrows scroll the page as they always do, and Tab goes through the widgets one by one. The app's `on_key` does not hear the keys that the board uses.
 
+A button that is turned off or goes away once it is played loses the focus. The arrows, Home and End then go on from where it was, until something else takes the focus or the pointer is pressed elsewhere.
+
 ```destrier
 from ui import App, Key, Step, Ui, button, grid
 
@@ -1004,7 +1006,7 @@ Images from URLs are read the same way: whole URLs as they are, paths of the sit
 
 ## Tests
 
-`app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `type_into(target, text)`, `submit(target)`, `check(target)`, `choose(target, option)` and `slide(target, value)` fill in the input whose `id` or label is `target`, and `move_item(item, to)` moves the item of a `reorderable_list` whose `label` is `item`. `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline), `html()` (the web build's HTML) and `head_html()` (the head it writes) show the result; `click_drawing(x, y)` clicks the first drawing at a point of its scene, and `pointer(pointer)`, `pointer_out()`, `key_down(key)`, `key_up(key)` and `frame(seconds)` send a drawing its events, the first that takes them or the one whose `id` is `drawing`. `press(press)` sends `on_key`, and `fullscreen_changed(on)`, `pointer_lock_changed(on)` and `prefer(preferences)` what the person changed.
+`app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `type_into(target, text)`, `submit(target)`, `check(target)`, `choose(target, option)` and `slide(target, value)` fill in the input whose `id` or label is `target`, and `move_item(item, to)` moves the item of a `reorderable_list` whose `label` is `item`. `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline), `html()` (the web build's HTML) and `head_html()` (the head it writes) show the result; `click_drawing(x, y)` clicks the first drawing at a point of its scene, and `pointer(pointer)`, `pointer_out()`, `key_down(key)`, `key_up(key)`, `wheel(x, y, dx, dy)` and `frame(seconds)` send a drawing its events, the first that takes them or the one whose `id` is `drawing`. `press(press)` sends `on_key`, and `fullscreen_changed(on)`, `pointer_lock_changed(on)` and `prefer(preferences)` what the person changed.
 
 A test has a storage of its own: `app.test(storage = Map("notes" -> "Buy milk"))` answers `load` from it, those of the app's `run` too, `save` and `remove` change it, and `storage` shows it. With `storage_full = true`, `save` fails (see [When there is no room](graphics.md#when-there-is-no-room)). `run` lists these commands like the others.
 

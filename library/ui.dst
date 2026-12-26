@@ -1062,6 +1062,7 @@ private fun token(index: Int) -> Color {
     Color(index.to_float(), 0.0, 0.0, -1.0)
 }
 
+// (In the order of the tokens, as THEME_COLORS in runtime/destrier.js.)
 private fun token_names() -> List<String> {
     [
         "primary",
@@ -2271,9 +2272,12 @@ fun markdown<M>(
 // Its events are those of a `graphics` app, for this drawing: `on_frame`
 // each frame while it is in sight, with the seconds since the last one;
 // `on_key_down` and `on_key_up` while it has the focus (a press gives it) or
-// nothing has; and the pointers over it, or pressed on it until they are let
+// nothing has; the pointers over it, or pressed on it until they are let
 // go, in the scene's own pixels, `on_pointer` telling which finger, pen or
-// mouse each is.
+// mouse each is; and the wheel turned over it (`on_wheel`, or `on_wheel_at`
+// with where the pointer is), which then scrolls nothing around it.
+//
+// The colors of `theme()` are those of the theme in use, as in a style.
 fun drawing<M>(
     scene: Scene<M>,
     width: Float = 300.0,
@@ -2290,6 +2294,8 @@ fun drawing<M>(
     on_pointer_up: ((Point) -> M)? = none,
     on_pointer_move: ((Point) -> M)? = none,
     on_pointer: ((Pointer) -> M)? = none,
+    on_wheel: ((Point) -> M)? = none,
+    on_wheel_at: ((Point, Point) -> M)? = none,
 ) -> Ui<M> {
     events = DrawingEvents(
         on_frame,
@@ -2299,6 +2305,8 @@ fun drawing<M>(
         on_pointer_up,
         on_pointer_move,
         on_pointer,
+        on_wheel,
+        on_wheel_at,
     )
     Ui.Drawn(scene, width, height, Look(style, id, tooltip, hidden, label), events)
 }
@@ -2325,6 +2333,8 @@ fun fitted_drawing<M>(
     on_pointer_up: ((Point) -> M)? = none,
     on_pointer_move: ((Point) -> M)? = none,
     on_pointer: ((Pointer) -> M)? = none,
+    on_wheel: ((Point) -> M)? = none,
+    on_wheel_at: ((Point, Point) -> M)? = none,
 ) -> Ui<M> {
     events = DrawingEvents(
         on_frame,
@@ -2334,6 +2344,8 @@ fun fitted_drawing<M>(
         on_pointer_up,
         on_pointer_move,
         on_pointer,
+        on_wheel,
+        on_wheel_at,
     )
     Ui.Fitted(scene, height, Look(style, id, tooltip, hidden, label), events)
 }
@@ -3061,6 +3073,13 @@ class AppTest<S, M> {
     // drawing's own events.
     fun pointer(pointer: Pointer, drawing: String = "") -> AppTest<S, M> {
         tested(self.app, self.page.hear("pointer", pointer_lines(pointer), drawing))
+    }
+
+    // The app after the wheel turned by (`dx`, `dy`) pixels over the drawing
+    // `drawing` (its `id`; "": the first that hears it), the pointer at
+    // (`x`, `y`) of its scene.
+    fun wheel(x: Float, y: Float, dx: Float, dy: Float, drawing: String = "") -> AppTest<S, M> {
+        tested(self.app, self.page.hear("wheel", ["wheel", "{dx}", "{dy}", "{x}", "{y}"], drawing))
     }
 
     // The app after the pointer left the drawing.
@@ -6071,6 +6090,9 @@ private class Desk<S> {
     offsets: Map<String, Float>
     // The widget with the keyboard's focus, by its path; empty for none.
     focus: String = ""
+    // Where that widget was last, for the arrows of a grid it was in (see
+    // `on_board`).
+    focus_box: Area = Area(0.0, 0.0, 0.0, 0.0)
     // In a focused text field: the caret and the other end of the
     // selection, in characters.
     caret: Int = 0
@@ -6719,10 +6741,12 @@ private fun heard_key<S, M>(
         given => given
     }
     focused = if desk.focus == "" { none } else { hit_by(laid_out(app, desk).hits, desk.focus) }
-    uses = match focused {
-        none => false
-        hit => uses_keys(hit) || moves_on_board(hit, press)
-    }
+    moves = on_board(app, desk, press)? { true } else { false }
+    uses = moves ||
+        (match focused {
+            none => false
+            hit => uses_keys(hit)
+        })
     drawing = drawn? { true } else { false }
     if (uses || drawing) && !press.shortcut() {
         return moved
@@ -6843,6 +6867,25 @@ private fun pointed_drawing<S, M>(
             Moved(after, run)
         }
     }
+}
+
+// What the wheel turned `by` with the pointer at `at` tells the topmost
+// widget there, when it is a drawing that hears it.
+private fun wheeled_drawing<M>(hits: List<Hit<M>>, at: Point, by: Point) -> List<Order<Felt<M>>> {
+    fun under(hit: Hit<M>) -> Bool {
+        hit.holds(at)
+    }
+    nothing: List<Order<Felt<M>>> = []
+    hit = hits.filter(under).last() ?? return nothing
+    events = events_of(hit) ?? return nothing
+    if !events.wheels() {
+        return nothing
+    }
+    turned = [by.x, by.y, at.x - hit.text_x, at.y - hit.text_y]
+    fun line(each: Float) -> String {
+        "{each / hit.scale}"
+    }
+    told_drawing(events, ["wheel"] + turned.map(line))
 }
 
 // Whether widgets move: a transition or an animation plays.
@@ -7551,8 +7594,19 @@ private fun area_told<S, M>(
     app: App<S, M>,
     moved: Moved<Desk<S>, Felt<M>>,
 ) -> Moved<Desk<S>, Felt<M>> {
-    desk = moved.state
-    found = if desk.focus == "" { none } else { hit_by(laid_out(app, desk).hits, desk.focus) }
+    before = moved.state
+    found = if before.focus == "" {
+        none
+    } else {
+        hit_by(laid_out(app, before).hits, before.focus)
+    }
+    boxed = found? { found.board != "" } else { false }
+    desk = if boxed {
+        hit = found ?? return moved
+        before.with(focus_box = Area(hit.x, hit.y, hit.width, hit.height))
+    } else {
+        before
+    }
     area = found? {
         match found.ui {
             Ui.Field { value, kind, .. } => {
@@ -7576,7 +7630,7 @@ private fun area_told<S, M>(
         ""
     }
     if area == desk.area {
-        return moved
+        return Moved(desk, moved.run)
     }
     // No field has the focus any more: an empty area, which hides a
     // phone's keyboard.
@@ -7819,7 +7873,13 @@ private fun felt_moved<S, M>(
         )
         Felt.Resized { size } => stay(app, desk.with(size = size))
         Felt.Wheeled { at, by } => {
-            found = scroller_at(laid_out(app, desk).hits, at)
+            hits = laid_out(app, desk).hits
+            // A drawing that hears the wheel keeps it.
+            told = wheeled_drawing(hits, at, by)
+            if !told.is_empty() {
+                return Moved(desk, told)
+            }
+            found = scroller_at(hits, at)
             found? {
                 offset = ((desk.offsets.get(found.path) ?? 0.0) + by.y)
                     .maximum(0.0)
@@ -8585,8 +8645,9 @@ private fun keyed<S, M>(app: App<S, M>, desk: Desk<S>, press: KeyPress) -> Moved
         }
         _ => {
             found = if desk.focus == "" { none } else { hit_by(hits, desk.focus) }
-            if !(found is none) && moves_on_board(found, press) {
-                next = next_on_board(taking, found, press.key)
+            from = on_board(app, desk, press)
+            if !(from is none) {
+                next = next_on_board(taking, from, press.key)
                 return stay(app, desk.with(focus = next.path, ringed = true, caret = 0, anchor = 0))
             }
             found? { key_on(app, desk, found, press) } else { stay(app, desk) }
@@ -8594,11 +8655,42 @@ private fun keyed<S, M>(app: App<S, M>, desk: Desk<S>, press: KeyPress) -> Moved
     }
 }
 
-// Whether a key press on the focused widget moves the focus in its grid
-// (`arrow_keys`): one of the arrows, Home or End, alone, on a widget with no
-// use for them.
-private fun moves_on_board<M>(hit: Hit<M>, press: KeyPress) -> Bool {
-    if hit.board == "" || press.alt || press.shift || press.shortcut() || uses_keys(hit) {
+// The widget of a grid (`arrow_keys`) that a key press moves the focus from:
+// the focused one, when it has no use for the key itself. One turned off
+// since it took the focus (a cell just played), or gone, still tells where
+// the arrows go on from.
+private fun on_board<S, M>(app: App<S, M>, desk: Desk<S>, press: KeyPress) -> Hit<M>? {
+    if desk.focus == "" || !moves_on_board(press) {
+        return none
+    }
+    laid = laid_out(app, desk)
+    match hit_by(laid.hits, desk.focus) {
+        none => {}
+        hit => return if hit.board == "" || uses_keys(hit) { none } else { hit }
+    }
+    // Its grid: that of the widgets still there, the nearest around it.
+    fun around(hit: Hit<M>) -> Bool {
+        hit.board != "" && "grid {desk.focus}".starts_with("{hit.board}/")
+    }
+    fun depth(hit: Hit<M>) -> Int {
+        hit.board.length()
+    }
+    beside = laid.hits.filter(around).sorted_by(depth).last() ?? return none
+    fun same(box: Hit<M>) -> Bool {
+        box.path == desk.focus
+    }
+    was = desk.focus_box
+    now = match laid.boxes.filter(same).first() {
+        none => was
+        box => Area(box.x, box.y, box.width, box.height)
+    }
+    beside.with(path = desk.focus, x = now.x, y = now.y, width = now.width, height = now.height)
+}
+
+// Whether a key press moves the focus in a grid (`arrow_keys`): one of the
+// arrows, Home or End, alone.
+private fun moves_on_board(press: KeyPress) -> Bool {
+    if press.alt || press.shift || press.shortcut() {
         return false
     }
     match press.key {
@@ -10552,9 +10644,11 @@ private fun grow_of<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Int {
     }
 }
 
-// A drawing's scene at (x, y), kept inside its size.
+// A drawing's scene at (x, y), kept inside its size, the colors of
+// `theme()` in it those of `theme`.
 private fun drawing_laid<M>(
     scene: Scene<M>,
+    theme: Theme,
     x: Float,
     y: Float,
     width: Float,
@@ -10563,13 +10657,17 @@ private fun drawing_laid<M>(
     fun felt(message: M) -> Felt<M> {
         Felt.Message(message)
     }
-    back: List<Drawing<Felt<M>>> = if scene.background.alpha > 0.0 {
-        [plain_rectangle(x, y, width, height, 0.0, scene.background)]
+    fun paint(color: Color) -> Color {
+        if color.alpha < 0.0 { painted(color, theme, 1.0) } else { color }
+    }
+    background = paint(scene.background)
+    back: List<Drawing<Felt<M>>> = if background.alpha > 0.0 {
+        [plain_rectangle(x, y, width, height, 0.0, background)]
     } else {
         []
     }
     // (Its 3D scenes fill the drawing, not the window.)
-    items = views_within(map_drawings(scene.items, felt), Area(0.0, 0.0, width, height))
+    items = views_within(map_drawings(scene.items, felt, paint), Area(0.0, 0.0, width, height))
     moved = Drawing.Group(Place(x, y), items)
     Laid([Drawing.Clip(Area(x, y, width, height), back + [moved])], [])
 }
@@ -10839,10 +10937,17 @@ private fun place<M>(
             inner_width,
         ).laid
         Ui.Drawn { scene, width: wide, height: tall, .. } => {
-            drawing_laid(scene, inner_x, inner_y, wide, tall)
+            drawing_laid(scene, theme, inner_x, inner_y, wide, tall)
         }
         Ui.Fitted { paint, .. } => {
-            drawing_laid(paint(scene_size), inner_x, inner_y, scene_size.width, scene_size.height)
+            drawing_laid(
+                paint(scene_size),
+                theme,
+                inner_x,
+                inner_y,
+                scene_size.width,
+                scene_size.height,
+            )
         }
         Ui.Media { video, source, description, .. } => media_laid(
             ui,
