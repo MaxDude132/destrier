@@ -1,6 +1,6 @@
 [package]
 name = "destrier_access"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2024"
 description = "Screen reader support for Destrier windows: AccessKit behind a small C interface the runtime loads"
 publish = false
