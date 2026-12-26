@@ -207,9 +207,17 @@ fn a_request_keeps_to_its_limits() {
     );
     // Where the system lets a library come first, one makes a public address
     // answer from here.
+    // (Compiled as the program is, which may be for Android.)
     let shim = work.join("public.so");
+    let abi = std::env::var("DESTRIER_RUN_ON_ANDROID")
+        .ok()
+        .and_then(|abi| destrier::android::Abi::from_target(&format!("android-{abi}")));
+    let android = abi.is_some();
+    let compiler = abi
+        .map_or(Ok("cc".to_string()), destrier::android::compiler)
+        .expect("Android's compiler");
     let public = cfg!(target_os = "linux")
-        && Command::new("cc")
+        && Command::new(compiler)
             .args(["-shared", "-fPIC", "-o"])
             .arg(&shim)
             .arg(cases().join("public.c"))
@@ -237,7 +245,13 @@ fn a_request_keeps_to_its_limits() {
     let expected: String = expected
         .lines()
         .filter(|line| public || !(line.starts_with("public") || line.starts_with("moved inside")))
-        .map(|line| format!("{line}\n"))
+        // Android does not read an address written in fewer than four parts.
+        .map(|line| match line.split_once(':') {
+            Some((host @ ("2130706433" | "127.1"), _)) if android => {
+                format!("{host}: failed: Could not resolve host: {host}\n")
+            }
+            _ => format!("{line}\n"),
+        })
         .collect();
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
