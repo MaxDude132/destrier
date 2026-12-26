@@ -1,0 +1,19 @@
+// `create_or_update` needs one key that every row has.
+from sql import sqlite
+
+database Shop on sqlite(":memory:") {
+    table Offer {
+        name: String
+        code: String?
+        unique (name, code)
+    }
+    table Pair {
+        name: String unique
+        left: Int
+        right: Int
+        unique (left, right)
+    }
+}
+
+Offer.create_or_update("a", "b")!
+Pair.create_or_update("a", 1, 2)!

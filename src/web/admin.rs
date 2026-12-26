@@ -1555,6 +1555,7 @@ fn own_table(name: &str, columns: &[(&str, &str, bool)], span: Span) -> Table {
     Table {
         name: identifier(name),
         columns: columns.iter().map(column).collect(),
+        unique: Vec::new(),
         span,
     }
 }

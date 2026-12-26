@@ -1,0 +1,87 @@
+// Columns unique together (issue #472): `unique (party, person)`.
+from sql import sqlite, SqlError
+
+database Santa on sqlite(":memory:") {
+    table Person {
+        name: String
+    }
+    table Party {
+        name: String
+        // (A column may still be named so.)
+        unique: Bool = false
+    }
+    table Participant {
+        party: Party on delete cascade
+        person: Person on delete cascade
+        wish: String = ""
+        unique (party, person)
+    }
+    // One invitation for each group and address, when there is one.
+    table Invitation {
+        party: Party on delete cascade
+        email: String?
+        unique (party, email)
+    }
+    table Exclusion {
+        year: Int
+        giver: Person on delete cascade
+        receiver: Person on delete cascade
+        unique (year, giver, receiver)
+        note: String unique
+    }
+}
+
+fun told(label: String, made: Int ! SqlError) {
+    match made {
+        Failure(_) => print("{label}: refused")
+        _ => print("{label}: made")
+    }
+}
+
+fun join(party: Party, person: Person) -> Int ! SqlError {
+    Participant.create(party.id, person.id)!.id
+}
+
+fun invite(party: Party, email: String?) -> Int ! SqlError {
+    Invitation.create(party.id, email = email)!.id
+}
+
+fun exclude(year: Int, giver: Person, receiver: Person, note: String) -> Int ! SqlError {
+    Exclusion.create(year, giver.id, receiver.id, note)!.id
+}
+
+fun moved(participant: Participant, party: Party) -> Int ! SqlError {
+    participant.with(party_id = party.id).save()!
+    participant.id
+}
+
+ada = Person.create("Ada")!
+bo = Person.create("Bo")!
+work = Party.create("Work")!
+home = Party.create("Home", unique = true)!
+told("ada at work", join(work, ada))
+told("bo at work", join(work, bo))
+told("ada at home", join(home, ada))
+told("ada at work again", join(work, ada))
+print(Participant.count()!)
+
+both = Participant.filter(Participant.party == home).get()!
+told("ada moved from home to work", moved(both, work))
+
+told("an address", invite(work, "x@y.z"))
+told("the address again", invite(work, "x@y.z"))
+told("the address at home", invite(home, "x@y.z"))
+told("no address", invite(work, none))
+told("no address again", invite(work, none))
+
+told("three columns", exclude(2025, ada, bo, "a"))
+told("the other way", exclude(2025, bo, ada, "b"))
+told("another year", exclude(2026, ada, bo, "c"))
+told("all three again", exclude(2025, ada, bo, "d"))
+told("the note again", exclude(2027, ada, bo, "a"))
+
+// The row they tell apart.
+first = Participant.create_or_update(work.id, bo.id, "a book")!
+second = Participant.create_or_update(home.id, bo.id, "a pen")!
+print("{first.wish} {second.wish} {first.id == second.id} {Participant.count()!}")
+print(Participant.filter(Participant.party == work && Participant.person == bo).get()!.wish)

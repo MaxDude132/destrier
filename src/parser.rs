@@ -1712,6 +1712,11 @@ impl Parser {
                 {
                     self.advance();
                     StepKind::DropTrigger(self.identifier("a trigger name")?)
+                } else if self.at_word("unique")
+                    && matches!(self.nth_kind(1), TokenKind::Identifier(_))
+                {
+                    let (table, key) = self.unique_of_table()?;
+                    StepKind::DropUnique { table, key }
                 } else {
                     let (table, column) = self.table_and_column()?;
                     StepKind::DropColumn { table, column }
@@ -1733,6 +1738,14 @@ impl Parser {
                     let to = self.identifier("the column's new name")?;
                     StepKind::RenameColumn { table, from, to }
                 }
+            }
+            "add"
+                if matches!(self.nth_kind(1), TokenKind::Identifier(word) if word == "unique")
+                    && matches!(self.nth_kind(2), TokenKind::Identifier(_)) =>
+            {
+                self.advance();
+                let (table, key) = self.unique_of_table()?;
+                StepKind::AddUnique { table, key }
             }
             "add" => {
                 self.advance();
@@ -1776,7 +1789,8 @@ impl Parser {
         })
     }
 
-    /// `table Name { columns }`, one column per line.
+    /// `table Name { columns }`, one column per line, with
+    /// `unique (a, b)` lines among them.
     fn table(&mut self) -> Result<Table> {
         let start = self.advance().span.start;
         let name = self.identifier("a table name")?;
@@ -1785,7 +1799,19 @@ impl Parser {
             .span;
         self.skip_newlines();
         let mut columns = Vec::new();
+        let mut unique = Vec::new();
         while !self.at(&TokenKind::RightBrace) && !self.at_end() {
+            if self.at_word("unique") && matches!(self.nth_kind(1), TokenKind::LeftParenthesis) {
+                self.advance();
+                match self.unique_key().and_then(|key| {
+                    self.end_of_statement("columns unique together")
+                        .map(|()| key)
+                }) {
+                    Ok(key) => unique.push(key),
+                    Err(diagnostic) => self.recover(diagnostic),
+                }
+                continue;
+            }
             let column = match self.peek_kind() {
                 TokenKind::Fun => Err(self
                     .expected("a column (`name: Type`)")
@@ -1801,8 +1827,40 @@ impl Parser {
         Ok(Table {
             name,
             columns,
+            unique,
             span: self.span_from(start),
         })
+    }
+
+    /// `(santa, person)`, after `unique`.
+    fn unique_key(&mut self) -> Result<UniqueKey> {
+        let open = self
+            .expect(&TokenKind::LeftParenthesis, "`(` and the columns")?
+            .span;
+        let mut columns = Vec::new();
+        loop {
+            self.skip_newlines();
+            if self.at(&TokenKind::RightParenthesis) && !columns.is_empty() {
+                break;
+            }
+            columns.push(self.identifier("a column name")?);
+            self.skip_newlines();
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect_closing(&TokenKind::RightParenthesis, open, "`)` after the columns")?;
+        Ok(UniqueKey {
+            columns,
+            span: self.span_from(open.start),
+        })
+    }
+
+    /// `unique Table (santa, person)`, in a step adding or dropping it.
+    fn unique_of_table(&mut self) -> Result<(Identifier, UniqueKey)> {
+        self.advance();
+        let table = self.identifier("a table name")?;
+        Ok((table, self.unique_key()?))
     }
 
     /// `name: Type [= default] [unique] [(index)] [on delete cascade|clear|restrict]`,

@@ -84,6 +84,9 @@ impl Printer {
                     printer.nested(|printer| printer.labelled("Default", default));
                 }
             }
+            for key in &table.unique {
+                printer.line(format!("Unique {}", key.text()));
+            }
         });
     }
 
@@ -376,6 +379,12 @@ impl Printer {
                                 column.field.name.name,
                                 type_text(&column.field.type_expression)
                             ),
+                            StepKind::AddUnique { table, key } => {
+                                format!("Add unique {} {}", table.name, key.text())
+                            }
+                            StepKind::DropUnique { table, key } => {
+                                format!("Drop unique {} {}", table.name, key.text())
+                            }
                             StepKind::CreateView(view) => format!("Create view {}", view.name.name),
                             StepKind::DropView(name) => format!("Drop view {}", name.name),
                             StepKind::CreateTrigger(trigger) => {

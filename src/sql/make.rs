@@ -156,6 +156,9 @@ fn table_text(table: &Table) -> String {
             column_text(column, &column.field.name.name, None)
         );
     }
+    for key in &table.unique {
+        let _ = writeln!(text, "unique {}", key.text());
+    }
     text.push('}');
     text
 }
@@ -224,6 +227,8 @@ struct Plan {
     /// Drops of columns and tables, which go in the contract file when
     /// there is one.
     drops: Vec<String>,
+    /// Columns made unique together, once they are there and filled.
+    keys: Vec<String>,
     /// Columns put back in their declared order, after the drops.
     moves: Vec<String>,
     /// Views and triggers created again, last.
@@ -381,6 +386,9 @@ pub fn plan(
             .map(|column| column.field.name.name.clone())
             .collect();
         let mut previous = "id".to_string();
+        // Where the table's own steps start, and its columns renamed.
+        let start = plan.expand.len();
+        let mut renames: Vec<(String, String)> = Vec::new();
         // Columns whose type changes, and the columns that take their place.
         let mut retyped: Vec<(String, String)> = Vec::new();
         for column in &new.columns {
@@ -424,6 +432,7 @@ pub fn plan(
                             other.field.name.name
                         ));
                         plan.summary.push(format!("rename_{lower}_{name}"));
+                        renames.push((other.field.name.name.clone(), name.clone()));
                         for entry in &mut present {
                             if *entry == other.field.name.name {
                                 *entry = name.clone();
@@ -662,6 +671,46 @@ pub fn plan(
                 .find(|(original, _)| original == name)
                 .map_or_else(|| name.clone(), |(_, temporary)| temporary.clone());
         }
+        // Columns unique together: kept while their columns are, and
+        // otherwise dropped before anything else happens to them.
+        let mut keys: Vec<&UniqueKey> = new.unique.iter().collect();
+        for key in &old.unique {
+            let names: Option<Vec<&str>> = key
+                .columns
+                .iter()
+                .map(|column| {
+                    let name = column.name.as_str();
+                    let lost = gone.iter().any(|column| column.field.name.name == name)
+                        || retyped.iter().any(|(original, _)| original == name);
+                    let renamed = renames.iter().find(|(from, _)| from == name);
+                    (!lost).then_some(renamed.map_or(name, |(_, to)| to.as_str()))
+                })
+                .collect();
+            let kept = names.and_then(|names| {
+                keys.iter().position(|key| {
+                    let columns: Vec<&str> = key
+                        .columns
+                        .iter()
+                        .map(|column| column.name.as_str())
+                        .collect();
+                    columns == names
+                })
+            });
+            match kept {
+                Some(index) => {
+                    keys.remove(index);
+                }
+                None => {
+                    plan.expand
+                        .insert(start, format!("drop unique {table} {}", key.text()));
+                    plan.summary.push(format!("unique_{lower}"));
+                }
+            }
+        }
+        for key in keys {
+            plan.keys.push(format!("add unique {table} {}", key.text()));
+            plan.summary.push(format!("unique_{lower}"));
+        }
         // The order the columns end in, put back to the declared one.
         let mut order: Vec<String> = present
             .iter()
@@ -743,6 +792,7 @@ fn write_files(
         backfill,
         mut contract,
         drops,
+        keys,
         moves,
         last,
         summary,
@@ -752,6 +802,7 @@ fn write_files(
         && backfill.is_empty()
         && contract.is_empty()
         && drops.is_empty()
+        && keys.is_empty()
         && moves.is_empty()
         && last.is_empty()
     {
@@ -791,6 +842,7 @@ fn write_files(
     if !split {
         let mut steps = expand;
         steps.extend(drops);
+        steps.extend(keys);
         steps.extend(moves);
         steps.extend(last);
         files.push(Planned {
@@ -823,6 +875,7 @@ fn write_files(
         next += 1;
     }
     contract.extend(drops);
+    contract.extend(keys);
     contract.extend(moves);
     contract.extend(last);
     files.push(Planned {

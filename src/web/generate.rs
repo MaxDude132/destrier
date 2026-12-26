@@ -2609,6 +2609,7 @@ fn job_table(name: &str, columns: &[(&str, &str, bool)], span: Span) -> Table {
                 index: None,
             })
             .collect(),
+        unique: Vec::new(),
         span,
     }
 }

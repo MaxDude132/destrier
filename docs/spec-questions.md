@@ -2865,3 +2865,8 @@ Build step 5 (the thread pool) needed these.
     - The compiler never finished on a function going down a class that holds itself, when it called a function kept in each level or returned an element it found: what it acts on was one level longer each time. Past 8 fields and elements from a parameter, it is now taken to be anything, which only makes statements wait.
     - Reading JSON into a class that holds itself through a field with a default took twice as long with each level, when the runtime could not read the class by itself (a map in it, say). Each field is now read once.
     - **Tests:** `tree_walks.dst` in `tests/cases/run`.
+428. **Columns unique together (issue #472).** Built on 2026-12-26: `unique (party, person)` as a line of a table, `add unique T (a, b)` and `drop unique T (a, b)` in migrations.
+    - **No `where`.** The issue's conditional rule (one invitation per group and address, when there is an address) is an optional column: rows with `none` are never equal, on every database. A condition would need a partial index on SQLite and Postgres, and an evaluator of its own on Redis.
+    - `dst migrations make` keeps the rule when a column of it is renamed, drops it before a column of it is dropped or changes type, and adds it last, once new columns are filled.
+    - `create_or_update` finds the row by the table's only key, of one column or several, when it cannot be `none`.
+    - **Tests:** `sql_unique_together.dst` in `tests/cases/run` (on Postgres and Redis too, `tests/sql.rs`), `unique_together` in `tests/migrations.rs`, two cases in `tests/cases/check/errors`.

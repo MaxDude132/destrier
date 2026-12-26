@@ -70,7 +70,7 @@ database Name on location {
 | `T?` | the same, allowing `NULL` | the same, allowing `NULL` |
 
 - Every table has an `id: Int` key, added for you and given by the database when a row is created.
-- `unique` after a field's type makes the column unique.
+- `unique` after a field's type makes the column unique. A line `unique (team, email)` makes columns [unique together](#columns-unique-together).
 - `(index)` after it keeps an index on the column, for raw SQL; the queries the compiler reads get their [indexes](#indexes) without it.
 - A `Decimal` column holds at most 15 digits, which every database keeps exactly. Writing a value with more digits after the point than the column has is a `SqlError`: say how to round it with `.round(2)`. `sum`, and `+`, `-` and `*` by an `Int` in `update`, stay exact; `average` gives a `Float`.
 - A default value (`active: Bool = true`) becomes the column's SQL default when it is a literal, and makes the argument optional in `create`.
@@ -78,6 +78,51 @@ database Name on location {
 - An enum column compares and updates by value: `Task.filter(Task.status == Status.Done)`, `.update(status = Status.Open)`. Its default (`status: Status = Status.Open`) is given by `create`, not by SQL. Changing a `String` column to an enum is a change of type for `dst migrations make`.
 - A `Date` or `Instant` column compares, orders and updates as dates and instants do: `Post.filter(Post.published >= start).order_by(Post.edited.descending())`, `.update(archived = today)`. An instant is kept to the microsecond (Postgres's precision; the nanoseconds below are dropped), on both databases. SQLite holds both as fixed-width text, so they sort right for years 1 to 9999; its own `CURRENT_DATE` and `CURRENT_TIMESTAMP` write the same forms. A default that is not a literal (`created: Instant = now()`) is given by `create`, like any other. In JSON, a row's dates are written as text (`"2026-12-14"`, `"2026-12-14T09:30:00.25Z"`), see [json](json.md).
 - A column may not be named like a table function (`filter`, `get`, `create`, `save`, `delete`...), nor, in a table with translated columns, `language` or `translate`.
+
+### Columns unique together
+
+```destrier
+from sql import sqlite, SqlError
+
+database Santa on sqlite(":memory:") {
+    table Person {
+        name: String
+    }
+    table Party {
+        name: String
+    }
+    table Participant {
+        party: Party on delete cascade
+        person: Person on delete cascade
+        wish: String = ""
+        unique (party, person)
+    }
+    table Invitation {
+        party: Party on delete cascade
+        email: String?
+        unique (party, email)
+    }
+}
+
+ada = Person.create("Ada")!
+work = Party.create("Work")!
+Participant.create(work.id, ada.id)!
+match Participant.create(work.id, ada.id) {
+    Failure(_) => print("Ada is there already")
+    _ => print("Ada joins")
+}
+wishing = Participant.create_or_update(work.id, ada.id, "a book")!
+print("{wishing.wish}, {Participant.count()!}")
+```
+
+```text output
+Ada is there already
+a book, 1
+```
+
+No two rows of `Participant` hold the same party and the same person. The database keeps this rule, so two requests at the same moment cannot both get in. Columns are named as they are declared (`party`, not `party_id`), two or more of them.
+
+A row where one of the columns is `none` is never equal to another. This is the way to say "only when there is one": a party has at most one invitation for each address, and any number without an address. Keep `none` rather than `""` in such a column.
 
 **References.** A field whose type is another table of the same database refers to one of its rows: `user: User` makes the column `user_id`, and the row's field `user_id: Int`. What happens to the referring rows when the row referred to is deleted is written after the type:
 
@@ -217,7 +262,7 @@ A table's class has these functions. Those that run a statement give `... ! SqlE
 | Function | Gives | Notes |
 | --- | --- | --- |
 | `User.create(name, email, age)` | `User ! SqlError` | Adds a row; arguments in field order, defaulted and optional ones may be left out or named; a reference takes the id (`Order.create(user_id, total)`) |
-| `User.create_or_update(name, email, age)` | `User ! SqlError` | Like `create`, but the row with the same unique value gets these values instead, all of them, when there is one; for a table with one `unique` column |
+| `User.create_or_update(name, email, age)` | `User ! SqlError` | Like `create`, but the row with the same unique value gets these values instead, all of them, when there is one; for a table with one `unique` column, or one line of columns unique together |
 | `User.get(condition)` | `User ! SqlError` | The one row that matches; fails when none or several do |
 | `User.filter(condition)` | a query | The rows that match |
 | `User.exclude(condition)` | a query | The rows that do not |
@@ -881,6 +926,7 @@ A migration lists steps, then may end with a `data` block:
 | `rename T.c to d` | |
 | `move T.c after b` | changes only the order of the columns, which the class of rows follows |
 | `change T.c: Type [= default] [unique]` | what a column allows: optional or not, its default, `unique`, its reference's delete rule |
+| `add unique T (a, b)`, `drop unique T (a, b)` | columns [unique together](#columns-unique-together); adding fails when rows already break it |
 | `create view V { "SQL" }`, `drop view V` | |
 | `create trigger t ... { "SQL" }`, `drop trigger t` | written like in the declaration |
 

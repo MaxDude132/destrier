@@ -1,0 +1,64 @@
+error: one column is not unique together with others
+  --> check/errors/sql_unique_together.dst:16:16
+   |
+16 |         unique (name)
+   |                ^^^^^^ a single column
+   = help: write `unique` after the column: `name: ... unique`
+
+error: the table has no column `size` to be unique
+  --> check/errors/sql_unique_together.dst:17:23
+   |
+17 |         unique (name, size)
+   |                       ^^^^ not one of its columns
+   = help: name the columns as they are declared: `person`, not `person_id`
+
+error: `name` is given twice
+  --> check/errors/sql_unique_together.dst:18:23
+   |
+18 |         unique (name, name)
+   |                       ^^^^ already one of these columns
+
+error: the table has no column `color_id` to be unique
+  --> check/errors/sql_unique_together.dst:19:17
+   |
+19 |         unique (color_id, name)
+   |                 ^^^^^^^^ not one of its columns
+   = help: name the columns as they are declared: `person`, not `person_id`
+
+error: `tags` cannot be unique with other columns
+  --> check/errors/sql_unique_together.dst:20:23
+   |
+20 |         unique (name, tags)
+   |                       ^^^^ not a plain value of the row
+   = help: a relation, a translated column and a vector are kept apart
+
+error: `title` cannot be unique with other columns
+  --> check/errors/sql_unique_together.dst:21:17
+   |
+21 |         unique (title, name)
+   |                 ^^^^^ not a plain value of the row
+   = help: a relation, a translated column and a vector are kept apart
+
+error: `shape` cannot be unique with other columns
+  --> check/errors/sql_unique_together.dst:22:17
+   |
+22 |         unique (shape, name)
+   |                 ^^^^^ not a plain value of the row
+   = help: a relation, a translated column and a vector are kept apart
+
+error: these columns are already unique together
+  --> check/errors/sql_unique_together.dst:24:16
+   |
+24 |         unique (price, name)
+   |                ^^^^^^^^^^^^^ said again here
+23 |         unique (name, price)
+   |                ^^^^^^^^^^^^^ first said here
+
+error: the table has no column `id` to be unique
+  --> check/errors/sql_unique_together.dst:25:17
+   |
+25 |         unique (id, name)
+   |                 ^^ not one of its columns
+   = help: name the columns as they are declared: `person`, not `person_id`
+
+9 errors found in check/errors/sql_unique_together.dst

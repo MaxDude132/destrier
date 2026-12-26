@@ -1,0 +1,38 @@
+// Columns unique together that cannot be.
+from sql import sqlite, Translated
+
+database Shop on sqlite(":memory:") {
+    languages ["en", "fr"]
+    table Tag {
+        name: String
+    }
+    table Item {
+        name: String
+        price: Int
+        color: Tag?
+        tags: List<Tag>
+        title: Translated<String>
+        shape: Vector(3)
+        unique (name)
+        unique (name, size)
+        unique (name, name)
+        unique (color_id, name)
+        unique (name, tags)
+        unique (title, name)
+        unique (shape, name)
+        unique (name, price)
+        unique (price, name)
+        unique (id, name)
+    }
+    table Offer {
+        item: Item on delete cascade
+        code: String?
+        unique (item, code)
+    }
+    table Pair {
+        name: String unique
+        left: Int
+        right: Int
+        unique (left, right)
+    }
+}

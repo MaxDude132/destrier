@@ -1036,6 +1036,12 @@ impl Formatter<'_> {
                 text(format!("change {}.", table.name)),
                 self.column(column),
             ]),
+            StepKind::AddUnique { table, key } => {
+                text(format!("add unique {} {}", table.name, key.text()))
+            }
+            StepKind::DropUnique { table, key } => {
+                text(format!("drop unique {} {}", table.name, key.text()))
+            }
             StepKind::CreateView(view) => concat(vec![text("create "), self.view(view)]),
             StepKind::DropView(name) => text(format!("drop view {}", name.name)),
             StepKind::CreateTrigger(trigger) => {
@@ -1049,17 +1055,30 @@ impl Formatter<'_> {
     /// `table Name { columns }`, one column per line.
     fn table(&self, table: &Table) -> Doc {
         let opening = self.opening_comment(table.name.span.end);
+        let mut entries: Vec<(Span, Doc)> = table
+            .columns
+            .iter()
+            .map(|column| {
+                (
+                    column.field.name.span.to(column.field.type_expression.span),
+                    self.column(column),
+                )
+            })
+            .chain(
+                table
+                    .unique
+                    .iter()
+                    .map(|key| (key.span, text(format!("unique {}", key.text())))),
+            )
+            .collect();
+        entries.sort_by_key(|(span, _)| span.start);
         let lines = self.lines(
-            &table.columns,
-            |column| column.field.name.span.to(column.field.type_expression.span),
-            |column| self.column(column),
+            &entries,
+            |(span, _)| *span,
+            |(_, line)| line.clone(),
             table.span.end,
         );
-        let count = if table.columns.len() <= 1 {
-            table.columns.len()
-        } else {
-            2
-        };
+        let count = entries.len().min(2);
         concat(vec![
             text(format!("table {} ", table.name.name)),
             self.body(table.span, count, opening, lines),

@@ -575,6 +575,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
                 ),
             }
         }
+        let unique_together = keys_together(table, &columns, &mut errors);
         let mut seen: HashMap<&str, ()> = HashMap::default();
         for column in columns.iter().chain(&translated) {
             if seen.insert(column.name.as_str(), ()).is_some() {
@@ -595,7 +596,7 @@ pub fn read(database: &Database) -> Result<Schema, Vec<Diagnostic>> {
             translated,
             translation: None,
             translation_of: None,
-            unique_together: Vec::new(),
+            unique_together,
             made_for: None,
             span: table.span,
         });
@@ -1139,6 +1140,85 @@ fn read_relation(
     });
 }
 
+/// The columns of a table's `unique (a, b)` lines.
+fn keys_together(
+    table: &crate::syntax::Table,
+    columns: &[TableColumn],
+    errors: &mut Vec<Diagnostic>,
+) -> Vec<Vec<String>> {
+    let mut keys = Vec::new();
+    for (index, key) in table.unique.iter().enumerate() {
+        if let Some(earlier) = table.unique[..index]
+            .iter()
+            .find(|earlier| earlier.same(key))
+        {
+            errors.push(
+                Diagnostic::error("these columns are already unique together", key.span)
+                    .with_label("said again here")
+                    .with_related(earlier.span, "first said here"),
+            );
+            continue;
+        }
+        let mut names: Vec<String> = Vec::new();
+        let mut wrong = false;
+        for name in &key.columns {
+            let found = columns
+                .iter()
+                .find(|column| match &column.reference {
+                    Some(reference) => reference.name == name.name,
+                    None => column.name == name.name && name.name != "id",
+                })
+                .filter(|column| !matches!(column.kind, Kind::Vector(_)));
+            let problem = match found {
+                Some(column) if names.contains(&column.name) => {
+                    Diagnostic::error(format!("`{}` is given twice", name.name), name.span)
+                        .with_label("already one of these columns")
+                }
+                Some(column) => {
+                    names.push(column.name.clone());
+                    continue;
+                }
+                None if table
+                    .columns
+                    .iter()
+                    .any(|column| column.field.name.name == name.name) =>
+                {
+                    Diagnostic::error(
+                        format!("`{}` cannot be unique with other columns", name.name),
+                        name.span,
+                    )
+                    .with_label("not a plain value of the row")
+                    .with_help("a relation, a translated column and a vector are kept apart")
+                }
+                None => Diagnostic::error(
+                    format!("the table has no column `{}` to be unique", name.name),
+                    name.span,
+                )
+                .with_label("not one of its columns")
+                .with_help("name the columns as they are declared: `person`, not `person_id`"),
+            };
+            errors.push(problem);
+            wrong = true;
+        }
+        if wrong {
+            continue;
+        }
+        if names.len() < 2 {
+            errors.push(
+                Diagnostic::error("one column is not unique together with others", key.span)
+                    .with_label("a single column")
+                    .with_help(format!(
+                        "write `unique` after the column: `{}: ... unique`",
+                        key.columns[0].name
+                    )),
+            );
+            continue;
+        }
+        keys.push(names);
+    }
+    keys
+}
+
 /// A relation's names must not be taken by a column or another relation
 /// of the same table.
 fn check_relation_names(schema: &Schema, errors: &mut Vec<Diagnostic>) {
@@ -1211,12 +1291,21 @@ impl Table {
         self.columns.iter().find(|column| column.name == name)
     }
 
-    /// The unique column that tells which row `create_or_update` means:
-    /// the only one, which always holds a value.
-    pub fn only_key(&self) -> Option<&TableColumn> {
-        let mut unique = self.columns.iter().filter(|column| column.unique);
-        let only = unique.next()?;
-        (unique.next().is_none() && !only.optional).then_some(only)
+    /// The columns that tell which row `create_or_update` means: the
+    /// table's only unique column, or the only columns unique together,
+    /// which always hold a value.
+    pub fn only_key(&self) -> Option<Vec<String>> {
+        let mut keys = self
+            .columns
+            .iter()
+            .filter(|column| column.unique)
+            .map(|column| vec![column.name.clone()])
+            .chain(self.unique_together.iter().cloned());
+        let only = keys.next()?;
+        let filled = only
+            .iter()
+            .all(|name| self.column(name).is_some_and(|column| !column.optional));
+        (keys.next().is_none() && filled).then_some(only)
     }
 
     /// The reference declared as `name` (`user`, for the column `user_id`).
