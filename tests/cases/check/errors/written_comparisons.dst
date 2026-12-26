@@ -1,0 +1,8 @@
+class Bad {
+    a: Map<String, Int>
+    fun equals(other: Bad) -> Bool
+    fun compare(other: Bad) -> Int
+}
+class Plain { x: Int }
+enum E { A { f: Plain }, B }
+print([E.B].to_set().length())

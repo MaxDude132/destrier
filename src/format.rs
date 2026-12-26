@@ -1103,8 +1103,11 @@ impl Formatter<'_> {
             ),
             self.parameters(&function.parameters),
             self.return_type(&function.return_type),
-            text(" "),
-            self.block(&function.body),
+            if function.body.is_absent() {
+                text("")
+            } else {
+                concat(vec![text(" "), self.block(&function.body)])
+            },
         ])
     }
 
@@ -2016,6 +2019,10 @@ impl Formatter<'_> {
             PatternKind::None => text("none"),
             PatternKind::Failure(inner) => {
                 concat(vec![text("Failure("), self.pattern(inner), text(")")])
+            }
+            PatternKind::AnyOf(patterns) => {
+                let items = patterns.iter().map(|item| self.pattern(item)).collect();
+                group(nest(join(items, vec![text(" |"), Doc::Line])))
             }
             PatternKind::List {
                 before,

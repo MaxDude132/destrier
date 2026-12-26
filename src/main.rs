@@ -883,6 +883,14 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
     });
     // A program kept in the cache was checked when it was built.
     let kept = key.is_some_and(driver::program_cached);
+    if !kept
+        && matches!(
+            command,
+            "build" | "run" | "test" | "bench" | "migrate" | "admin-account" | "llvm"
+        )
+    {
+        destrier::early::read_early(&mut program, &mut checked);
+    }
     if !kept && destrier::sql::uses_databases(&checked) {
         let program_graph = graph::build(&program, &checked);
         let problems = destrier::sql::atomic_problems(&program_graph);

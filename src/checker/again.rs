@@ -49,6 +49,7 @@ pub(super) struct Unit {
     spans: Vec<Span>,
     json_requests: Vec<JsonRequest>,
     equality_requests: Vec<EnumId>,
+    order_requests: Vec<EnumId>,
     default_requests: Vec<DefaultRequest>,
     value_requests: Vec<ValueRequest>,
     failure_requests: Vec<FailureRequest>,
@@ -339,7 +340,10 @@ impl Checker {
             .zip(&hashes.bodies)
             .map(|(unit, body)| {
                 unit.body != *body
-                    || (more_methods && (unit.took_shape || !unit.equality_requests.is_empty()))
+                    || (more_methods
+                        && (unit.took_shape
+                            || !unit.equality_requests.is_empty()
+                            || !unit.order_requests.is_empty()))
             })
             .collect();
         // (What the declarations went by is not a unit's.)
@@ -434,6 +438,7 @@ impl Checker {
         unit.took_shape = took_shape();
         unit.json_requests = std::mem::take(&mut self.json_requests);
         unit.equality_requests = std::mem::take(&mut self.equality_requests);
+        unit.order_requests = std::mem::take(&mut self.order_requests);
         unit.default_requests = std::mem::take(&mut self.default_requests);
         unit.value_requests = std::mem::take(&mut self.value_requests);
         unit.failure_requests = std::mem::take(&mut self.failure_requests);
@@ -484,6 +489,12 @@ fn collect_requests(units: &[Unit], checked: &mut Checked) {
     for id in units.iter().flat_map(|unit| &unit.equality_requests) {
         if !checked.equality_requests.contains(id) {
             checked.equality_requests.push(*id);
+        }
+    }
+    checked.order_requests.clear();
+    for id in units.iter().flat_map(|unit| &unit.order_requests) {
+        if !checked.order_requests.contains(id) {
+            checked.order_requests.push(*id);
         }
     }
 }
@@ -589,10 +600,11 @@ mod tests {
         out.insert(
             "requests".to_string(),
             format!(
-                "{:?} {:?} {:?} {:?}",
+                "{:?} {:?} {:?} {:?} {:?}",
                 checked.default_requests,
                 checked.failure_requests,
                 checked.equality_requests,
+                checked.order_requests,
                 checked.asset_paths
             ),
         );

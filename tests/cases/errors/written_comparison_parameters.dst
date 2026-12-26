@@ -1,0 +1,5 @@
+class Two {
+    first: Int
+
+    fun equals(other: Two, more: Int) -> Bool
+}

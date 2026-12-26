@@ -132,6 +132,7 @@ pub fn bound(pattern: &Pattern, names: &mut Vec<Identifier>) {
             span: pattern.span,
         }),
         PatternKind::Failure(inner) => bound(inner, names),
+        PatternKind::AnyOf(patterns) => patterns.iter().for_each(|item| bound(item, names)),
         PatternKind::Destructure { fields, .. } => {
             for field in fields {
                 match &field.pattern {
@@ -168,6 +169,12 @@ fn only(pattern: &Pattern, wanted: &Identifier, whole: bool) -> Pattern {
     let kind = match &pattern.kind {
         PatternKind::Binding(_) => return taken(pattern.span),
         PatternKind::Failure(inner) => PatternKind::Failure(Box::new(only(inner, wanted, whole))),
+        PatternKind::AnyOf(patterns) => PatternKind::AnyOf(
+            patterns
+                .iter()
+                .map(|item| only(item, wanted, whole))
+                .collect(),
+        ),
         PatternKind::Destructure {
             class,
             fields,

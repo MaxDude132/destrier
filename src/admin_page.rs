@@ -211,6 +211,7 @@ fn build(
         return Ok(page_head);
     }
     lift::lift(&mut program, &mut checked);
+    crate::early::read_early(&mut program, &mut checked);
     let shown = |error: BuildError| match error {
         BuildError::Program(diagnostic) => render_all(&[diagnostic], &sources),
         BuildError::Tool(message) => format!("error: {message}\n"),

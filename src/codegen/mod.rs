@@ -1664,6 +1664,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "destrier_retain_int_slot"
             | "destrier_release_int_slot"
             | "destrier_print"
+            | "destrier_output_bytes"
             | "destrier_eprint"
             | "destrier_panic_text"
             | "destrier_script_failed" => void.fn_type(&[pointer], false),
@@ -1763,6 +1764,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_arguments" | "destrier_environment" => {
                 pointer_return.fn_type(&[pointer], false)
             }
+            "destrier_input_bytes" | "destrier_system_fact" => {
+                pointer_return.fn_type(&[i64_type], false)
+            }
+            "destrier_file_mode" => pointer_return.fn_type(&[pointer, i64_type], false),
             "destrier_read_file"
             | "destrier_read_bytes"
             | "destrier_file_facts"

@@ -5,7 +5,7 @@ error: `.contains` needs items that can be compared with `==`, but the list hold
    |              ^^^^^^^^ unsupported items
    = help: give `Point` a method `fun equals(other: Point) -> Bool`
 
-error: `.sorted` needs `Int`, `Float` or `String` items, classes with `equals` and `compare`, or pairs or lists of these, but the list holds `Point`
+error: `.sorted` needs `Int`, `Float` or `String` items, enums, classes with `equals` and `compare`, or pairs or lists of these, but the list holds `Point`
   --> check/library_errors.dst:15:14
    |
 15 | print(points.sorted().length())

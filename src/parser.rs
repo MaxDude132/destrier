@@ -903,11 +903,37 @@ impl Parser {
     }
 
     fn function(&mut self) -> Result<Function> {
+        self.function_or_signature(false)
+    }
+
+    /// A function; with `signature`, one named `equals` or `compare` may
+    /// have no body (an empty span): the compiler writes it.
+    fn function_or_signature(&mut self, signature: bool) -> Result<Function> {
         let start = self.expect(&TokenKind::Fun, "`fun`")?.span.start;
         let name = self.member_name("a function name")?;
         let type_parameters = self.type_parameters()?;
         let parameters = self.parameters()?;
         let return_type = self.return_type()?;
+        if signature
+            && crate::equality::is_written(&name.name)
+            && matches!(
+                self.peek_kind(),
+                TokenKind::Newline | TokenKind::RightBrace | TokenKind::EndOfFile
+            )
+        {
+            let span = self.span_from(start);
+            return Ok(Function {
+                name,
+                type_parameters,
+                parameters,
+                return_type,
+                body: Block {
+                    statements: Vec::new(),
+                    span: Span::new(span.end, span.end),
+                },
+                span,
+            });
+        }
         if !self.at(&TokenKind::LeftBrace) {
             return Err(self
                 .expected("`{` to start the function body")
@@ -927,8 +953,9 @@ impl Parser {
     /// A `fun` in a class or an enum. `self` is never written as a
     /// parameter: a function whose body uses `self` is a method and gets it
     /// implicitly; one that does not is called on the class (`Counter.zero()`).
-    fn method(&mut self) -> Result<Function> {
-        let mut function = self.function()?;
+    /// In a class, `equals` and `compare` may have no body (`in_class`).
+    fn method(&mut self, in_class: bool) -> Result<Function> {
+        let mut function = self.function_or_signature(in_class)?;
         let default_mentions_self = function.parameters.iter().any(|parameter| {
             matches!(parameter, Parameter::Named { default: Some(default), .. } if default.mentions_self())
         });
@@ -1088,7 +1115,7 @@ impl Parser {
             }
             let (fields_before, methods_before) = (fields.len(), methods.len());
             let member = match self.peek_kind() {
-                TokenKind::Fun => self.method().map(|method| methods.push(method)),
+                TokenKind::Fun => self.method(!commas).map(|method| methods.push(method)),
                 TokenKind::Identifier(word)
                     if word == "expose" && matches!(self.nth_kind(1), TokenKind::Identifier(_)) =>
                 {
@@ -1124,6 +1151,15 @@ impl Parser {
             }
         }
         self.expect_closing(&TokenKind::RightBrace, open, &format!("`}}` to end {what}"))?;
+        if self.lower_items {
+            for method in &mut methods {
+                if method.body.is_absent()
+                    && let Err(diagnostic) = crate::equality::write_body(method, &fields)
+                {
+                    self.diagnostics.push(diagnostic);
+                }
+            }
+        }
         Ok((fields, methods))
     }
 
@@ -1202,7 +1238,7 @@ impl Parser {
         while !self.at(&TokenKind::RightBrace) && !self.at_end() {
             let member =
                 match self.peek_kind() {
-                    TokenKind::Fun => self.method().map(|method| methods.push(method)),
+                    TokenKind::Fun => self.method(false).map(|method| methods.push(method)),
                     TokenKind::Identifier(_) => {
                         self.variant(&name, &type_parameters)
                             .map(|(variant, class)| {
@@ -3327,7 +3363,25 @@ impl Parser {
 
     // ----- Patterns ------------------------------------------------------
 
+    /// A pattern, or several with `|` between them.
     fn pattern(&mut self) -> Result<Pattern> {
+        let first = self.one_pattern()?;
+        if !self.at(&TokenKind::Pipe) {
+            return Ok(first);
+        }
+        let start = first.span.start;
+        let mut patterns = vec![first];
+        while self.eat(&TokenKind::Pipe) {
+            self.skip_newlines();
+            patterns.push(self.one_pattern()?);
+        }
+        Ok(Pattern {
+            kind: PatternKind::AnyOf(patterns),
+            span: self.span_from(start),
+        })
+    }
+
+    fn one_pattern(&mut self) -> Result<Pattern> {
         let token = self.peek().clone();
         let start = token.span.start;
         let kind = match token.kind {

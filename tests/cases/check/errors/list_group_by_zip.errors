@@ -1,4 +1,4 @@
-error: the keys of `.group_by` must be `Int`, `Float`, `String`, `Bool`, a class with `equals` and `compare`, or a pair or a list of these, not `Int?`
+error: the keys of `.group_by` must be `Int`, `Float`, `String`, `Bool`, an enum, a class with `equals` and `compare`, or a pair or a list of these, not `Int?`
  --> check/errors/list_group_by_zip.dst:4:20
   |
 4 | print([1].group_by(half))

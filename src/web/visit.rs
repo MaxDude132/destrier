@@ -50,6 +50,11 @@ pub fn walk_pattern<V: Visitor + ?Sized>(visitor: &mut V, pattern: &mut Pattern)
     visitor.span(&mut pattern.span);
     match &mut pattern.kind {
         PatternKind::Failure(inner) => visitor.pattern(inner),
+        PatternKind::AnyOf(patterns) => {
+            for item in patterns {
+                visitor.pattern(item);
+            }
+        }
         PatternKind::List {
             before,
             rest,

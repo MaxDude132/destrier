@@ -1,0 +1,114 @@
+// `equals` and `compare` without a body are written by the compiler, field
+// by field; enums are ordered by their variants, then their fields.
+enum Suit { Clubs, Diamonds, Hearts, Spades }
+
+enum Token {
+    Word { text: String }
+    Number { value: Int }
+    Pair { first: Int, second: String? }
+    Many { items: List<Token> }
+    End
+}
+
+class Card {
+    suit: Suit
+    rank: Int
+    note: String? = none
+
+    fun equals(other: Card) -> Bool
+    fun compare(other: Card) -> Int
+}
+
+class Point {
+    x: Int
+    y: Int
+
+    fun compare(other: Point) -> Int
+    fun equals(other: Point) -> Bool
+    fun to_string() -> String { "{self.x},{self.y}" }
+}
+
+class Box {
+    value: List<Int>
+    tags: List<String>
+    good: Bool
+
+    fun equals(other: Box) -> Bool
+}
+
+class Empty {
+    fun equals(other: Empty) -> Bool
+    fun compare(other: Empty) -> Int
+}
+
+class Line {
+    from: Point
+    to: Point
+    width: Float
+    fun equals(other: Line) -> Bool
+    fun compare(other: Line) -> Int
+}
+
+fun name(suit: Suit) -> String {
+    match suit {
+        Suit.Clubs => "clubs"
+        Suit.Diamonds => "diamonds"
+        Suit.Hearts => "hearts"
+        Suit.Spades => "spades"
+    }
+}
+
+counts: Map<Suit, Int> = [Suit.Spades, Suit.Clubs, Suit.Spades, Suit.Hearts].fold(Map(), count)
+fun count(counts: Map<Suit, Int>, suit: Suit) -> Map<Suit, Int> {
+    counts.with(suit, (counts.get(suit) ?? 0) + 1)
+}
+print(counts.keys().map(name).join(" "))
+print(counts.get(Suit.Spades) ?? 0)
+print(counts.get(Suit.Diamonds) is none)
+print([Suit.Spades, Suit.Clubs, Suit.Hearts].sorted().map(name).join(" "))
+print(name([Suit.Spades, Suit.Diamonds].minimum() ?? Suit.Hearts))
+
+fun show(token: Token) -> String {
+    match token {
+        Token.Word { text } => text
+        Token.Number { value } => "{value}"
+        Token.Pair { first, second } => "({first} {second ?? "-"})"
+        Token.Many { items } => "[" + items.map(show).join(" ") + "]"
+        Token.End => "end"
+    }
+}
+tokens = [
+    Token.End,
+    Token.Number(4),
+    Token.Many([Token.End]),
+    Token.Word("b"),
+    Token.Pair(1, "z"),
+    Token.Pair(1, none),
+    Token.Many([]),
+    Token.Number(-4),
+    Token.Word("a"),
+    Token.Many([Token.Word("a"), Token.End]),
+    Token.Word("b"),
+]
+print(tokens.sorted().map(show).join(" "))
+print(tokens.to_set().length())
+print(Token.Many([Token.Word("a")]) == Token.Many([Token.Word("a")]))
+print(Token.Many([Token.Word("a")]) == Token.Many([Token.Word("b")]))
+print(tokens.contains(Token.Pair(1, "z")))
+
+cards = [Card(Suit.Spades, 3), Card(Suit.Clubs, 9, "x"), Card(Suit.Clubs, 9), Card(Suit.Clubs, 2)]
+print(cards.sorted().map(card_text).join(", "))
+fun card_text(card: Card) -> String { "{name(card.suit)} {card.rank} {card.note ?? "-"}" }
+print(cards.contains(Card(Suit.Clubs, 9, "x")))
+print(cards.contains(Card(Suit.Clubs, 9, "y")))
+print([Point(3, 1), Point(1, 9), Point(1, 2)].sorted())
+print(Point(1, 2).compare(Point(1, 9)))
+print(Box([1, 2], ["a"], true) == Box([1, 2], ["a"], true))
+print(Box([5], ["a"], true) == Box([5], ["b"], true))
+print(Empty() == Empty())
+print(Empty().compare(Empty()))
+print(Line(Point(1, 2), Point(3, 4), 1.5).compare(Line(Point(1, 2), Point(3, 4), 0.5)))
+print([Line(Point(1, 2), Point(3, 4), 1.5), Line(Point(1, 2), Point(3, 4), 1.5)].to_set().length())
+seen: Map<Point, String> = [Point(1, 2) -> "here"].to_map()
+print(seen.get(Point(1, 2)) ?? "no")
+print(seen.get(Point(2, 2)) ?? "no")

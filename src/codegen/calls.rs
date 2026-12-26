@@ -917,6 +917,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.call_with_arguments(callable, Some((receiver, false)), arguments, span, false)
     }
 
+    /// The same for a function: its arguments are lent.
+    pub(super) fn call_function_borrowing(
+        &mut self,
+        callable: Callable,
+        arguments: Vec<Value<'ctx>>,
+        span: Span,
+    ) -> Result<Value<'ctx>> {
+        let arguments = arguments.into_iter().map(|value| (value, false)).collect();
+        self.call_with_arguments(callable, None, arguments, span, false)
+    }
+
     fn call_with_values(
         &mut self,
         callable: Callable,
@@ -1620,10 +1631,15 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "write_file" | "append_file" => vec!["path".into(), "contents".into()],
             "copy_file" | "move_file" => vec!["path".into(), "to".into()],
             "file_part" => vec!["path".into(), "start".into(), "count".into()],
+            "file_mode" => vec!["path".into(), "mode".into()],
+            "input_bytes" => vec!["count".into()],
+            "output_bytes" => vec!["contents".into()],
+            "system_fact" => vec!["number".into()],
             "panic" => vec!["message".into()],
             "exit" => vec!["code".into()],
             "expect" => vec!["condition".into()],
             crate::expect::COMPARED => vec!["condition".into(), "left".into(), "right".into()],
+            crate::equality::ORDER => vec!["left".into(), "right".into()],
             "pause" => vec!["nanoseconds".into()],
             "first_finished" => vec!["works".into(), "limit".into()],
             "measured" => vec!["works".into()],
@@ -1877,6 +1893,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 }
                 unit
             }
+            crate::equality::ORDER => {
+                let mut values = values.into_iter();
+                let left = values.next().expect("left");
+                let right = values.next().expect("right");
+                self.order_of(left, right, span)?
+            }
             "print" | "eprint" => {
                 let value = values.into_iter().next().expect("one argument");
                 let text = self.text_of(value, span)?;
@@ -1932,6 +1954,35 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.release(count.value, &CType::Int)?;
                 let failed = self.builder.build_is_null(part, "")?;
                 self.file_result(path, CType::Bytes, part.into(), failed, slot, span)?
+            }
+            "file_mode" => {
+                let path = values[0].clone();
+                let mode = values[1].clone();
+                let message = self
+                    .call_runtime_value("destrier_file_mode", &[path.value, mode.value])?
+                    .into_pointer_value();
+                self.release(mode.value, &CType::Int)?;
+                let failed = self.builder.build_is_not_null(message, "")?;
+                let slot = self.entry_alloca(&CType::String)?;
+                self.builder.build_store(slot, message)?;
+                self.file_result(path, CType::Unit, self.unit_value(), failed, slot, span)?
+            }
+            "input_bytes" | "system_fact" => {
+                let number = values.into_iter().next().expect("a number");
+                let (function, ty) = if name == "input_bytes" {
+                    ("destrier_input_bytes", CType::Bytes)
+                } else {
+                    ("destrier_system_fact", CType::String)
+                };
+                let result = self.call_runtime_value(function, &[number.value])?;
+                self.release(number.value, &CType::Int)?;
+                Value { value: result, ty }
+            }
+            "output_bytes" => {
+                let contents = values.into_iter().next().expect("the contents");
+                self.call_runtime("destrier_output_bytes", &[contents.value])?;
+                self.release(contents.value, &CType::Bytes)?;
+                unit
             }
             "copy_file" | "move_file" => {
                 let path = values[0].clone();

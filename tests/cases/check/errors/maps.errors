@@ -1,11 +1,11 @@
-error: map keys must be `Int`, `Float`, `String`, `Bool`, a class with `equals` and `compare`, or a pair or a list of these, not `Point`
+error: map keys must be `Int`, `Float`, `String`, `Bool`, an enum, a class with `equals` and `compare`, or a pair or a list of these, not `Point`
  --> check/errors/maps.dst:5:15
   |
 5 | by_point: Map<Point, Int> = Map()
   |               ^^^^^ cannot be a key
   = help: give `Point` the methods `fun equals(other: Point) -> Bool` and `fun compare(other: Point) -> Int`, or use a field of it as the key, such as an id or a name
 
-error: set items must be `Int`, `Float`, `String`, `Bool`, a class with `equals` and `compare`, or a pair or a list of these, not `Point`
+error: set items must be `Int`, `Float`, `String`, `Bool`, an enum, a class with `equals` and `compare`, or a pair or a list of these, not `Point`
  --> check/errors/maps.dst:6:10
   |
 6 | points = Set(Point(x = 1))
@@ -52,7 +52,7 @@ error: `.to_map` needs a list of pairs, but the list holds `Int`
    |              ^^^^^^ not pairs
    = help: make pairs first, as in `users.map(entry).to_map()` with `fun entry(user: User) -> Pair<String, User> { user.name -> user }`
 
-error: `.to_set` needs `Int`, `Float`, `String` or `Bool` items, classes with `equals` and `compare`, or pairs or lists of these, but the list holds `Point`
+error: `.to_set` needs `Int`, `Float`, `String` or `Bool` items, enums, classes with `equals` and `compare`, or pairs or lists of these, but the list holds `Point`
   --> check/errors/maps.dst:13:22
    |
 13 | print([Point(x = 1)].to_set().length())

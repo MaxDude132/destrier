@@ -1130,6 +1130,11 @@ impl<'p> Index<'p> {
         match &pattern.kind {
             PatternKind::Binding(name) => self.local(name, pattern.span, scope),
             PatternKind::Failure(inner) => self.pattern(inner, scope),
+            PatternKind::AnyOf(patterns) => {
+                for item in patterns {
+                    self.pattern(item, scope);
+                }
+            }
             PatternKind::List {
                 before,
                 rest,

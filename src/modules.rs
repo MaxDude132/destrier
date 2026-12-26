@@ -221,6 +221,7 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 38] = [
         &[
             "temporary_folder_path",
             "file_facts",
+            "file_mode",
             "file_part",
             "piece_lines",
         ],
@@ -235,6 +236,9 @@ const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 38] = [
             "process_control",
             "process_lines",
             "measured",
+            "input_bytes",
+            "output_bytes",
+            "system_fact",
         ],
         true,
     ),
@@ -380,6 +384,7 @@ pub fn built_in_function(name: &str) -> Option<&'static str> {
         "panic",
         "expect",
         crate::expect::COMPARED,
+        crate::equality::ORDER,
     ]
     .into_iter()
     .find(|function| *function == name)
@@ -2743,6 +2748,9 @@ impl Renamer {
                 self.bind(&name);
             }
             PatternKind::Failure(inner) => self.pattern(inner),
+            PatternKind::AnyOf(patterns) => {
+                patterns.iter_mut().for_each(|item| self.pattern(item));
+            }
             PatternKind::List {
                 before,
                 rest,

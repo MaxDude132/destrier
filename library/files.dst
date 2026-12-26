@@ -41,6 +41,9 @@ class FileInfo {
     // When its contents last changed.
     modified: Instant
     is_folder: Bool
+    // Who may read, write and run it, as `ls` shows it: `rwxr-xr-x` for the
+    // owner, the group and everyone else.
+    permissions: String = ""
 }
 
 // The size of a file, when it last changed, and whether it is a folder.
@@ -50,7 +53,35 @@ fun file_info(path: String) -> FileInfo ! FileError {
         (facts.get(0) ?? "").to_int() ?? 0,
         Instant((facts.get(1) ?? "").to_int() ?? 0),
         facts.get(2) == "d",
+        facts.get(3) ?? "",
     )
+}
+
+// Changes who may read (`r`), write (`w`) and run (`x`) a file or folder:
+// the owner, the group and everyone else, in that order, with `-` for what
+// they may not do.
+//
+//     set_permissions("deploy", "rwxr-xr-x")!   // a program
+//     set_permissions("key.pem", "rw-------")!  // for its owner's eyes
+//
+// Windows only knows whether a file can be written: the first `w`.
+fun set_permissions(path: String, permissions: String) -> Unit ! FileError {
+    wanted = permissions.characters()
+    allowed = "rwxrwxrwx".characters()
+    fits = wanted.length() == 9 &&
+        wanted.zip(allowed).all(is_permission)
+    if !fits {
+        fail FileError(path, "permissions are written like \"rwxr-xr-x\", not \"{permissions}\"")
+    }
+    file_mode(path, wanted.fold(0, add_permission))
+}
+
+private fun is_permission(pair: Pair<String, String>) -> Bool {
+    pair.first == "-" || pair.first == pair.second
+}
+
+private fun add_permission(mode: Int, letter: String) -> Int {
+    mode * 2 + if letter == "-" { 0 } else { 1 }
 }
 
 // Whether there is a folder at `path`: `false` for a file, and when there

@@ -1,0 +1,75 @@
+// What a program builds, passed from function to function in an object and
+// changed by each: with a copy at each step this would take minutes.
+class Code {
+    lines: List<String>
+    names: Map<String, Int>
+    value: String
+
+    fun emit(line: String) -> Code { self.with(lines = self.lines.append(line)) }
+
+    fun named(name: String) -> Code {
+        self.with(names = self.names.with(name, self.lines.length()), value = name)
+    }
+}
+
+class Problem {
+    message: String
+
+    fun to_string() -> String { self.message }
+}
+
+enum Term {
+    One
+    Two { left: Term, right: Term }
+}
+
+fun term(term: Term, code: Code) -> Code {
+    match term {
+        Term.One => code.with(value = "1")
+        Term.Two { left, right } => {
+            first = emit_side(left, code)
+            second = emit_side(right, first)
+            Code(second.lines.append("{first.value} {second.value}"), second.names, "x")
+        }
+    }
+}
+
+fun emit_side(side: Term, code: Code) -> Code { term(side, code) }
+
+fun checked(count: Int, lines: List<String>) -> Code ! Problem {
+    if count < 0 {
+        fail Problem("below zero")
+    }
+    Code(lines.append("a{count}"), Map(), "v")
+}
+
+fun twice(count: Int, lines: List<String>) -> Code ! Problem {
+    first = checked(count, lines)!
+    second = checked(count, first.lines)!
+    Code(second.lines.append(first.value), Map(), "z")
+}
+
+fun all(count: Int, code: Code) -> Code {
+    if count == 0 {
+        return code
+    }
+    made = term(Term.Two(Term.One, Term.One), code.emit("start").named("n{count % 10}"))
+    all(count - 1, made)
+}
+
+fun all_checked(count: Int, lines: List<String>) -> List<String> ! Problem {
+    if count == 0 {
+        return lines
+    }
+    all_checked(count - 1, twice(count, lines)!.lines)!
+}
+
+done = all(200000, Code([], Map(), ""))
+print(done.lines.length())
+print(done.names)
+print(all_checked(100000, [])!.length())
+
+// What is still held elsewhere is not changed.
+early = Code(["a"], Map(), "")
+later = early.emit("b")
+print("{early.lines} {later.lines} {later.emit("c").lines} {later.lines}")

@@ -790,6 +790,10 @@ pub fn pattern_text(pattern: &Pattern) -> String {
             format!("{start}{}{end}", if *inclusive { "..=" } else { ".." })
         }
         PatternKind::Failure(inner) => format!("Failure({})", pattern_text(inner)),
+        PatternKind::AnyOf(patterns) => {
+            let parts: Vec<String> = patterns.iter().map(pattern_text).collect();
+            parts.join(" | ")
+        }
         PatternKind::List {
             before,
             rest,

@@ -1,0 +1,91 @@
+// Several patterns for one arm, with `|` between them, at any depth.
+enum Shape {
+    Circle { radius: Int }
+    Square { side: Int }
+    Line
+    Dot
+}
+
+class Box {
+    shape: Shape
+    size: Int?
+}
+
+fun kind(word: String) -> String {
+    match word {
+        "a" | "b" => "early"
+        "x" | "y" | "z" => "late"
+        _ => "other"
+    }
+}
+
+fun corners(shape: Shape) -> Int {
+    match shape {
+        Shape.Circle | Shape.Dot => 0
+        Shape.Square => 4
+        Shape.Line => 2
+    }
+}
+
+fun number(value: Int?) -> String {
+    match value {
+        none | 0 => "nothing"
+        1..=9 | -9..=-1 => "one digit"
+        many if many > 1000 => "huge {many}"
+        many => "many {many}"
+    }
+}
+
+fun box(value: Box) -> String {
+    match value {
+        Box { shape: Shape.Circle | Shape.Square | Shape.Line, size: none } => "no size"
+        Box { shape: Shape.Dot | Shape.Line, size: 1 | 2 } => "small"
+        Box { shape: _, size } => "size {size ?? 0}"
+    }
+}
+
+fun yes(value: Bool) -> String {
+    match value {
+        true | false => "a bool"
+    }
+}
+
+fun read(text: String) -> String {
+    match parse_shape(text) {
+        Failure("bad" | "worse") | none => "no shape"
+        Failure(message) => message
+        shape => "{corners(shape)}"
+    }
+}
+
+fun parse_shape(text: String) -> Shape? ! String {
+    match text {
+        "" => none
+        "dot" => Shape.Dot
+        "square" => Shape.Square(3)
+        _ => fail text
+    }
+}
+
+fun ends(list: List<Int>) -> String {
+    match list {
+        [] | [_] => "short"
+        [1 | 2, ..rest] => "starts low, {rest.length()} more"
+        [_, .., 1 | 2] => "ends low"
+        _ => "other"
+    }
+}
+
+print(["a", "b", "x", "y", "z", "q"].map(kind).join(" "))
+print([Shape.Circle(2), Shape.Square(1), Shape.Line, Shape.Dot].map(corners))
+print([none, 0, 5, -3, 44, 2000].map(number).join(", "))
+print(box(Box(Shape.Line, none)))
+print(box(Box(Shape.Dot, 2)))
+print(box(Box(Shape.Circle(1), 7)))
+print(yes(true))
+print(["", "bad", "worse", "odd", "dot", "square"].map(read).join(", "))
+print([[], [4], [1, 5, 6], [9, 2], [9, 9]].map(ends).join(", "))
+word = "b"
+if word is "a" | "b" {
+    print("is")
+}

@@ -64,6 +64,9 @@ pub struct Checked {
     /// enum their fields compare, for which `equals` is generated (see
     /// [`crate::equality`]).
     pub equality_requests: Vec<EnumId>,
+    /// The enums put in order (map keys, `sorted`) that have no `compare`
+    /// method, for which it is generated too.
+    pub order_requests: Vec<EnumId>,
     /// The calls that leave out arguments with default values, for which
     /// helper functions are generated (see [`crate::defaults`]).
     pub default_requests: Vec<DefaultRequest>,
@@ -603,6 +606,7 @@ pub(crate) struct Checker {
     expression_types: HashMap<Span, Type>,
     json_requests: Vec<JsonRequest>,
     equality_requests: Vec<EnumId>,
+    order_requests: Vec<EnumId>,
     default_requests: Vec<DefaultRequest>,
     value_requests: Vec<ValueRequest>,
     block_parameters: HashMap<Span, String>,
@@ -1081,13 +1085,15 @@ impl Checker {
                     "give `{0}` the methods `fun equals(other: {0}) -> Bool` and `fun compare(other: {0}) -> Int`, or use a field of it as the key, such as an id or a name",
                     self.display(ty)
                 )
+            } else if matches!(ty, Type::Enum(_)) {
+                "an enum is a key when each field of its variants can be put in order; give it the methods `equals` and `compare` otherwise".to_string()
             } else {
                 "use a field of it as the key, such as an id or a name".to_string()
             };
             self.error(
                 Diagnostic::error(
                     format!(
-                        "{what} must be `Int`, `Float`, `String`, `Bool`, a class with `equals` and `compare`, or a pair or a list of these, not `{}`",
+                        "{what} must be `Int`, `Float`, `String`, `Bool`, an enum, a class with `equals` and `compare`, or a pair or a list of these, not `{}`",
                         self.display(ty)
                     ),
                     span,
@@ -1107,7 +1113,7 @@ impl Checker {
         if let Some((first, second)) = self.pair_parts(ty) {
             return self.is_key_type(&first) && self.is_key_type(&second);
         }
-        is_key(ty) || self.ordered_class(ty)
+        is_key(ty) || self.ordered_object(ty)
     }
 
     /// What `sorted_by`, `minimum_by` and `maximum_by` order by: an `Int`,
@@ -1134,27 +1140,94 @@ impl Checker {
         if let Some((first, second)) = self.pair_parts(ty) {
             return self.is_ordered_type(&first) && self.is_ordered_type(&second);
         }
-        is_ordered(ty) || self.ordered_class(ty)
+        is_ordered(ty) || self.ordered_object(ty)
     }
 
     /// A class with `fun equals(other: C) -> Bool` and
     /// `fun compare(other: C) -> Int`: a negative number when `self` comes
     /// first, zero when the two are the same key, a positive one otherwise.
-    fn ordered_class(&mut self, ty: &Type) -> bool {
-        if !matches!(ty, Type::Class(_)) {
+    /// Or an enum: its variants are in the order they are declared, and two
+    /// values of one variant in that of their fields.
+    fn ordered_object(&mut self, ty: &Type) -> bool {
+        if !matches!(ty, Type::Class(_) | Type::Enum(_)) {
             return false;
+        }
+        let mut enums = Vec::new();
+        if !self.has_order(ty, &mut enums) || !self.supports_equality(ty) {
+            return false;
+        }
+        for enumeration in enums {
+            if !self.order_requests.contains(&enumeration) {
+                self.order_requests.push(enumeration);
+            }
+        }
+        true
+    }
+
+    /// Whether `compare`, as the compiler writes it, can order two values of
+    /// a type; `enums` gains those whose own `compare` is to be written.
+    fn has_order(&self, ty: &Type, enums: &mut Vec<EnumId>) -> bool {
+        match ty {
+            Type::Bool | Type::Bytes => return true,
+            Type::List(item) | Type::Optional(item) => return self.has_order(item, enums),
+            _ if is_ordered(ty) => return true,
+            _ => {}
+        }
+        if let Some((first, second)) = self.pair_parts(ty) {
+            return self.has_order(&first, enums) && self.has_order(&second, enums);
         }
         let compare = self
             .types
             .members(ty)
             .and_then(|members| members.method("compare").cloned());
-        let Some(compare) = compare else {
+        if let Some(compare) = compare {
+            return matches!(ty, Type::Class(_) | Type::Enum(_))
+                && compare.parameters.len() == 1
+                && compare.return_type == Type::Int
+                && self.types.fits(ty, &compare.parameters[0].1);
+        }
+        let Some(enumeration) = self.types.enum_of(ty) else {
             return false;
         };
-        compare.parameters.len() == 1
-            && compare.return_type == Type::Int
-            && self.types.fits(ty, &compare.parameters[0].1)
-            && self.supports_equality(ty)
+        if enums.contains(&enumeration) {
+            return true;
+        }
+        let info = &self.types.enums[enumeration];
+        if !info.type_parameters.is_empty() || info.instance_of.is_some() {
+            return false;
+        }
+        enums.push(enumeration);
+        info.variants.iter().all(|&variant| {
+            self.types.classes[variant]
+                .fields
+                .iter()
+                .all(|(_, field)| self.has_order(field, enums))
+        })
+    }
+
+    /// Reports a field that `compare`, as the compiler writes it, cannot
+    /// order.
+    fn require_order(&mut self, ty: &Type, span: Span) {
+        let mut enums = Vec::new();
+        if ty.is_error() || self.has_order(ty, &mut enums) {
+            for enumeration in enums {
+                if !self.order_requests.contains(&enumeration) {
+                    self.order_requests.push(enumeration);
+                }
+            }
+            return;
+        }
+        let shown = self.display(ty);
+        let help = if matches!(ty, Type::Class(_)) {
+            format!("give `{shown}` a method `fun compare(other: {shown}) -> Int`, or write the body here")
+        } else {
+            "write the body of `compare`, leaving this field out or ordering it your way".to_string()
+        };
+        self.error(
+            Diagnostic::error(format!("`compare` cannot order `{shown}` values"), span)
+                .with_label("this field has no order")
+                .with_help(help),
+        );
     }
 
     fn index_error(&self) -> Type {
@@ -4064,7 +4137,9 @@ impl Checker {
     fn field_comparable(&self, ty: &Type, enums: &mut Vec<EnumId>) -> bool {
         match ty {
             Type::Int | Type::Float | Type::Bool | Type::String | Type::Bytes | Type::Unit => true,
-            Type::Optional(inner) => self.field_comparable(inner, enums),
+            Type::Optional(inner) | Type::List(inner) => self.field_comparable(inner, enums),
+            Type::Set(_) => true,
+            Type::Map(_, value) => self.field_comparable(value, enums),
             _ => {
                 if let Some((first, second)) = self.pair_parts(ty) {
                     return self.field_comparable(&first, enums)
@@ -6540,6 +6615,20 @@ impl Checker {
             }
             return Some(Type::Unit);
         }
+        if short == crate::equality::ORDER {
+            // One field of two objects, in the body of a `compare` the
+            // compiler writes.
+            let parameters = [
+                ("left".to_string(), Type::Error),
+                ("right".to_string(), Type::Error),
+            ];
+            let matched = self.match_arguments(&parameters, arguments, span, "`compare`");
+            if let Some(Some((ty, value_span))) = matched.first() {
+                let (ty, value_span) = (ty.clone(), *value_span);
+                self.require_order(&ty, value_span);
+            }
+            return Some(Type::Int);
+        }
         let (parameters, return_type) = self.built_in_signature(short)?;
         if short == "print" || short == "eprint" {
             // Check printability with the dedicated message.
@@ -6579,6 +6668,13 @@ impl Checker {
                 fallible(Type::Unit),
             ),
             "file_facts" => (vec![path()], fallible(Type::String)),
+            "file_mode" => (
+                vec![path(), ("mode".to_string(), Type::Int)],
+                fallible(Type::Unit),
+            ),
+            "input_bytes" => (vec![("count".to_string(), Type::Int)], Type::Bytes),
+            "output_bytes" => (vec![("contents".to_string(), Type::Bytes)], Type::Unit),
+            "system_fact" => (vec![("number".to_string(), Type::Int)], Type::String),
             "file_part" => (
                 vec![
                     path(),
@@ -7737,14 +7833,14 @@ impl Checker {
                         Type::optional(item.clone())
                     },
                     self.is_ordered_type(&item),
-                    "`Int`, `Float` or `String` items, classes with `equals` and `compare`, or pairs or lists of these",
+                    "`Int`, `Float` or `String` items, enums, classes with `equals` and `compare`, or pairs or lists of these",
                     "give the class `equals` and `compare` methods, or use `.sorted_by(key)` with a function giving each item's `Int`, `Float` or `String` key".to_string(),
                 ),
                 "to_set" => (
                     Vec::new(),
                     Type::Set(Box::new(item.clone())),
                     self.is_key_type(&item),
-                    "`Int`, `Float`, `String` or `Bool` items, classes with `equals` and `compare`, or pairs or lists of these",
+                    "`Int`, `Float`, `String` or `Bool` items, enums, classes with `equals` and `compare`, or pairs or lists of these",
                     "give the class `equals` and `compare` methods, or use a field of each item, as in `users.map(name_of).to_set()`".to_string(),
                 ),
                 "join" => (
@@ -8000,24 +8096,7 @@ impl Checker {
                 }
             } else {
                 covered.add(cover);
-                // Every variant of an enum covered: the whole enum is.
-                if let Type::Enum(id) = success {
-                    let count = self.types.enums[id].variants.len();
-                    if count > 0 && count <= 128 && covered.variants.count_ones() as usize == count
-                    {
-                        covered.success = true;
-                    }
-                }
-                // The same for the enum a failure carries.
-                if let Some(Type::Enum(id)) = &error {
-                    let count = self.types.enums[*id].variants.len();
-                    if count > 0
-                        && count <= 128
-                        && covered.failure_variants.count_ones() as usize == count
-                    {
-                        covered.failure = true;
-                    }
-                }
+                self.whole_enums(&mut covered, &success, error.as_ref());
             }
             let body_type = self.expression(&arm.body, used);
             self.pop_scope();
@@ -8094,6 +8173,20 @@ impl Checker {
         result.unwrap_or(Type::Unit)
     }
 
+    /// Every variant of an enum covered: the whole enum is. The same for the
+    /// enum a failure carries.
+    fn whole_enums(&self, covered: &mut Cover, success: &Type, error: Option<&Type>) {
+        let whole = |ty: &Type, variants: u128| {
+            let Type::Enum(id) = ty else {
+                return false;
+            };
+            let count = self.types.enums[*id].variants.len();
+            count > 0 && count <= 128 && variants.count_ones() as usize == count
+        };
+        covered.success |= whole(success, covered.variants);
+        covered.failure |= error.is_some_and(|error| whole(error, covered.failure_variants));
+    }
+
     /// Checks a pattern against the type it matches, collecting its bindings,
     /// and returns which cases it covers unconditionally.
     fn pattern(
@@ -8151,6 +8244,32 @@ impl Checker {
                     failure_variants: inner_cover.variants,
                     ..Cover::default()
                 }
+            }
+            PatternKind::AnyOf(patterns) => {
+                let mut covered = Cover::default();
+                let mut names = Vec::new();
+                for item in patterns {
+                    covered.add(self.pattern(item, ty, &mut names));
+                }
+                self.whole_enums(&mut covered, &success, error.as_ref());
+                if let Some((name, _, name_span)) = names.first() {
+                    let name = name.trim_end_matches('#').to_string();
+                    self.error(
+                        Diagnostic::error(
+                            format!("`{name}` cannot be bound by one of several patterns"),
+                            *name_span,
+                        )
+                        .with_label("the other patterns do not give it")
+                        .with_help(
+                            "patterns with `|` between them bind no names: write `_`, or an \
+                             arm for each",
+                        ),
+                    );
+                    // The arm's body is still checked, without a cascade of
+                    // unknown names.
+                    bindings.extend(names.into_iter().map(|(name, _, span)| (name, Type::Error, span)));
+                }
+                covered
             }
             PatternKind::Integer(_) | PatternKind::Range { .. } => {
                 self.literal_pattern(&success, &Type::Int, span, unknown);

@@ -3830,6 +3830,20 @@ void destrier_eprint(String *string) {
     fputc('\n', stderr);
 }
 
+// `write_output`: text or bytes as they are, sent on at once, for what reads
+// them at the other end.
+void destrier_output_bytes(String *bytes) {
+    if (current_group != NULL) {
+        size_t length = (size_t)bytes->length;
+        hold_text(current_group, "o", 1);
+        hold_text(current_group, (const char *)&length, sizeof length);
+        hold_text(current_group, bytes->bytes, length);
+        return;
+    }
+    fwrite(bytes->bytes, 1, (size_t)bytes->length, stdout);
+    fflush(stdout);
+}
+
 // ----- Logging -------------------------------------------------------------
 //
 // The `log` module's lines, and the server's line per request. A line goes
@@ -4402,6 +4416,39 @@ static void log_server_line(int level, const char *message, const LogField *extr
     }
 }
 
+int64_t destrier_int_clamp(int64_t word);
+
+// `read_input`: the next `count` bytes of the standard input, waiting for
+// them to come; fewer only at its end. What `read_line` left is read first.
+String *destrier_input_bytes(int64_t word) {
+    fflush(stdout);
+    int64_t count = destrier_int_clamp(word);
+    size_t wanted = count > 0 ? (size_t)count : 0;
+    // Grown as bytes come: the count may be a mistake of who writes it.
+    size_t capacity = wanted < 65536 ? wanted + 1 : 65536;
+    size_t length = 0;
+    char *buffer = allocate_bytes(capacity);
+    while (length < wanted) {
+        if (length == capacity) {
+            capacity *= 2;
+            buffer = realloc(buffer, capacity);
+            if (buffer == NULL) {
+                out_of_memory();
+            }
+        }
+        size_t room = capacity - length;
+        size_t part = fread(buffer + length, 1, room < wanted - length ? room : wanted - length,
+                            stdin);
+        if (part == 0) {
+            break;
+        }
+        length += part;
+    }
+    String *bytes = destrier_string_new(buffer, (int64_t)length);
+    free(buffer);
+    return bytes;
+}
+
 // A line without its line break, or NULL at the end of input.
 String *destrier_read_line(void) {
     fflush(stdout);
@@ -4712,15 +4759,59 @@ String *destrier_file_facts(String *path, String **error) {
     int64_t fraction = information.st_mtim.tv_nsec;
 #endif
     char text[96];
-    snprintf(text, sizeof text, "%lld %lld %c", folder ? 0LL : (long long)information.st_size,
+    // As `ls` shows them: `rwxr-xr-x`.
+    char permissions[10] = "---------";
+    for (int bit = 0; bit < 9; bit++) {
+        if (information.st_mode & (0400 >> bit)) {
+            permissions[bit] = "rwx"[bit % 3];
+        }
+    }
+    snprintf(text, sizeof text, "%lld %lld %c %s", folder ? 0LL : (long long)information.st_size,
              (long long)information.st_mtime * 1000000000LL + (long long)fraction,
-             folder ? 'd' : 'f');
+             folder ? 'd' : 'f', permissions);
     return string_from_c(text);
+}
+
+// `set_permissions`: NULL on success, or an error message. In an atomic
+// group the change is kept with the file's new contents, put in place when
+// the group ends; a folder's is made at once.
+String *destrier_file_mode(String *path, int64_t word) {
+    mode_t mode = (mode_t)(destrier_int_clamp(word) & 0777);
+    const char *changed = path->bytes;
+    struct stat information;
+    if (current_group != NULL) {
+        Staged *staged = staged_file(path->bytes);
+        if (staged == NULL && stat(path->bytes, &information) == 0 &&
+            !S_ISDIR(information.st_mode)) {
+            String *error = NULL;
+            String *contents = destrier_read_bytes(path, &error);
+            if (contents == NULL) {
+                return error;
+            }
+            error = destrier_write_file(path, contents);
+            destrier_release(contents);
+            if (error != NULL) {
+                return error;
+            }
+            staged = staged_file(path->bytes);
+        }
+        if (staged != NULL && staged->deleted) {
+            return string_from_c(strerror(ENOENT));
+        }
+        if (staged != NULL) {
+            changed = staged->temporary;
+        }
+    }
+#ifdef DESTRIER_WEB
+    (void)mode;
+    return string_from_c(stat(changed, &information) != 0 ? strerror(errno) : strerror(ENOSYS));
+#else
+    return chmod(changed, mode) == 0 ? NULL : string_from_c(strerror(errno));
+#endif
 }
 
 // At most `count` bytes of a file from byte `start` on, fewer at its end;
 // NULL with `*error` set when it cannot be read.
-int64_t destrier_int_clamp(int64_t word);
 
 String *destrier_file_part(String *path, int64_t start, int64_t count, String **error) {
     int64_t from = destrier_int_clamp(start);
@@ -17169,6 +17260,63 @@ List *destrier_arguments(const TypeInfo *info) {
         items[index] = string_from_c(program_arguments[index + 1]);
     }
     return list;
+}
+
+// What `system` tells of where the program runs: 0 the folder relative paths
+// start from, 1 the program's own file, 2 the system, 3 its processor. Empty
+// when the system does not say.
+String *destrier_system_fact(int64_t word) {
+    switch (destrier_int_clamp(word)) {
+#ifndef DESTRIER_WEB
+    case 0: {
+        char *folder = getcwd(NULL, 0);
+        if (folder == NULL) {
+            return string_from_c("");
+        }
+#ifdef DESTRIER_WINDOWS
+        for (char *at = folder; *at != '\0'; at++) {
+            if (*at == '\\') {
+                *at = '/';
+            }
+        }
+#endif
+        String *made = string_from_c(folder);
+        free(folder);
+        return made;
+    }
+    case 1: {
+        char own[4096];
+        program_path(own, sizeof own);
+        return string_from_c(own);
+    }
+#endif
+    case 2:
+#if defined(DESTRIER_WEB)
+        return string_from_c("browser");
+#elif defined(DESTRIER_WINDOWS)
+        return string_from_c("windows");
+#elif defined(DESTRIER_IOS)
+        return string_from_c("ios");
+#elif defined(__APPLE__)
+        return string_from_c("macos");
+#elif defined(__ANDROID__)
+        return string_from_c("android");
+#else
+        return string_from_c("linux");
+#endif
+    case 3:
+#if defined(__aarch64__) || defined(_M_ARM64)
+        return string_from_c("arm64");
+#elif defined(__x86_64__) || defined(_M_X64)
+        return string_from_c("x86_64");
+#elif defined(__wasm__)
+        return string_from_c("wasm");
+#else
+        return string_from_c("");
+#endif
+    default:
+        return string_from_c("");
+    }
 }
 
 // The value of an environment variable, or NULL when it is not set.

@@ -1113,6 +1113,12 @@ pub struct WithBinding {
 }
 
 impl Block {
+    /// Whether a method was declared without a body, for the compiler to
+    /// write it (see [`crate::equality`]).
+    pub fn is_absent(&self) -> bool {
+        self.statements.is_empty() && self.span.start == self.span.end
+    }
+
     /// Whether `self` appears anywhere inside, local functions included: a
     /// class function whose body uses `self` is a method.
     pub fn mentions_self(&self) -> bool {
@@ -1441,6 +1447,8 @@ pub enum PatternKind {
         /// The items after `..`, the last ones of the list.
         after: Vec<Pattern>,
     },
+    /// `"a" | "b"`: any of several patterns, which bind no names.
+    AnyOf(Vec<Pattern>),
 }
 
 /// `..` or `..name` in a list pattern.

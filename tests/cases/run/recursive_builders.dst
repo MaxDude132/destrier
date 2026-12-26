@@ -1,0 +1,71 @@
+// A recursive function that wraps its own argument, and a `fold` starting
+// from a variant: the compiler once made a copy for each depth, or refused.
+enum Tree {
+    Leaf { value: Int }
+    Node { inner: Tree }
+    Two { left: Tree, right: Tree }
+}
+
+class Box {
+    tree: Tree
+}
+
+fun build(count: Int, tree: Tree) -> Tree {
+    if count == 0 { tree } else { build(count - 1, Tree.Node(tree)) }
+}
+
+fun boxed(count: Int, box: Box) -> Box {
+    if count == 0 { box } else { boxed(count - 1, Box(Tree.Node(box.tree))) }
+}
+
+fun rest(count: Int, left: Tree) -> Tree {
+    if count == 0 { left } else { rest(count - 1, Tree.Two(left, Tree.Leaf(count))) }
+}
+
+fun depth(tree: Tree) -> Int {
+    match tree {
+        Tree.Leaf => 0
+        Tree.Node { inner } => 1 + depth(inner)
+        Tree.Two { left, .. } => 1 + depth(left)
+    }
+}
+
+fun step(tree: Tree, count: Int) -> Tree {
+    if count % 2 == 0 { Tree.Node(tree) } else { Tree.Two(tree, tree) }
+}
+
+fun wrap(box: Box, count: Int) -> Box { Box(step(box.tree, count)) }
+
+type Named = { name: String }
+
+class First {
+    name: String
+}
+
+class Second {
+    name: String
+    count: Int
+}
+
+fun other(named: Named, count: Int) -> Named {
+    if count % 2 == 0 { First(named.name + "a") } else { Second(named.name + "b", count) }
+}
+
+fun within(by: Tree) -> Int {
+    fun add(tree: Tree, count: Int) -> Tree {
+        if count > 1 { Tree.Node(tree) } else { by }
+    }
+    depth([1, 2, 3].fold(Tree.Leaf(0), add))
+}
+
+print(depth(build(20000, Tree.Leaf(1))))
+print(build(3, Tree.Leaf(1)) == Tree.Leaf(1))
+print(depth(boxed(200000, Box(Tree.Leaf(1))).tree))
+print(depth(rest(20000, Tree.Leaf(1))))
+
+start: Tree = Tree.Leaf(0)
+print(depth((1..=20).fold(start, step)))
+print(depth([1, 2, 3].fold(Tree.Leaf(0), step)))
+print(depth([1, 2, 3].fold(Box(Tree.Leaf(0)), wrap).tree))
+print([1, 2, 3].fold(First("x"), other).name)
+print(within(build(2, Tree.Leaf(5))))
