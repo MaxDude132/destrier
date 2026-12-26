@@ -31,10 +31,20 @@ use crate::syntax::*;
 use crate::types::{ClassId, Type};
 use crate::web::visit::{self, Visitor};
 
+/// Between the names of an object and of its field, in the name of what is
+/// read early.
+const READ_EARLY: &str = "#early#";
+
+/// Whether this pass wrote a statement: it is on no line of the program, so
+/// `dst coverage` does not count it.
+pub fn is_read_early(statement: &Statement) -> bool {
+    matches!(statement, Statement::Binding { name, .. } if name.name.contains(READ_EARLY))
+}
+
 /// Rewrites the bodies of a checked program.
 pub fn read_early(program: &mut Program, checked: &mut Checked) {
     // The debugger shows every binding whole, as the program has it.
-    if crate::probes::mode().is_some() {
+    if crate::probes::mode() == Some(crate::probes::Mode::Debug) {
         return;
     }
     let mut reader = Reader {
@@ -250,7 +260,7 @@ impl Reader<'_> {
 
 /// The name of a field read early. No program can write it.
 fn early_name(name: &str, field: &str) -> String {
-    format!("{name}#{field}")
+    format!("{name}{READ_EARLY}{field}")
 }
 
 /// Finds how a statement reads each name.

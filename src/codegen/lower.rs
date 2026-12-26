@@ -300,7 +300,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         statement: &Statement,
         used: bool,
     ) -> Result<Value<'ctx>> {
-        self.probe(super::parallel::statement_span(statement).start)?;
+        self.probe_statement(statement)?;
         match statement {
             Statement::Function(_) => {
                 unreachable!("local functions are lifted out before this phase")

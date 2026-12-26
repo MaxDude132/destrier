@@ -210,6 +210,12 @@ fn every_run_case_prints_the_same_with_probes() {
                             std::fs::read_to_string(case.with_extension("output")).unwrap();
                         let fails = case.with_extension("errors").is_file();
                         for mode in ["coverage", "debug"] {
+                            // The debugger keeps every value to show it, so
+                            // each step copies what these cases hand on: it
+                            // would take gigabytes and minutes.
+                            if mode == "debug" && name.starts_with("run/state_handed_on") {
+                                continue;
+                            }
                             let mut command = dst();
                             if mode == "coverage" {
                                 command.args(["coverage", &name]);

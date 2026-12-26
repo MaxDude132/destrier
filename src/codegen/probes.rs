@@ -17,6 +17,7 @@ use super::types::CType;
 use super::{Generator, Result, Returns};
 use crate::probes::{Lines, Mode};
 use crate::stable::{HashMap, HashSet};
+use crate::syntax::Statement;
 use inkwell::module::Linkage;
 use inkwell::values::{BasicValueEnum, FunctionValue, GlobalValue, PointerValue};
 use inkwell::{AtomicOrdering, AtomicRMWBinOp, IntPredicate};
@@ -84,6 +85,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         self.probes
             .as_ref()
             .is_some_and(|probes| probes.mode == Mode::Debug)
+    }
+
+    /// The probe of the line a statement starts on.
+    pub(super) fn probe_statement(&mut self, statement: &Statement) -> Result<()> {
+        if crate::early::is_read_early(statement) {
+            return Ok(());
+        }
+        self.probe(super::parallel::statement_span(statement).start)
     }
 
     /// The probe of the line `position` is on, when it is a line of code of

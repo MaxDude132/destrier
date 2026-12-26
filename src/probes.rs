@@ -173,6 +173,9 @@ fn block_positions(block: &Block, found: &mut Found) {
 }
 
 fn statement_positions(statement: &Statement, found: &mut Found) {
+    if crate::early::is_read_early(statement) {
+        return;
+    }
     match statement {
         Statement::Binding { value, span, .. } => {
             found.push(span.start);

@@ -552,7 +552,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     this.bind(name, value, ty.clone(), takes);
                 }
                 this.narrow_names(&narrowed)?;
-                this.probe(statement_span(statement).start)?;
+                this.probe_statement(statement)?;
                 let made = match statement {
                     _ if dead => None,
                     Statement::Binding { .. } => {

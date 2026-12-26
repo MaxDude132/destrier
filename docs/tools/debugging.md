@@ -44,7 +44,7 @@ What it can do:
 
 ### How it runs a program
 
-Destrier runs statements as soon as what they need is ready, many at once on the thread pool. Stepping through that would jump between lines in an order that changes from one run to the next, so **under the debugger a program runs in order, one statement after the other, as written**, on one thread. The spec guarantees that a program's output is the same either way (unless something fails, see [Effects and concurrency in depth](../language/effects.md)), so what you debug is what the program does, only slower.
+Destrier runs statements as soon as what they need is ready, many at once on the thread pool. Stepping through that would jump between lines in an order that changes from one run to the next, so **under the debugger a program runs in order, one statement after the other, as written**, on one thread. The spec guarantees that a program's output is the same either way (unless something fails, see [Effects and concurrency in depth](../language/effects.md)), so what you debug is what the program does, only slower. It also keeps every value until the end of its block, to show it, so a program that hands a large list from function to function copies it at each step there: debug it on a small input.
 
 Under the debugger, a binding also keeps its value until its block ends, instead of being freed right after its last use, so that it can be shown; and no function is inlined into another, so that each call has its frame.
 
