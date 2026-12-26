@@ -33,6 +33,9 @@ case "$abi" in
     *) only=arm64 ;;
 esac
 target/debug/dst bundle --target android --abi "$only" --id org.destrier.tap "$work/tap.dst"
+# A "System UI isn't responding" over the app, which a slow emulator shows,
+# would take the taps too.
+adb shell settings put global hide_error_dialogs 1
 # -g grants the app its permissions: the dialog that asks to allow
 # notifications (ask_push, as the app starts) would take a tap meant for
 # the app.
@@ -62,7 +65,9 @@ adb exec-out screencap -p > target/android-app.png
 adb logcat -d -s destrier:* > "$work/log.txt" || true
 cat "$work/log.txt"
 if ! grep -q "tapped 2" "$work/log.txt"; then
-    echo "the app did not get the taps; its log:"
+    echo "the app did not get the taps; the window in front, and the app's log:"
+    adb shell dumpsys window | grep -E "mCurrentFocus|mFocusedApp" || true
+    adb logcat -d | grep -E "ANR in|not responding" | tail -5 || true
     adb logcat -d | grep -iE "destrier|SDL|wgpu|DEBUG|AndroidRuntime" | tail -150
     exit 1
 fi
