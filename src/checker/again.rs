@@ -243,6 +243,7 @@ impl Checker {
         if new.is_empty() && extended.is_empty() {
             return false;
         }
+        self.awaited_keys = Some(Vec::new());
         let first = self.functions.len();
         for function in &new {
             let name = function.name.name.clone();
@@ -272,6 +273,7 @@ impl Checker {
             self.resolve_function(first + index, function, &types);
         }
         if extended.is_empty() {
+            self.require_awaited_keys();
             return false;
         }
         for (item, count) in extended {
@@ -295,6 +297,14 @@ impl Checker {
             }
         }
         self.types.forget_members();
+        self.require_awaited_keys();
+        let (equality, order) = &mut self.declared_requests;
+        for (requests, name) in [(equality, "equals"), (order, "compare")] {
+            requests.retain(|&id| {
+                let methods = &self.types.enums[id].methods;
+                !methods.iter().any(|method| method.name == name)
+            });
+        }
         true
     }
 
@@ -354,8 +364,8 @@ impl Checker {
             for (unit, body) in units.iter_mut().zip(&hashes.bodies) {
                 unit.body = *body;
             }
-            collect_requests(&units, checked);
         }
+        collect_requests(&units, &self.declared_requests, checked);
         self.units = units;
         self.hashes = hashes;
     }
@@ -469,7 +479,7 @@ fn declarations(program: &Program) -> impl Iterator<Item = &Item> {
 }
 
 /// The requests of every unit, in the order of the program.
-fn collect_requests(units: &[Unit], checked: &mut Checked) {
+fn collect_requests(units: &[Unit], declared: &(Vec<EnumId>, Vec<EnumId>), checked: &mut Checked) {
     macro_rules! collect {
         ($($field:ident),*) => {$(
             checked.$field = units
@@ -486,13 +496,15 @@ fn collect_requests(units: &[Unit], checked: &mut Checked) {
         asset_paths
     );
     checked.equality_requests.clear();
-    for id in units.iter().flat_map(|unit| &unit.equality_requests) {
+    let found = units.iter().flat_map(|unit| &unit.equality_requests);
+    for id in declared.0.iter().chain(found) {
         if !checked.equality_requests.contains(id) {
             checked.equality_requests.push(*id);
         }
     }
     checked.order_requests.clear();
-    for id in units.iter().flat_map(|unit| &unit.order_requests) {
+    let found = units.iter().flat_map(|unit| &unit.order_requests);
+    for id in declared.1.iter().chain(found) {
         if !checked.order_requests.contains(id) {
             checked.order_requests.push(*id);
         }

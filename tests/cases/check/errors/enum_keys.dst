@@ -1,0 +1,14 @@
+// An enum whose fields have no order is no key, even in a type written
+// before it.
+class Has {
+    items: Map<Level, Int>
+}
+
+enum Level {
+    Low
+    High { made: Other }
+}
+
+class Other {
+    x: Int
+}

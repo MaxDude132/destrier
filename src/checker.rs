@@ -607,6 +607,12 @@ pub(crate) struct Checker {
     json_requests: Vec<JsonRequest>,
     equality_requests: Vec<EnumId>,
     order_requests: Vec<EnumId>,
+    /// The two above, for the keys of the types in declarations rather than
+    /// in a body: the enums to give `equals` to, and `compare`.
+    declared_requests: (Vec<EnumId>, Vec<EnumId>),
+    /// While declarations are resolved, the types used as keys in them: what
+    /// their classes and enums hold is only known at the end.
+    awaited_keys: Option<Vec<(Type, Span, &'static str)>>,
     default_requests: Vec<DefaultRequest>,
     value_requests: Vec<ValueRequest>,
     block_parameters: HashMap<Span, String>,
@@ -1077,7 +1083,11 @@ impl Checker {
     }
 
     /// Map keys and set items must be ordered basic values.
-    fn require_key(&mut self, ty: &Type, span: Span, what: &str) {
+    fn require_key(&mut self, ty: &Type, span: Span, what: &'static str) {
+        if let Some(awaited) = &mut self.awaited_keys {
+            awaited.push((ty.clone(), span, what));
+            return;
+        }
         if !self.is_key_type(ty) {
             let help = if self.pair_parts(ty).is_some() || matches!(ty, Type::List(_)) {
                 "a pair or a list is a key when each of its parts can be one".to_string()
@@ -1103,6 +1113,16 @@ impl Checker {
                 .with_help(help),
             );
         }
+    }
+
+    /// Checks the keys met since `awaited_keys` was set.
+    fn require_awaited_keys(&mut self) {
+        for (ty, span, what) in self.awaited_keys.take().unwrap_or_default() {
+            self.require_key(&ty, span, what);
+        }
+        let (equality, order) = &mut self.declared_requests;
+        equality.append(&mut self.equality_requests);
+        order.append(&mut self.order_requests);
     }
 
     /// Map keys and set items: basic values, or a class ordered by its
@@ -1193,6 +1213,9 @@ impl Checker {
         if enums.contains(&enumeration) {
             return true;
         }
+        if self.enum_writes(enumeration, "compare", &Type::Int) {
+            return true;
+        }
         let info = &self.types.enums[enumeration];
         if !info.type_parameters.is_empty() || info.instance_of.is_some() {
             return false;
@@ -1249,6 +1272,7 @@ impl Checker {
     }
 
     fn resolve_declarations(&mut self, program: &Program) {
+        self.awaited_keys = Some(Vec::new());
         let declarations: Vec<&TypeDeclaration> = program
             .items
             .iter()
@@ -1296,6 +1320,7 @@ impl Checker {
         self.check_exposures(program);
         self.resolve_enum_methods(program);
         self.types.finish_enums();
+        self.require_awaited_keys();
     }
 
     /// Resolves the signature of the top-level function at `index`.
@@ -4106,12 +4131,26 @@ impl Checker {
             },
         );
     }
+    /// Whether an enum has its own method `name(other: E) -> result`. Its
+    /// variants do not list it: a value known to be one of them is compared
+    /// with it all the same.
+    fn enum_writes(&self, enumeration: EnumId, name: &str, result: &Type) -> bool {
+        self.types.enums[enumeration].methods.iter().any(|method| {
+            method.name == name
+                && method.return_type == *result
+                && matches!(&method.parameters[..], [(_, other)] if *other == Type::Enum(enumeration))
+        })
+    }
+
     /// Whether `==` can compare two values of an enum with no `equals`
     /// method: every field of every variant compares with `==`. Fills
     /// `enums` with it and the enums its fields compare the same way; the
     /// error is a help line naming a field that does not compare.
     fn enum_comparable(&self, enumeration: EnumId, enums: &mut Vec<EnumId>) -> Result<(), String> {
         if enums.contains(&enumeration) {
+            return Ok(());
+        }
+        if self.enum_writes(enumeration, "equals", &Type::Bool) {
             return Ok(());
         }
         let info = &self.types.enums[enumeration];
