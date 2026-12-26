@@ -43,7 +43,7 @@ dst --version
 Options go after `sh -s --`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --version 1.6.0
+curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --version 1.6.1
 curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --nightly
 curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --dir /usr/local/bin
 ```
