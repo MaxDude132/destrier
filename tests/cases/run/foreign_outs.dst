@@ -1,0 +1,26 @@
+// What C writes through pointers it is given, as fields of a struct, and
+// lists of pointers.
+foreign "./native/stock.c" {
+    struct Made { result: Int32, item: Pointer, problem: Int32 }
+    struct Divided { quotient: Int32, rest: Int32, exact: Float32, even: Bool }
+    fun make(price: Int64, out item: Pointer, out problem: Int32) -> Made = "item_make"
+    fun total(items: List<Pointer>, count: Size) -> Int64 = "item_total"
+    fun release(item: Pointer) = "item_free"
+    pure fun divide(out quotient: Int32, number: Int32, out rest: Int32, by: Int32, out exact: Float32, out even: Bool) -> Divided
+}
+
+fun item(price: Int) -> Pointer ! ForeignError {
+    make(price)!.item
+}
+
+items = [5, 10, 27].map(item).all_or_failure()!
+print(total(items, items.length())!)
+print(total([Pointer(0)] + items, 3)!)
+print(total([], 0)!)
+for item in items {
+    release(item)!
+}
+refused = make(-1)!
+print("{refused.result} {refused.item.address} {refused.problem}")
+found = divide(29, 4)!
+print("{found.quotient} {found.rest} {found.exact} {found.even}")

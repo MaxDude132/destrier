@@ -689,6 +689,12 @@ impl Parser {
         )?;
         let mut parameters = Vec::new();
         while !self.at(&TokenKind::RightParenthesis) {
+            // `out module: Pointer`, `out` being a word only there.
+            let out = matches!(self.peek_kind(), TokenKind::Identifier(word) if word == "out")
+                && matches!(self.nth_kind(1), TokenKind::Identifier(_));
+            if out {
+                self.advance();
+            }
             let parameter = self.identifier("a parameter name")?;
             if !self.eat(&TokenKind::Colon) {
                 return Err(Diagnostic::error(
@@ -701,7 +707,8 @@ impl Parser {
                     parameter.name
                 )));
             }
-            let ty = self.foreign_type()?;
+            let mut ty = self.foreign_type()?;
+            ty.out = out;
             parameters.push((parameter, ty));
             if !self.eat(&TokenKind::Comma) {
                 break;
@@ -3769,6 +3776,12 @@ fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
             for declared in &foreign.callbacks {
                 callbacks.insert(declared.name.name.clone(), declared.clone());
                 for (_, ty) in &declared.parameters {
+                    if ty.out {
+                        diagnostics.push(
+                            Diagnostic::error("a callback has no `out` parameters", ty.span)
+                                .with_label("take a `Pointer`"),
+                        );
+                    }
                     if !((ty.ty.is_scalar() || ty.ty == ForeignType::String)
                         && ty.handle.is_none()
                         && ty.element.is_none())
@@ -3822,7 +3835,10 @@ fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
                                 .with_help("give a `Pointer` and read it with other C functions"),
                         );
                     }
-                    let fits = matches!(element.ty, ForeignType::Float32 | ForeignType::Float)
+                    let fits = matches!(
+                        element.ty,
+                        ForeignType::Float32 | ForeignType::Float | ForeignType::Pointer
+                    )
                         || (element.ty.is_integer()
                             && element.handle.is_none()
                             && element.element.is_none());
@@ -3832,9 +3848,9 @@ fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
                                 format!("a list of `{}` can't go to C", element.written()),
                                 element.span,
                             )
-                            .with_label("not a number")
+                            .with_label("not a number or a Pointer")
                             .with_help(
-                                "a list's elements are numbers: `List<Int32>`, `List<Float>`...",
+                                "a list's elements are numbers or pointers: `List<Int32>`, `List<Float>`, `List<Pointer>`...",
                             ),
                         );
                     }
@@ -3894,6 +3910,81 @@ fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
                     );
                 }
             }
+            check_outs(function, diagnostics);
+        }
+    }
+}
+
+/// Checks that a function with `out` parameters gives a struct with a field
+/// for each, of its name and type, and one named `result` for what C returns.
+fn check_outs(function: &ForeignFunction, diagnostics: &mut Vec<Diagnostic>) {
+    let outs: Vec<&(Identifier, ForeignTypeExpression)> = function
+        .parameters
+        .iter()
+        .filter(|(_, ty)| ty.out)
+        .collect();
+    let Some((first, first_type)) = outs.first() else {
+        return;
+    };
+    let help = "declare what the call gives: `struct Opened { result: Int32, database: Pointer }`, \
+                `result` being what the C function returns, if anything, and the other fields \
+                its `out` parameters";
+    let Some(structure) = function
+        .result
+        .as_ref()
+        .and_then(|result| result.structure.as_ref())
+    else {
+        let span = function
+            .result
+            .as_ref()
+            .map_or(first.span, |result| result.span);
+        diagnostics.push(
+            Diagnostic::error(
+                format!(
+                    "`{}` has `out` parameters, so it gives a struct",
+                    function.name.name
+                ),
+                span,
+            )
+            .with_label(format!("a struct with a field `{}` goes here", first.name))
+            .with_help(help),
+        );
+        return;
+    };
+    for (name, ty) in &outs {
+        let field = structure
+            .fields
+            .iter()
+            .find(|(field, _)| field.name == name.name);
+        if field.is_none_or(|(_, field)| field.written() != ty.written()) {
+            diagnostics.push(
+                Diagnostic::error(
+                    format!(
+                        "`{}` has no field `{}: {}`",
+                        structure.name.name,
+                        name.name,
+                        ty.written()
+                    ),
+                    name.span,
+                )
+                .with_label("given nowhere")
+                .with_help(help),
+            );
+        }
+    }
+    for (field, _) in &structure.fields {
+        if field.name != "result" && !outs.iter().any(|(name, _)| name.name == field.name) {
+            diagnostics.push(
+                Diagnostic::error(
+                    format!(
+                        "nothing gives the field `{}` of `{}`",
+                        field.name, structure.name.name
+                    ),
+                    first_type.span,
+                )
+                .with_label(format!("no `out {}` here", field.name))
+                .with_help(help),
+            );
         }
     }
 }

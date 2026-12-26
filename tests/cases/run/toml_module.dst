@@ -1,0 +1,105 @@
+// The toml module: reading, and changes that leave the rest of the text as
+// it was.
+from json import parse as parse_json
+from toml import Document, Toml, TomlError, parse
+
+class Bundle {
+    name: String
+    version: String
+    sizes: List<Int>
+}
+
+text = "# The project.
+name = \"weather\"   # short
+
+[bundle]
+name = 'Weather'
+version = \"1.1.0\" # raised by hand
+sizes = [
+    16, # small
+    0x20,
+]
+
+# What it uses.
+[dependencies]
+  markdown = \{ git = \"https://example.com/markdown\", tag = \"v2\" }
+  \"my.lib\" = \"1\"
+paths.icons = \"icons\"
+
+[[target]]
+system = \"linux\"
+[target.options]
+strip = true
+
+[[target]]
+system = \"macos\"
+since = 2026-12-26 08:30:00
+"
+document = parse(text)!
+print(document.get(["bundle", "sizes"]) ?? Toml.Array([]))
+print(document.get(["dependencies", "my.lib"]) ?? Toml.Array([]))
+print(document.get(["dependencies", "markdown", "tag"]) ?? Toml.Array([]))
+print(document.get(["bundle", "missing"]) is none)
+targets = (document.get(["target"]) ?? Toml.Array([])).as_array() ?? []
+for target in targets {
+    print(target)
+}
+bundle = parse_json<Bundle>("{(document.get(["bundle"]) ?? Toml.Array([])).to_json()}")!
+print("{bundle.name} {bundle.version} {bundle.sizes}")
+
+print("--- set")
+changed = document.set(["bundle", "version"], Toml.Text("1.2.0"))!.set(
+    ["bundle", "icon"],
+    Toml.Text("icons/\"big\".png"),
+)!.set(["dependencies", "charts"], Toml.Table(["path" -> Toml.Text("../charts")]))!.set(
+    ["dependencies", "markdown", "tag"],
+    Toml.Text("v3"),
+)!.set(["dependencies", "markdown", "private"], Toml.Boolean(true))!.set(
+    ["dependencies", "paths", "fonts"],
+    Toml.Text("fonts"),
+)!.set(["edition"], Toml.Integer(2027))!.set(["update", "url"], Toml.Text("https://example.com"))!
+print(changed.text)
+
+print("--- remove")
+print(
+    changed
+        .remove(["target"])
+        .remove(["bundle"])
+        .remove(["dependencies", "markdown", "git"])
+        .remove(["dependencies", "paths"])
+        .remove(["nothing"])
+        .text,
+)
+
+print("--- new")
+fresh = Document().set(["title"], Toml.Text("Tab\there"))!.set(
+    ["owner", "name"],
+    Toml.Text("Ada"),
+)!.set(["owner", "ratio"], Toml.Number(0.5))!.set(["owner", "born"], Toml.Moment("1815-12-10"))!
+print(fresh.text)
+
+print("--- failures")
+fun shown(document: Document ! TomlError) -> String {
+    match document {
+        Failure(error) => "{error}"
+        read => read.text
+    }
+}
+print(shown(document.set(["name", "first"], Toml.Integer(1))))
+print(shown(document.set(["bundle"], Toml.Integer(1))))
+print(shown(document.set(["target", "system"], Toml.Integer(1))))
+print(shown(document.set(["when"], Toml.Moment("tomorrow"))))
+for wrong in [
+    "a = 1\na = 2",
+    "a = hello",
+    "a = \"open",
+    "[a]\n[a]",
+    "a.b = 1\n[a]",
+    "a = 1 b = 2",
+    "a = 2026-02-30",
+    "a = 0123",
+    "a = \"\\q\"",
+    "é = 1",
+] {
+    print(shown(parse(wrong)))
+}

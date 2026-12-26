@@ -961,16 +961,12 @@ impl Formatter<'_> {
             entries.push((declared.span, line));
         }
         for function in &foreign.functions {
-            let parameters: Vec<String> = function
-                .parameters
-                .iter()
-                .map(|(name, ty)| format!("{}: {}", name.name, ty.written()))
-                .collect();
+            let parameters = foreign_parameters_text(&function.parameters);
             let mut line = format!(
                 "{}fun {}({})",
                 if function.pure { "pure " } else { "" },
                 function.name.name,
-                parameters.join(", ")
+                parameters
             );
             if let Some(result) = &function.result {
                 line.push_str(&format!(" -> {}", result.written()));

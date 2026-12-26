@@ -290,7 +290,22 @@ pub struct ForeignTypeExpression {
     /// declaration, once the parser has found it.
     pub structure: Option<Arc<ForeignStruct>>,
     pub callback: Option<Arc<ForeignCallback>>,
+    /// `out module: Pointer`: the C function takes a pointer to a value of
+    /// this type and writes it; the call gives it in a field of its result.
+    pub out: bool,
     pub span: Span,
+}
+
+/// The parameters `(name: CType, out other: CType)`, as written.
+pub fn foreign_parameters_text(parameters: &[(Identifier, ForeignTypeExpression)]) -> String {
+    let parameters: Vec<String> = parameters
+        .iter()
+        .map(|(name, ty)| {
+            let out = if ty.out { "out " } else { "" };
+            format!("{out}{}: {}", name.name, ty.written())
+        })
+        .collect();
+    parameters.join(", ")
 }
 
 impl ForeignTypeExpression {
@@ -317,6 +332,7 @@ impl ForeignTypeExpression {
             element: None,
             structure: None,
             callback: None,
+            out: false,
             span,
         }
     }
@@ -454,6 +470,10 @@ pub struct ForeignCall {
     /// The C types of the parameters, in order; the arguments are the
     /// function's parameters, of the matching Destrier types.
     pub parameters: Vec<ForeignTypeExpression>,
+    /// The `out` parameters, which take no argument: where each comes among
+    /// all of C's parameters, in order, and the field of the result struct
+    /// it is given in. With them, what C returns is the field `result`.
+    pub outs: Vec<(usize, usize)>,
     pub result: Option<ForeignTypeExpression>,
     pub arguments: Vec<Expression>,
     /// The `close()` method of a handle: gives the pointer to its release

@@ -5284,12 +5284,14 @@ typedef struct List {
 } List;
 
 // A C array copied from a list of numbers (`List<Int32>` in a declaration):
-// of C integers of type `kind`, or of `float` (9) or `double` (10), in
+// of C integers of type `kind`, of `float` (9) or `double` (10), or of the
+// addresses of `Pointer` objects (11), in
 // memory the caller frees after the call. A number the type cannot hold
 // fails the call.
 bool destrier_foreign_array(List *list, int64_t kind, void **out, String **failure) {
     int64_t length = list != NULL ? list->length : 0;
-    static const size_t sizes[] = {1, 2, 4, 8, 1, 2, 4, 8, sizeof(size_t), sizeof(float), 8};
+    static const size_t sizes[] = {1, 2, 4, 8, 1, 2, 4, 8, sizeof(size_t), sizeof(float), 8,
+                                   sizeof(void *)};
     size_t size = sizes[kind];
     char *array = malloc(length > 0 ? (size_t)length * size : 1);
     if (array == NULL) {
@@ -5299,7 +5301,7 @@ bool destrier_foreign_array(List *list, int64_t kind, void **out, String **failu
     for (int64_t index = 0; index < length; index++) {
         char *element = list->data + index * 8;
         char *slot = array + index * (int64_t)size;
-        if (kind >= 9) {
+        if (kind == 9 || kind == 10) {
             double value;
             memcpy(&value, element, 8);
             if (kind == 9) {
@@ -5312,8 +5314,12 @@ bool destrier_foreign_array(List *list, int64_t kind, void **out, String **failu
         }
         int64_t word;
         memcpy(&word, element, 8);
+        if (kind == 11) {
+            // The `address` of the `Pointer`, its only field.
+            memcpy(&word, *(char **)element + sizeof(Object), 8);
+        }
         uint64_t bits;
-        if (!destrier_foreign_integer(word, kind, &bits, failure)) {
+        if (!destrier_foreign_integer(word, kind == 11 ? 7 : kind, &bits, failure)) {
             free(array);
             return false;
         }

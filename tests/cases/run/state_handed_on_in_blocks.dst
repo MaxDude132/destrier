@@ -1,0 +1,77 @@
+// A state handed on by statements that may run at the same time as others:
+// it still has one holder, and lists in it are added to in place.
+class State {
+    items: List<Int> = []
+    names: Map<String, Int> = Map()
+    count: Int = 0
+}
+
+class Bad {
+    why: String
+
+    fun to_string() -> String {
+        self.why
+    }
+}
+
+fun check(value: Int) -> Int ! Bad {
+    if value < 0 {
+        fail Bad("below zero")
+    }
+    value + 1
+}
+
+fun add(state: State, value: Int) -> State {
+    State(state.items.append(value), state.names.with("n{value % 10}", value), state.count + 1)
+}
+
+// The state leaves the function in the middle, or at the end.
+fun one(state: State, value: Int) -> State ! Bad {
+    found = check(value)!
+    if found % 2 == 0 {
+        other = check(found)!
+        return add(state, other)
+    }
+    last = check(state.count)!
+    limit = check(state.items.length())!
+    if limit > 1000000 {
+        fail Bad("too many")
+    }
+    add(state, found + last % 7)
+}
+
+// Two statements with work of their own, and two that make states.
+fun two(state: State, value: Int) -> State ! Bad {
+    first = check(value)!
+    second = check(value + 1)!
+    middle = add(state, first)
+    made = one(middle, second)!
+    size = middle.count
+    end = add(made, size)
+    end
+}
+
+fun all(state: State, left: Int) -> State ! Bad {
+    if left == 0 {
+        return state
+    }
+    next = one(state, left)!
+    all(two(next, left)!, left - 1)
+}
+
+done = all(State(), 60000)!
+print("{done.count} {done.items.length()} {done.items.take(8)} {done.names}")
+
+// What is held elsewhere stays as it was, also when a call fails.
+kept = all(State(), 3)!
+more = two(kept, 5)!
+print("{kept.items} {more.items}")
+fun failed(state: State, value: Int) -> String {
+    match two(state, value) {
+        Failure(error) => "{error} {state.count}"
+        made => "{made.items} {state.items}"
+    }
+}
+print(failed(kept, -9))
+print(failed(kept, -1))
+print(failed(kept, 1))
