@@ -731,7 +731,7 @@ pub fn manifest_text(request: &Request) -> String {
             android:label="{name}"
             android:launchMode="singleInstance"
             android:windowSoftInputMode="adjustResize"{orientation}
-            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation">
+            android:configChanges="layoutDirection|locale|grammaticalGender|fontScale|fontWeightAdjustment|orientation|uiMode|screenLayout|screenSize|smallestScreenSize|keyboard|keyboardHidden|navigation|assetsPaths">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -1859,6 +1859,8 @@ mod tests {
         let manifest = manifest_text(&request);
         assert!(manifest.contains("android:targetSdkVersion=\"36\""));
         assert!(manifest.contains("android:screenOrientation=\"portrait\""));
+        // New colors from the wallpaper do not close the app.
+        assert!(manifest.contains("|assetsPaths\""));
         assert!(manifest.contains("org.destrier.app.DestrierActivity"));
         assert!(manifest.contains("android.permission.POST_NOTIFICATIONS"));
         assert!(manifest.contains("android:authorities=\"org.destrier.book.files\""));

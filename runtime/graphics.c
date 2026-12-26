@@ -7788,6 +7788,7 @@ static struct {
     // The part of the window the system leaves free (a phone's notch, its
     // bars): x, y, width, height.
     bool (*GetWindowSafeArea)(SDLWindow *window, int *rect);
+    float (*GetWindowDisplayScale)(SDLWindow *window);
     bool (*AddEventWatch)(bool (*watch)(void *data, SDLEvent *event), void *data);
     bool (*PushEvent)(SDLEvent *event);
     // On Android: the activity, and the thread's JNI environment.
@@ -7819,6 +7820,63 @@ static const bool graphics_phone = false;
 
 // The window, once open (for the input methods' area).
 static SDLWindow *graphics_window = NULL;
+
+// SDL's units for each logical pixel. On Android SDL measures a window, and
+// places the pointer in it, in the screen's own pixels: the screen's density
+// (2.625 for 420 dots per inch) makes them logical ones. Elsewhere SDL's
+// units are the logical pixels.
+static double graphics_window_scale(SDLWindow *window) {
+#ifdef __ANDROID__
+    if (window != NULL && sdl.GetWindowDisplayScale != NULL) {
+        double scale = sdl.GetWindowDisplayScale(window);
+        return scale > 0.0 ? scale : 1.0;
+    }
+#else
+    (void)window;
+#endif
+    return 1.0;
+}
+
+// The window's size in logical pixels.
+static void graphics_window_size(SDLWindow *window, int *width, int *height) {
+    sdl.GetWindowSize(window, width, height);
+    double scale = graphics_window_scale(window);
+    *width = (int)lround(*width / scale);
+    *height = (int)lround(*height / scale);
+}
+
+// Puts an event's place in the window in logical pixels. (A finger's is a
+// share of the window.)
+static void graphics_scale_event(SDLWindow *window, SDLEvent *event) {
+    float scale = (float)graphics_window_scale(window);
+    if (scale == 1.0f) {
+        return;
+    }
+    switch (event->type) {
+    case SDL_EVENT_MOUSE_MOTION_TYPE:
+        event->motion.x /= scale;
+        event->motion.y /= scale;
+        event->motion.moved_x /= scale;
+        event->motion.moved_y /= scale;
+        break;
+    case SDL_EVENT_MOUSE_BUTTON_DOWN_TYPE:
+    case SDL_EVENT_MOUSE_BUTTON_UP_TYPE:
+        event->button.x /= scale;
+        event->button.y /= scale;
+        break;
+    case SDL_EVENT_MOUSE_WHEEL_TYPE:
+        event->wheel.mouse_x /= scale;
+        event->wheel.mouse_y /= scale;
+        break;
+    case SDL_EVENT_DROP_POSITION_TYPE:
+    case SDL_EVENT_DROP_COMPLETE_TYPE:
+        event->drop.x /= scale;
+        event->drop.y /= scale;
+        break;
+    default:
+        break;
+    }
+}
 
 #define GRAPHICS_WGPU_FUNCTIONS(X)            \
     X(CreateInstance)                         \
@@ -7969,6 +8027,7 @@ static void graphics_load_sdl(void) {
     *(void **)&sdl.SetWindowRelativeMouseMode =
         dlsym(library, "SDL_SetWindowRelativeMouseMode");
     *(void **)&sdl.GetWindowSafeArea = dlsym(library, "SDL_GetWindowSafeArea");
+    *(void **)&sdl.GetWindowDisplayScale = dlsym(library, "SDL_GetWindowDisplayScale");
     *(void **)&sdl.AddEventWatch = dlsym(library, "SDL_AddEventWatch");
     *(void **)&sdl.DelayNS = dlsym(library, "SDL_DelayNS");
     *(void **)&sdl.PushEvent = dlsym(library, "SDL_PushEvent");
@@ -10926,6 +10985,11 @@ static void graphics_safe_text(SDLWindow *window, int width, int height, char *o
         rect[1] = 0;
         rect[2] = width;
         rect[3] = height;
+    } else {
+        double scale = graphics_window_scale(window);
+        for (int index = 0; index < 4; index++) {
+            rect[index] = (int)lround(rect[index] / scale);
+        }
     }
     int top = rect[1], left = rect[0];
     int right = width - rect[0] - rect[2], bottom = height - rect[1] - rect[3];
@@ -12412,7 +12476,7 @@ static const char *graphics_share(const char *title, size_t title_length, const 
         if (popover != NULL) {
             id view = GRAPHICS_SEND(id (*)(id, SEL))(presenter, sel_registerName("view"));
             int width = 0, height = 0;
-            sdl.GetWindowSize(graphics_window, &width, &height);
+            graphics_window_size(graphics_window, &width, &height);
             GRAPHICS_SEND(void (*)(id, SEL, id))(popover, sel_registerName("setSourceView:"), view);
             CGRect middle = {{width / 2.0, height / 2.0}, {1, 1}};
             GRAPHICS_SEND(void (*)(id, SEL, CGRect))(popover, sel_registerName("setSourceRect:"),
@@ -14207,8 +14271,10 @@ static void graphics_serve(void) {
                 }
                 if (area[2] > 0 && area[3] > 0 &&
                     graphics_window != NULL && sdl.SetTextInputArea != NULL) {
-                    int rect[4] = {(int)area[0], (int)area[1], (int)area[2], (int)area[3]};
-                    sdl.SetTextInputArea(graphics_window, rect, (int)area[4]);
+                    double scale = graphics_window_scale(graphics_window);
+                    int rect[4] = {(int)(area[0] * scale), (int)(area[1] * scale),
+                                   (int)(area[2] * scale), (int)(area[3] * scale)};
+                    sdl.SetTextInputArea(graphics_window, rect, (int)(area[4] * scale));
                 }
             } else if (strcmp(kind, "open_files") == 0 || strcmp(kind, "save_file") == 0) {
                 graphics_dialog(number, strcmp(kind, "save_file") == 0, key, (size_t)key_length,
@@ -14477,7 +14543,7 @@ static void graphics_other_sized(GraphicsOther *other) {
     if (other->window != NULL) {
         int pixel_width = 0, pixel_height = 0, width = 0, height = 0;
         sdl.GetWindowSizeInPixels(other->window, &pixel_width, &pixel_height);
-        sdl.GetWindowSize(other->window, &width, &height);
+        graphics_window_size(other->window, &width, &height);
         other->pixel_width = (uint32_t)(pixel_width > 0 ? pixel_width : 0);
         other->pixel_height = (uint32_t)(pixel_height > 0 ? pixel_height : 0);
         other->width = width;
@@ -14909,7 +14975,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
     graphics_start_pipelines();
     int pixel_width = 0, pixel_height = 0, width = 0, height = 0;
     sdl.GetWindowSizeInPixels(window, &pixel_width, &pixel_height);
-    sdl.GetWindowSize(window, &width, &height);
+    graphics_window_size(window, &width, &height);
     gpu.width = (uint32_t)pixel_width;
     gpu.height = (uint32_t)pixel_height;
     graphics_window_width = width;
@@ -14963,6 +15029,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                                     : sdl.WaitEventTimeout(&happened, timer))
                        : sdl.PollEvent(&happened)) {
             waiting = false;
+            graphics_scale_event(window, &happened);
             char key[64];
             event[0] = '\0';
             // Another window's events (`App.windows`).
@@ -15072,7 +15139,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED_TYPE:
             case SDL_EVENT_WINDOW_SAFE_AREA_CHANGED_TYPE:
                 sdl.GetWindowSizeInPixels(window, &pixel_width, &pixel_height);
-                sdl.GetWindowSize(window, &width, &height);
+                graphics_window_size(window, &width, &height);
                 if ((uint32_t)pixel_width != gpu.width || (uint32_t)pixel_height != gpu.height ||
                     happened.type == SDL_EVENT_WINDOW_SAFE_AREA_CHANGED_TYPE) {
                     bool sized =

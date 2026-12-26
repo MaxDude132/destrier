@@ -41,6 +41,8 @@ On the phone, the app fills the screen. Taps are clicks, a finger dragged in a s
 
 The window draws with Vulkan where the phone has it, else OpenGL ES.
 
+Sizes are in logical pixels, which are Android's dp: a phone 1080 pixels wide with a density of 420 is 411 wide for the app, as it is for a page in its browser. A phone that takes new colors from its wallpaper leaves the app open.
+
 ### The screen's safe area
 
 From Android 15 the app draws edge to edge, under the status bar and the navigation bar (or gesture bar); a notch or camera hole covers part of the screen too, as on iPhones. `Size.safe` (given to `on_resize`, and again when it changes, such as when the phone turns) says how far in from each side the system draws over the app, so that a `graphics` app keeps its buttons and text inside while its background fills the screen. A [`ui`](../library/ui.md) app's widgets stay inside the safe area on their own.

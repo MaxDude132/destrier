@@ -265,6 +265,9 @@ jobs:
           api-level: 34
           arch: x86_64
           target: google_apis
+          # A phone's sharp screen: the default one has a density of 1, where
+          # an app laid out in the screen's own pixels looks right.
+          profile: pixel_6
           disable-animations: true
           emulator-options: -no-window -gpu swiftshader_indirect -no-snapshot -noaudio -no-boot-anim
           script: scripts/android-emulator-tests.sh
