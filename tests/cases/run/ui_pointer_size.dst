@@ -1,0 +1,52 @@
+// A pointer's event tells the size of the drawing it is in (issue #498).
+from graphics import Point, Pointer, PointerChange, Scene, Size, circle, scene
+from ui import App, Step, Style, Ui, column, drawing, fitted_drawing
+
+enum Msg {
+    Pen { pointer: Pointer }
+}
+
+fun dot(size: Size) -> Scene<Msg> {
+    scene {
+        circle(size.width / 2.0, size.height / 2.0, 5.0)
+    }
+}
+
+fun half(width: Float) -> Float {
+    width / 2.0
+}
+
+fun view(told: List<String>) -> Ui<Msg> {
+    column(padding = 20) {
+        fitted_drawing(dot, height = half, on_pointer = Msg.Pen, id = "high")
+        fitted_drawing(
+            dot,
+            style = Style(height = 60, padding = 5),
+            on_pointer = Msg.Pen,
+            id = "styled",
+        )
+        drawing(dot(Size(80.0, 40.0)), width = 80.0, height = 40.0, on_pointer = Msg.Pen)
+    }
+}
+
+// A point of a canvas 400 wide, whatever the drawing's own width.
+fun update(told: List<String>, message: Msg) -> Step<List<String>, Msg> {
+    match message {
+        Msg.Pen { pointer } => {
+            across = pointer.at.x / pointer.size.width * 400.0
+            line = "{across.round()} of 400, in {pointer.size.width} by {pointer.size.height}"
+            Step(told.append(line))
+        }
+    }
+}
+
+none_told: List<String> = []
+app = App(none_told, view, update)
+for width in [240.0, 440.0] {
+    window = app.test().window(width, 600.0)
+    high = window.pointer(Pointer(1, Point(width / 2.0, 30.0)))
+    below = 20.0 + (width - 40.0) / 2.0
+    styled = high.pointer(Pointer(1, Point(width / 2.0, below + 30.0)))
+    fixed = styled.pointer(Pointer(1, Point(40.0, below + 60.0 + 20.0)))
+    print(fixed.state().join("\n"))
+}

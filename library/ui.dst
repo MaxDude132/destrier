@@ -380,6 +380,8 @@ class Look<M> {
     clicked: List<Tap<M>> = []
     // What an input is called in what its `form` sends.
     name: String = ""
+    // For a grid: the arrow keys move the focus among its widgets.
+    arrows: Bool = false
 }
 
 // A message a click sends.
@@ -612,6 +614,19 @@ class Style {
     // as with `fill_width`. What places it (`width`, `margin`, `grow`,
     // `order`, `hidden`, `sticky`) is not read from them.
     under: List<Pair<Int, Style>>? = none
+    // Styles laid over this one in windows lower than so many pixels, as
+    // `short` is under the theme's one height: `under_height = [700 ->
+    // Style(zoom = 0.9), 630 -> Style(zoom = 0.86)]`. The lowest one that
+    // fits wins, and they win over `short`. In a style's `narrow` or `wide`
+    // part, they are for low windows that are narrow or wide too, and win
+    // over the style's own.
+    under_height: List<Pair<Int, Style>>? = none
+    // Styles laid over this one when the nearest widget around it that has
+    // `under` is narrower than so many pixels: in a grid with `under = [440
+    // -> Style(columns = 4)]`, a text with `under_around = [440 ->
+    // Style(size = 10)]` changes with the grid, not with its cell. What they
+    // may set is as for `under`, whose styles win over them.
+    under_around: List<Pair<Int, Style>>? = none
 
     // This style with `other` laid over it: what `other` sets wins.
     fun merge(other: Style) -> Style {
@@ -685,6 +700,8 @@ class Style {
             other.contain_scroll ?? self.contain_scroll,
             other.frame ?? self.frame,
             other.under ?? self.under,
+            other.under_height ?? self.under_height,
+            other.under_around ?? self.under_around,
         )
     }
 }
@@ -758,7 +775,9 @@ private fun is_plain(style: Style) -> Bool {
         is_none(style.scroll_color) &&
         is_none(style.contain_scroll) &&
         is_none(style.frame) &&
-        is_none(style.under)
+        is_none(style.under) &&
+        is_none(style.under_height) &&
+        is_none(style.under_around)
 }
 
 private fun merged(under: Style?, over: Style?) -> Style? {
@@ -2602,6 +2621,11 @@ private fun marked(text: String, look: Span) -> List<Span> {
 // Widgets in `columns` equal columns (its style's, or 2), row after row; or, given
 // `min_column`, across the whole width in as many columns at least that
 // wide as fit.
+//
+// With `arrow_keys`, a board of buttons is moved through as one: while one of
+// its widgets has the focus, an arrow gives it to the nearest in that
+// direction that is enabled, Home and End to the first and the last. A widget
+// that uses the arrows itself (a field, a slider) keeps them.
 fun grid<M>(
     columns: Int? = none,
     min_column: Int? = none,
@@ -2613,6 +2637,7 @@ fun grid<M>(
     id: String = "",
     hidden: Bool = false,
     label: String = "",
+    arrow_keys: Bool = false,
     items: List<Ui<M>> = [],
 ) -> Ui<M> {
     given = Style(
@@ -2623,7 +2648,8 @@ fun grid<M>(
         columns = (columns ?? style.columns ?? 2).maximum(1),
         min_column = min_column,
     )
-    Ui.Layout(Kind.Grid, Role.Plain, Look(style.merge(given), id, "", hidden, label, []), items)
+    look: Look<M> = Look(style.merge(given), id, "", hidden, label, [], arrows = arrow_keys)
+    Ui.Layout(Kind.Grid, Role.Plain, look, items)
 }
 
 // A table: a header cell for each of `headers`, then `rows`, each a list
@@ -3969,6 +3995,7 @@ private fun look_text<M>(look: Look<M>) -> String {
         if look.id != "" { "#{look.id}" },
         if look.hidden { "hidden" },
         if !look.clicked.is_empty() { "clickable" },
+        if look.arrows { "arrow keys" },
     ]
     if parts.is_empty() { "" } else { " [{parts.join(", ")}]" }
 }
@@ -4652,51 +4679,54 @@ private fun shortcut_told<M>(item: MenuEntry?) -> List<Attribute<M>> {
 // on the web it goes to the element around the menu's button.
 private fun menu_place(style: Style) -> Style {
     fun place(of: Style) -> Style {
-        Style(
-            margin = of.margin,
-            grow = of.grow,
-            fill_width = of.fill_width,
-            fill_height = of.fill_height,
-            order = of.order,
-            hidden = of.hidden,
-            sticky = of.sticky,
-        )
+        its_place(of, false)
+    }
+    in_parts(style, place)
+}
+
+// What a style says of a widget's place among its neighbours, and with
+// `sized` of its width.
+private fun its_place(of: Style, sized: Bool) -> Style {
+    Style(
+        margin = of.margin,
+        grow = of.grow,
+        fill_width = of.fill_width,
+        fill_height = of.fill_height,
+        order = of.order,
+        hidden = of.hidden,
+        sticky = of.sticky,
+        width = if sized { of.width } else { none },
+        min_width = if sized { of.min_width } else { none },
+        max_width = if sized { of.max_width } else { none },
+    )
+}
+
+// `change` made to a style and to its parts for the window's size.
+private fun in_parts(style: Style, change: (Style) -> Style) -> Style {
+    fun low(each: Pair<Int, Style>) -> Pair<Int, Style> {
+        each.first -> change(each.second)
+    }
+    fun lows(of: Style) -> List<Pair<Int, Style>>? {
+        limits = of.under_height
+        limits? { limits.map(low) } else { none }
+    }
+    fun changed(of: Style, narrow: Style?, wide: Style?, short: Style?) -> Style {
+        change(of).with(narrow = narrow, wide = wide, short = short, under_height = lows(of))
     }
     fun part(of: Style?) -> Style? {
-        of? { place(of) } else { none }
+        of? { changed(of, none, none, none) } else { none }
     }
-    place(style).with(
-        narrow = part(style.narrow),
-        wide = part(style.wide),
-        short = part(style.short),
-    )
+    changed(style, part(style.narrow), part(style.wide), part(style.short))
 }
 
 // The style of the element around a widget with styles for its own width
 // (`under`), and that of the widget in it, which fills it: what places the
 // widget among its neighbours goes to the first, all else to the second.
 private fun place_around(style: Style) -> Style {
-    fun sized(place: Style?, of: Style?) -> Style? {
-        place? {
-            of? {
-                place.with(width = of.width, min_width = of.min_width, max_width = of.max_width)
-            } else {
-                place
-            }
-        } else {
-            none
-        }
+    fun sized(of: Style) -> Style {
+        its_place(of, true)
     }
-    place = menu_place(style)
-    place.with(
-        width = style.width,
-        min_width = style.min_width,
-        max_width = style.max_width,
-        fill_width = none,
-        narrow = sized(place.narrow, style.narrow),
-        wide = sized(place.wide, style.wide),
-        short = sized(place.short, style.short),
-    )
+    in_parts(style, sized).with(fill_width = none)
 }
 
 private fun inside_place(style: Style) -> Style {
@@ -4714,14 +4744,7 @@ private fun inside_place(style: Style) -> Style {
             max_width = none,
         )
     }
-    fun part(of: Style?) -> Style? {
-        of? { rest(of) } else { none }
-    }
-    rest(style).with(
-        narrow = part(style.narrow),
-        wide = part(style.wide),
-        short = part(style.short),
-    )
+    in_parts(style, rest)
 }
 
 // Whether a grid is given a height, at some size of the window, for its
@@ -4730,13 +4753,17 @@ private fun is_tall(style: Style) -> Bool {
     fun given(part: Style?) -> Bool {
         part? { is_tall(part) } else { false }
     }
+    fun tall_part(each: Pair<Int, Style>) -> Bool {
+        is_tall(each.second)
+    }
     is_set(style.height) ||
         is_set(style.window_height) ||
         is_set(style.grow) ||
         style.fill_height == true ||
         given(style.narrow) ||
         given(style.wide) ||
-        given(style.short)
+        given(style.short) ||
+        (style.under_height ?? []).any(tall_part)
 }
 
 // The shares of a grid's height its rows take, each the largest `grow` of
@@ -4766,11 +4793,11 @@ private fun grid_rows_css<M>(style: Style, items: List<Ui<M>>, theme: Theme) -> 
     if !is_tall(style) {
         return []
     }
-    fun rows_at(narrow: Bool, wide: Bool, short: Bool) -> String {
-        own = at_size(style, narrow, wide, short)
+    fun rows_at(narrow: Bool, wide: Bool, height: Int) -> String {
+        own = at_size(style, narrow, wide, height, theme.short)
         fun shown(found: List<Pair<Int, Int>>, item: Ui<M>) -> List<Pair<Int, Int>> {
             look = look_of(item)
-            at = at_size(look.style, narrow, wide, short)
+            at = at_size(look.style, narrow, wide, height, theme.short)
             if look.hidden || at.hidden ?? false || floats(item) {
                 found
             } else {
@@ -4797,31 +4824,85 @@ private fun grid_rows_css<M>(style: Style, items: List<Ui<M>>, theme: Theme) -> 
             "grid-template-rows:{shares.map(track).join(" ")};"
         }
     }
-    plain = rows_at(false, false, false)
-    narrow = rows_at(true, false, false)
-    wide = rows_at(false, true, false)
-    short = rows_at(false, false, true)
-    // What shows at a size no rule is written for yet.
-    fun kept(rows: String) -> String {
-        if short == plain { rows } else { short }
+    fun limits_of(item: Ui<M>) -> List<Int> {
+        height_limits(look_of(item).style)
     }
-    on_narrow = "@media (max-width: {theme.narrow - 1}px)"
-    on_wide = "@media (min-width: {theme.wide}px)"
-    on_short = "(max-height: {theme.short - 1}px)"
+    fun tallest_first(limit: Int) -> Int {
+        -limit
+    }
+    // The heights of the window the rows may change under, the tallest
+    // first.
+    limits = ([theme.short] + height_limits(style) + items.flat_map(limits_of))
+        .to_set()
+        .to_list()
+        .sorted_by(tallest_first)
+    tall = limits.first() ?? theme.short
     // Growing widgets fill their row, unless the grid's `align` says else.
     fun rule(size: String, rows: String, already: String) -> String? {
         written = if rows == "" { "grid-template-rows:none;" } else { "align-items:stretch;{rows}" }
         if rows == already { none } else { "{size}\{&\{{written}}}" }
     }
+    // The rules of one width for each height, `rows` being the rows there
+    // and `before` what shows there without these rules: once one of them
+    // is written, it is what shows in lower windows too.
+    fun for_heights(size: String, rows: List<String>, before: List<String>) -> List<String> {
+        fun add(written: List<String>, index: Int) -> List<String> {
+            here = rows.get(index) ?? ""
+            above = if written.is_empty() { before.get(index) } else { rows.get(index - 1) }
+            limit = limits.get(index) ?? 0
+            new = rule("@media {size}(max-height: {limit - 1}px)", here, above ?? "")
+            new? { written.append(new) } else { written }
+        }
+        none_yet: List<String> = []
+        (0..rows.length()).fold(none_yet, add)
+    }
+    fun rows_under(narrow: Bool, wide: Bool) -> List<String> {
+        fun at(limit: Int) -> String {
+            rows_at(narrow, wide, limit - 1)
+        }
+        limits.map(at)
+    }
+    plain = rows_at(false, false, tall)
+    narrow = rows_at(true, false, tall)
+    wide = rows_at(false, true, tall)
+    low = rows_under(false, false)
+    fun is_new(rows: String) -> Bool {
+        rows != plain
+    }
+    // What shows at each height of a narrow or wide window before the rules
+    // for both: its own rows, or those of the rules for any width.
+    fun shown_in(rows: String) -> List<String> {
+        fun at(each: Pair<Int, String>) -> String {
+            if low.take(each.first + 1).any(is_new) { each.second } else { rows }
+        }
+        low.with_index().map(at)
+    }
+    fun everywhere(rows: String) -> String {
+        plain
+    }
+    on_narrow = "(max-width: {theme.narrow - 1}px)"
+    on_wide = "(min-width: {theme.wide}px)"
     first: String? = if plain == "" { none } else { "&\{align-items:stretch;{plain}}" }
     [
         first,
-        rule(on_narrow, narrow, plain),
-        rule(on_wide, wide, plain),
-        rule("@media {on_short}", short, plain),
-        rule("{on_narrow} and {on_short}", rows_at(true, false, true), kept(narrow)),
-        rule("{on_wide} and {on_short}", rows_at(false, true, true), kept(wide)),
-    ].present()
+        rule("@media {on_narrow}", narrow, plain),
+        rule("@media {on_wide}", wide, plain),
+    ].present() +
+        for_heights("", low, low.map(everywhere)) +
+        for_heights("{on_narrow} and ", rows_under(true, false), shown_in(narrow)) +
+        for_heights("{on_wide} and ", rows_under(false, true), shown_in(wide))
+}
+
+// The heights `under_height` names in a style, and in its narrow and wide
+// parts.
+private fun height_limits(style: Style) -> List<Int> {
+    fun limit_of(each: Pair<Int, Style>) -> Int {
+        each.first
+    }
+    fun named(part: Style?) -> List<Int> {
+        part? { (part.under_height ?? []).map(limit_of) } else { [] }
+    }
+    named(style) + named(style.narrow) + named(style.wide)
 }
 
 // The same widget with another look.
@@ -4938,14 +5019,7 @@ private fun menu_face(style: Style) -> Style {
             sticky = none,
         )
     }
-    fun part(of: Style?) -> Style? {
-        of? { face(of) } else { none }
-    }
-    face(style).with(
-        narrow = part(style.narrow),
-        wide = part(style.wide),
-        short = part(style.short),
-    )
+    in_parts(style, face)
 }
 
 // A span as HTML: its text in `code`, `strong`, `em`, `s` and `a` as it
@@ -5114,6 +5188,7 @@ private fun look_attributes<M>(look: Look<M>) -> List<Attribute<M>> {
         if look.tooltip != "" { Attribute.Property("title", look.tooltip) },
         if look.hidden { Attribute.Flag("hidden", true) },
         if look.label != "" { Attribute.Property("aria-label", look.label) },
+        if look.arrows { Attribute.Flag("data-arrows", true) },
     ] +
         look.clicked.map(click)
 }
@@ -5152,9 +5227,18 @@ private fun style_css(style: Style, theme: Theme) -> List<String> {
     fun narrowest_last(each: Pair<Int, Style>) -> Int {
         -each.first
     }
-    // (Its place is the element around it: see `lower`.)
+    // (Its place is the element around it: see `lower`. For a widget
+    // without one, the nearest place is that of a widget around it.)
     fun placed(each: Pair<Int, Style>) -> String? {
         nested(inside_place(each.second), "@container (width < {each.first}px)\{&", "}")
+    }
+    // The styles for low windows of the style, or of its part for a width.
+    fun lows(of: Style?, size: String) -> List<String?> {
+        fun low(each: Pair<Int, Style>) -> String? {
+            nested(each.second, "@media {size}(max-height: {each.first - 1}px)\{&", "}")
+        }
+        limits = of? { of.under_height } else { none }
+        (limits ?? []).sorted_by(narrowest_last).map(low)
     }
     motion = motion_css(style)
     own = declarations(style) + motion.first
@@ -5162,6 +5246,7 @@ private fun style_css(style: Style, theme: Theme) -> List<String> {
     frames: List<String?> = motion.second.map(present_text)
     parts: List<String?> = frames +
         [first] +
+        (style.under_around ?? []).sorted_by(narrowest_last).map(placed) +
         (style.under ?? []).sorted_by(narrowest_last).map(placed) +
         [
             nested(style.hover, "&:hover", ""),
@@ -5171,7 +5256,10 @@ private fun style_css(style: Style, theme: Theme) -> List<String> {
             nested(style.narrow, "@media (max-width: {theme.narrow - 1}px)\{&", "}"),
             nested(style.wide, "@media (min-width: {theme.wide}px)\{&", "}"),
             nested(style.short, "@media (max-height: {theme.short - 1}px)\{&", "}"),
-        ]
+        ] +
+        lows(style, "") +
+        lows(style.narrow, "(max-width: {theme.narrow - 1}px) and ") +
+        lows(style.wide, "(min-width: {theme.wide}px) and ")
     parts.present()
 }
 
@@ -6571,11 +6659,15 @@ private fun felt_step<S, M>(
 // ----- Drawings that listen ------------------------------------------------------
 
 // What a drawing is told: its event's lines (see `DrawingEvents.heard`).
-private fun told_drawing<M>(events: DrawingEvents<M>, lines: List<String>) -> List<Order<Felt<M>>> {
+private fun told_drawing<M>(
+    events: DrawingEvents<M>,
+    lines: List<String>,
+    size: Size = Size(0.0, 0.0),
+) -> List<Order<Felt<M>>> {
     fun sent(message: M) -> Order<Felt<M>> {
         Order.Send(Felt.Message(message))
     }
-    events.heard(lines).map(sent)
+    events.heard(lines, size).map(sent)
 }
 
 // The events of the drawing `hit` is; none of another widget.
@@ -6584,6 +6676,14 @@ private fun events_of<M>(hit: Hit<M>) -> DrawingEvents<M>? {
         Ui.Drawn { events, .. } => events
         Ui.Fitted { events, .. } => events
         _ => none
+    }
+}
+
+// The size of the scene of the drawing `hit` is.
+private fun drawing_size<M>(hit: Hit<M>) -> Size {
+    match hit.ui {
+        Ui.Drawn { width, height, .. } => Size(width, height)
+        _ => hit.room
     }
 }
 
@@ -6621,14 +6721,7 @@ private fun heard_key<S, M>(
     focused = if desk.focus == "" { none } else { hit_by(laid_out(app, desk).hits, desk.focus) }
     uses = match focused {
         none => false
-        hit => match hit.ui {
-            Ui.Field => true
-            Ui.Slider => true
-            Ui.Choice => true
-            Ui.Day => true
-            Ui.Grip => true
-            _ => false
-        }
+        hit => uses_keys(hit) || moves_on_board(hit, press)
     }
     drawing = drawn? { true } else { false }
     if (uses || drawing) && !press.shortcut() {
@@ -6745,7 +6838,8 @@ private fun pointed_drawing<S, M>(
                 (pointer.at.x - hit.text_x) / hit.scale,
                 (pointer.at.y - hit.text_y) / hit.scale,
             )
-            run = events? { told_drawing(events, pointer_lines(pointer.with(at = at))) } else { [] }
+            lines = pointer_lines(pointer.with(at = at))
+            run = events? { told_drawing(events, lines, drawing_size(hit)) } else { [] }
             Moved(after, run)
         }
     }
@@ -7576,7 +7670,9 @@ private fun picture_sources<M>(ui: Ui<M>) -> List<String> {
     own = picture +
         painted_by(style) +
         laid_over.flat_map(painted_by) +
-        (style.under ?? []).flat_map(under)
+        (style.under ?? []).flat_map(under) +
+        (style.under_around ?? []).flat_map(under) +
+        low_styles(style).flat_map(under)
     fun add(sofar: List<String>, each: Ui<M>) -> List<String> {
         sofar + picture_sources(each)
     }
@@ -8489,8 +8585,82 @@ private fun keyed<S, M>(app: App<S, M>, desk: Desk<S>, press: KeyPress) -> Moved
         }
         _ => {
             found = if desk.focus == "" { none } else { hit_by(hits, desk.focus) }
+            if !(found is none) && moves_on_board(found, press) {
+                next = next_on_board(taking, found, press.key)
+                return stay(app, desk.with(focus = next.path, ringed = true, caret = 0, anchor = 0))
+            }
             found? { key_on(app, desk, found, press) } else { stay(app, desk) }
         }
+    }
+}
+
+// Whether a key press on the focused widget moves the focus in its grid
+// (`arrow_keys`): one of the arrows, Home or End, alone, on a widget with no
+// use for them.
+private fun moves_on_board<M>(hit: Hit<M>, press: KeyPress) -> Bool {
+    if hit.board == "" || press.alt || press.shift || press.shortcut() || uses_keys(hit) {
+        return false
+    }
+    match press.key {
+        Key.Left => true
+        Key.Right => true
+        Key.Up => true
+        Key.Down => true
+        Key.Other { name } => name == "Home" || name == "End"
+        _ => false
+    }
+}
+
+// The widget the focus goes to from `hit` in its grid: the nearest in the
+// key's direction, first of those level with it (in its row for Left and
+// Right, in its column for Up and Down); itself when there is none.
+private fun next_on_board<M>(taking: List<Hit<M>>, hit: Hit<M>, key: Key) -> Hit<M> {
+    fun beside(each: Hit<M>) -> Bool {
+        each.board == hit.board
+    }
+    others = taking.filter(beside)
+    way = match key {
+        Key.Left => Point(-1.0, 0.0)
+        Key.Right => Point(1.0, 0.0)
+        Key.Up => Point(0.0, -1.0)
+        Key.Down => Point(0.0, 1.0)
+        Key.Other { name: "Home" } => return others.first() ?? hit
+        _ => return others.last() ?? hit
+    }
+    // How far a widget is along the key's direction and across it, from
+    // middle to middle, and whether it is level with this one.
+    fun ahead(each: Hit<M>) -> Float {
+        (each.x + each.width / 2.0 - hit.x - hit.width / 2.0) * way.x +
+            (each.y + each.height / 2.0 - hit.y - hit.height / 2.0) * way.y
+    }
+    fun aside(each: Hit<M>) -> Float {
+        ((each.x + each.width / 2.0 - hit.x - hit.width / 2.0) * way.y +
+            (each.y + each.height / 2.0 - hit.y - hit.height / 2.0) * way.x).absolute()
+    }
+    fun is_ahead(each: Hit<M>) -> Bool {
+        each.path != hit.path && ahead(each) > 0.5
+    }
+    fun is_level(each: Hit<M>) -> Bool {
+        room = if way.x == 0.0 { each.width + hit.width } else { each.height + hit.height }
+        aside(each) < room / 2.0 - 0.5
+    }
+    fun distance(each: Hit<M>) -> Float {
+        ahead(each) * ahead(each) + aside(each) * aside(each)
+    }
+    found = others.filter(is_ahead)
+    level = found.filter(is_level).sorted_by(distance).first()
+    level ?? found.sorted_by(distance).first() ?? hit
+}
+
+// Whether a widget does something of its own with the arrow keys.
+private fun uses_keys<M>(hit: Hit<M>) -> Bool {
+    match hit.ui {
+        Ui.Field => true
+        Ui.Slider => true
+        Ui.Choice => true
+        Ui.Day => true
+        Ui.Grip => true
+        _ => false
     }
 }
 
@@ -9056,6 +9226,11 @@ private class Hit<M> {
     face: Bytes? = none
     // How much bigger it shows (its style's `scale`, and those around it).
     scale: Float = 1.0
+    // For a fitted drawing: the size it gives its scene.
+    room: Size = Size(0.0, 0.0)
+    // The grid whose widgets the arrow keys go through (`arrow_keys`), the
+    // nearest around it; "" for none.
+    board: String = ""
 
     // Whether it takes clicks and the keyboard's focus.
     fun takes() -> Bool {
@@ -9280,6 +9455,9 @@ private class Scope {
     // `window` is in their own pixels.
     zoom: Float = 1.0
     zoomed: String? = none
+    // The width of the nearest widget with styles for its own width
+    // (`under`).
+    around: Float = 1000000000.0
 
     // The window, in the pixels of the widgets here.
     fun room() -> Size {
@@ -9690,21 +9868,16 @@ private fun styled<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
     }
     // Most widgets start from nothing: their style is their own.
     plain = start? { start.merge(own) } else { own }
-    narrow = if scope.window.width < theme.narrow.to_float() {
-        laid_over(plain, own.narrow)
-    } else {
-        plain
-    }
-    wide = if scope.window.width >= theme.wide.to_float() {
-        laid_over(narrow, own.wide)
-    } else {
-        narrow
-    }
-    short = if scope.window.height < theme.short.to_float() {
+    narrow_window = scope.window.width < theme.narrow.to_float()
+    wide_window = scope.window.width >= theme.wide.to_float()
+    narrow = if narrow_window { laid_over(plain, own.narrow) } else { plain }
+    wide = if wide_window { laid_over(narrow, own.wide) } else { narrow }
+    in_short = if scope.window.height < theme.short.to_float() {
         laid_over(wide, own.short)
     } else {
         wide
     }
+    short = laid_low(in_short, own, narrow_window, wide_window, scope.window.height)
     // (In whole pixels, under the window's own height when zoomed: the page
     // must not scroll for a part of a pixel.)
     fun part_of_window(share: Float) -> Int {
@@ -9753,6 +9926,41 @@ private fun laid_over(under: Style, over: Style?) -> Style {
     over? { under.merge(over) } else { under }
 }
 
+// `style` with what `own` has for windows as low as `height` (its
+// `under_height`, then that of its narrow or wide part) laid over it.
+private fun laid_low(style: Style, own: Style, narrow: Bool, wide: Bool, height: Float) -> Style {
+    fun low(found: Style, part: Style?) -> Style {
+        limits = part? { part.under_height } else { none }
+        limits? { laid_under(found, limits, height) } else { found }
+    }
+    first = low(style, own)
+    second = if narrow { low(first, own.narrow) } else { first }
+    if wide { low(second, own.wide) } else { second }
+}
+
+// `style` with those of `limits` that are for more than `size` laid over
+// it, the largest limit first.
+private fun laid_under(style: Style, limits: List<Pair<Int, Style>>, size: Float) -> Style {
+    fun fits(each: Pair<Int, Style>) -> Bool {
+        size < each.first.to_float()
+    }
+    fun smallest_last(each: Pair<Int, Style>) -> Int {
+        -each.first
+    }
+    fun laid(found: Style, each: Pair<Int, Style>) -> Style {
+        found.merge(each.second)
+    }
+    limits.filter(fits).sorted_by(smallest_last).fold(style, laid)
+}
+
+// The styles a style has for low windows.
+private fun low_styles(style: Style) -> List<Pair<Int, Style>> {
+    fun of(part: Style?) -> List<Pair<Int, Style>> {
+        part? { part.under_height ?? [] } else { [] }
+    }
+    of(style) + of(style.narrow) + of(style.wide)
+}
+
 // The style that says how a widget shares its parent's room: only its
 // `grow`, `fill_width` and `fill_height` are to be read. A widget's own
 // style has them as they are, unless it changes with the window's width or
@@ -9763,7 +9971,10 @@ private fun room_style<M>(ui: Ui<M>, pen: Pen, scope: Scope) -> Style {
         Ui.Words { role: Role.Code, .. } => true
         _ => false
     }
-    changes = is_set(own.narrow) || is_set(own.wide) || is_set(own.short)
+    changes = is_set(own.narrow) ||
+        is_set(own.wide) ||
+        is_set(own.short) ||
+        is_set(own.under_height)
     found = if code || changes || is_set(own.disabled) { styled(ui, pen, scope) } else { own }
     // One with styles for its own width takes that of its place.
     filling = if is_set(own.under) && is_none(found.width) {
@@ -9791,18 +10002,26 @@ private fun at_place<M>(ui: Ui<M>, width: Float) -> Ui<M> {
     if limits.is_empty() || floats(ui) || is_menu(ui) || is_target(ui) {
         return ui
     }
-    fun fits(each: Pair<Int, Style>) -> Bool {
-        width < each.first.to_float()
-    }
-    fun narrowest_last(each: Pair<Int, Style>) -> Int {
-        -each.first
-    }
-    fun laid(found: Style, each: Pair<Int, Style>) -> Style {
-        found.merge(inside_place(each.second))
-    }
     filling = if is_set(style.width) { style } else { style.with(fill_width = true) }
-    found = limits.filter(fits).sorted_by(narrowest_last).fold(filling, laid)
+    found = laid_under(filling, limits.map(without_place), width)
     relooked(ui, look.with(style = found.with(under = none)))
+}
+
+private fun without_place(each: Pair<Int, Style>) -> Pair<Int, Style> {
+    each.first -> inside_place(each.second)
+}
+
+// The widget in the style it has for the width of the nearest widget with
+// `under` around it (`under_around`); none for one without.
+private fun at_around<M>(ui: Ui<M>, scope: Scope) -> Ui<M>? {
+    look = look_of(ui)
+    limits = look.style.under_around ?? return none
+    // (One with `under` too has a place of its own, the nearest.)
+    if is_set(look.style.under) {
+        return none
+    }
+    found = laid_under(look.style, limits.map(without_place), scope.around)
+    relooked(ui, look.with(style = found.with(under_around = none)))
 }
 
 // The pen a widget writes with and passes on.
@@ -9913,15 +10132,18 @@ private class Placed<M> {
 private fun at_width(style: Style, scope: Scope) -> Style {
     window = scope.window
     theme = scope.theme
-    at_size(
-        style,
-        window.width < theme.narrow.to_float(),
-        window.width >= theme.wide.to_float(),
-        window.height < theme.short.to_float(),
-    )
+    narrow = window.width < theme.narrow.to_float()
+    wide = window.width >= theme.wide.to_float()
+    short = window.height < theme.short.to_float()
+    laid_low(at_parts(style, narrow, wide, short), style, narrow, wide, window.height)
 }
 
-private fun at_size(style: Style, narrow: Bool, wide: Bool, short: Bool) -> Style {
+// The same for a window `height` pixels high, `short` under `limit`.
+private fun at_size(style: Style, narrow: Bool, wide: Bool, height: Int, limit: Int) -> Style {
+    laid_low(at_parts(style, narrow, wide, height < limit), style, narrow, wide, height.to_float())
+}
+
+private fun at_parts(style: Style, narrow: Bool, wide: Bool, short: Bool) -> Style {
     first = if narrow { laid_over(style, style.narrow) } else { style }
     second = if wide { laid_over(first, style.wide) } else { first }
     if short { laid_over(second, style.short) } else { second }
@@ -10042,6 +10264,10 @@ private fun measure<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, room: Fl
     if is_target(ui) {
         return measure(fallback_of(ui), pen, scope, path, room)
     }
+    match at_around(ui, scope) {
+        none => {}
+        changed => return measure(changed, pen, scope, path, room)
+    }
     style = moving(styled(ui, pen, scope), path, scope)
     zoom = zoom_of(style, path, scope)
     if zoom != 1.0 {
@@ -10056,7 +10282,7 @@ private fun measure<M>(ui: Ui<M>, pen: Pen, scope: Scope, path: String, room: Fl
             floated(style.min_width),
             floated(style.max_width),
         )
-        return measure(at_place(ui, own), pen, scope, path, room)
+        return measure(at_place(ui, own), pen, scope.with(around = own), path, room)
     }
     inner_pen = pen_of(ui, style, pen)
     edges = edges_of(ui, style, inner_pen)
@@ -10366,6 +10592,10 @@ private fun place<M>(
     if is_target(ui) {
         return place(fallback_of(ui), pen, scope, path, x, y, width, height)
     }
+    match at_around(ui, scope) {
+        none => {}
+        changed => return place(changed, pen, scope, path, x, y, width, height)
+    }
     unmoved = styled(ui, pen, scope)
     // A widget setting the accent color lays itself out again with it.
     match accent_scope(unmoved, scope) {
@@ -10385,8 +10615,9 @@ private fun place<M>(
     }
     margin = pixels(base.margin, 0.0)
     if is_set(base.under) {
-        own = at_place(ui, (width - 2.0 * margin).maximum(0.0))
-        return place(own, pen, scope, path, x, y, width, height)
+        room = (width - 2.0 * margin).maximum(0.0)
+        own = at_place(ui, room)
+        return place(own, pen, scope.with(around = room), path, x, y, width, height)
     }
     left = x + margin
     top = y + margin
@@ -10553,9 +10784,19 @@ private fun place<M>(
     edges = edges_of(ui, base, inner_pen)
     inner_x = left + edges.left
     inner_y = top + edges.top
+    inner_width = (across - edges.left - edges.right).maximum(0.0)
+    inner_height = (down - edges.top - edges.bottom).maximum(0.0)
+    // The size of a fitted drawing's scene.
+    scene_size = match ui {
+        Ui.Fitted { height: high, .. } => Size(
+            inner_width,
+            high? { high(inner_width) } else { inner_height },
+        )
+        _ => Size(0.0, 0.0)
+    }
     // (Where a drawing's scene starts, for its pointers.)
     fun starting(hit: Hit<M>) -> Hit<M> {
-        hit.with(text_x = inner_x, text_y = inner_y)
+        hit.with(text_x = inner_x, text_y = inner_y, room = scene_size)
     }
     own = Laid(
         shadow + boxed + framed + outlined + ring,
@@ -10563,8 +10804,6 @@ private fun place<M>(
         boxes = boxes,
         looks = followed,
     )
-    inner_width = (across - edges.left - edges.right).maximum(0.0)
-    inner_height = (down - edges.top - edges.bottom).maximum(0.0)
     holding = scope.with(holder_bottom = inner_y + inner_height)
     inside = match ui {
         Ui.Words { text, role, .. } => Laid(
@@ -10602,9 +10841,8 @@ private fun place<M>(
         Ui.Drawn { scene, width: wide, height: tall, .. } => {
             drawing_laid(scene, inner_x, inner_y, wide, tall)
         }
-        Ui.Fitted { paint, height: high, .. } => {
-            tall = high? { high(inner_width) } else { inner_height }
-            drawing_laid(paint(Size(inner_width, tall)), inner_x, inner_y, inner_width, tall)
+        Ui.Fitted { paint, .. } => {
+            drawing_laid(paint(scene_size), inner_x, inner_y, scene_size.width, scene_size.height)
         }
         Ui.Media { video, source, description, .. } => media_laid(
             ui,
@@ -10690,17 +10928,23 @@ private fun place<M>(
             shining = carried? { carried.grip == path } else { over && movable }
             grip_laid(ui, theme, shining, light, scope, path, inner_x, inner_y)
         }
-        _ => laid_items(
-            ui,
-            style,
-            inner_pen,
-            holding,
-            path,
-            inner_x,
-            inner_y,
-            inner_width,
-            inner_height,
-        )
+        _ => {
+            laid = laid_items(
+                ui,
+                style,
+                inner_pen,
+                holding,
+                path,
+                inner_x,
+                inner_y,
+                inner_width,
+                inner_height,
+            )
+            fun on_board(hit: Hit<M>) -> Hit<M> {
+                if hit.board == "" { hit.with(board = "grid {path}") } else { hit }
+            }
+            if look.arrows { laid.with(hits = laid.hits.map(on_board)) } else { laid }
+        }
     }
     painted_all = match style.saturation {
         none => own.then(inside)

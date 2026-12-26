@@ -289,5 +289,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Errors go to Sentry by `SENTRY_DSN`, without personal data and without a setting to add it | 2026-12-26 | [item 429](spec-questions.md#item-429) |
 | WebP comes from libwebp, bundled like SQLite | 2026-12-26 | [item 430](spec-questions.md#item-430) |
 | Links that work once are tied to what they change, with no table of tokens | 2026-12-26 | [item 431](spec-questions.md#item-431) |
+| `under_around` follows the nearest widget around with `under`, not a named place | 2026-12-26 | [item 449](spec-questions.md#item-449) |
+| `security_headers` lets the scripts Destrier writes in a page run, by their hashes | 2026-12-26 | [item 445](spec-questions.md#item-445) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

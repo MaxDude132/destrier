@@ -1,0 +1,11 @@
+right: key-Space chose-1
+right, right, right: key-Space chose-2
+down, right (over what is disabled): key-Space chose-5
+right, down (over what is disabled): key-Space ticked-true
+up: key-Space chose-0
+end: key-Space chose-8
+end, home: key-Space chose-0
+a field keeps them: 
+outside: key-Tab key-Down
+1
+alone: 3

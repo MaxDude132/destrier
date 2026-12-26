@@ -610,6 +610,32 @@ impl Reader<'_> {
     }
 }
 
+/// The scripts written out in a page, each as a content security policy names
+/// it: `'sha256-...'`. Those loaded from a file (`src`) and data (`type` other
+/// than a module) are not among them.
+pub fn script_hashes(html: &str) -> Vec<String> {
+    use sha2::{Digest, Sha256};
+    let mut hashes = Vec::new();
+    let mut rest = html;
+    while let Some(start) = rest.find("<script") {
+        rest = &rest[start + "<script".len()..];
+        let Some((attributes, after)) = rest.split_once('>') else {
+            break;
+        };
+        let Some((code, after)) = after.split_once("</script>") else {
+            break;
+        };
+        if attributes.is_empty() || attributes == " type=\"module\"" {
+            hashes.push(format!(
+                "'sha256-{}'",
+                base64(&Sha256::digest(code.as_bytes()))
+            ));
+        }
+        rest = after;
+    }
+    hashes
+}
+
 /// Bytes in base64, as `Bytes.to_base64()` writes them.
 fn base64(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

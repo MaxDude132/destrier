@@ -1,0 +1,21 @@
+4/4 2 calm 4/4 6/8
+`--meter` is one of 4/4, 6/8, not `six`
+
+Options:
+  -m, --meter <4/4|6/8>        Time signature. (default: 6/8)
+  -o, --others <4/4|6/8>       Others. (may be given several times)
+  -l, --last <4/4|6/8>
+      --mood <very-dark|calm>  (default: very-dark)
+  -h, --help                   Shows this help
+
+More:
+  -f, --first <4/4|6/8>        (default: 4/4)
+Options:
+  -m, --meter <4/4|6/8>        Time signature. (default: 6/8)
+  -o, --others <4/4|6/8>       Others. (may be given several times)
+  -l, --last <4/4|6/8>
+      --mood <very-dark|calm>  (default: very-dark)
+  -h, --help                   Shows this help
+
+More:
+  -f, --first <4/4|6/8>        (default: 4/4)

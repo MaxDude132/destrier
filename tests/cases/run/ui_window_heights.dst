@@ -1,0 +1,55 @@
+// Styles for several heights of the window (issue #503).
+from ui import App, Step, Style, Theme, Ui, column, grid, text
+
+fun view(state: Int) -> Ui<Int> {
+    column {
+        text(
+            "table",
+            style = Style(
+                size = 30,
+                short = Style(size = 12, bold = true),
+                under_height = [630 -> Style(size = 28), 400 -> Style(size = 14)],
+                narrow = Style(under_height = [700 -> Style(size = 27), 630 -> Style(size = 26)]),
+            ),
+        )
+        // The rows' shares follow the height too.
+        grid(
+            columns = 1,
+            style = Style(
+                window_height = 0.5,
+                narrow = Style(under_height = [600 -> Style(columns = 2)]),
+            ),
+        ) {
+            text("first", style = Style(grow = 1, under_height = [650 -> Style(grow = 3)]))
+            text("second", style = Style(grow = 1))
+        }
+        text("gone", style = Style(under_height = [500 -> Style(hidden = true)]))
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(message)
+}
+
+app = App(0, view, update, theme = Theme(short = 521))
+sizes = [
+    Pair(800.0, 700.0),
+    Pair(800.0, 640.0),
+    Pair(800.0, 600.0),
+    Pair(800.0, 510.0),
+    Pair(800.0, 390.0),
+    Pair(400.0, 700.0),
+    Pair(400.0, 699.0),
+    Pair(400.0, 620.0),
+    Pair(400.0, 590.0),
+]
+for size in sizes {
+    print("{size.first} by {size.second}")
+    print(app.test().window(size.first, size.second).text().split("\n").skip(1).join("\n"))
+}
+
+// In a page they are media queries.
+fun is_rule(line: String) -> Bool {
+    line.contains("max-height")
+}
+print(app.test().html().replace("@media", "\n@media").split("\n").filter(is_rule).join("\n"))

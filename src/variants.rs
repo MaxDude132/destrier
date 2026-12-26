@@ -244,7 +244,7 @@ fn has_own(enumeration: &Enum, name: &str) -> bool {
 }
 
 /// Whether the program wrote the enum's `name() -> String`.
-fn names_itself(program: &Program, enumeration: &str) -> bool {
+pub fn names_itself(program: &Program, enumeration: &str) -> bool {
     let method = format!("{enumeration}.{NAME}");
     program.items.iter().any(|item| {
         matches!(item, Item::Function(function)

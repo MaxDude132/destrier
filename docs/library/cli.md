@@ -92,7 +92,7 @@ Hello, world
 | `output_file: String` | `--output-file song.mid` |
 | `swing: Float = 0.0` | `--swing 0.25`; may be left out, as any field with a default |
 | `output: String?` | May be left out: `none` |
-| `mode: Mode` | An enum whose variants hold nothing, by a variant's name: `--mode harmonic-minor` for `HarmonicMinor` (any case, with or without the dash) |
+| `mode: Mode` | An enum whose variants hold nothing, by a variant's name: `--mode harmonic-minor` for `HarmonicMinor` (any case, with or without the dash). One with a `name() -> String` of its own goes by what that gives, `--meter 6/8`, in the help and the mistakes too |
 | `verbose: Bool` | `--verbose`, `--no-verbose` or `--verbose=false`; false when left out |
 | `track: List<String>` | Given several times: `--track piano --track bass`; also lists of `Int`, `Float` and enums |
 | `arguments: List<String>` | The arguments that are not options, and all of those after `--` |

@@ -1,0 +1,96 @@
+// The arrow keys on a grid's widgets (issue #499).
+from ui import App,
+    Key,
+    KeyPress,
+    Step,
+    Ui,
+    WindowTest,
+    button,
+    checkbox,
+    column,
+    grid,
+    text,
+    text_field
+
+class State {
+    said: List<String> = []
+}
+
+enum Msg {
+    Chosen { place: Int }
+    Pressed { press: KeyPress }
+    Typed { text: String }
+    Ticked { on: Bool }
+}
+
+fun board(state: State) -> Ui<Msg> {
+    column {
+        button("Before", on_click = Msg.Chosen(-1))
+        // 0 1 2
+        // 3 . 5
+        // a field, 7, 8
+        grid(columns = 3, arrow_keys = true, id = "board") {
+            for place in 0..6 {
+                button("{place}", on_click = Msg.Chosen(place), enabled = place != 4)
+            }
+            text_field("ab", on_change = Msg.Typed)
+            checkbox(false, label = "7", on_change = Msg.Ticked)
+            button("8", on_click = Msg.Chosen(8))
+        }
+        grid(columns = 2) {
+            button("9", on_click = Msg.Chosen(9))
+            button("10", on_click = Msg.Chosen(10))
+        }
+        text(state.said.join(" "))
+    }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    said = match message {
+        Msg.Chosen { place } => "chose-{place}"
+        Msg.Pressed { press } => "key-{press.key.to_string()}"
+        Msg.Typed { text } => "typed-{text}"
+        Msg.Ticked { on } => "ticked-{on}"
+    }
+    Step(State(state.said.append(said)))
+}
+
+app = App(State(), board, update, on_key = Msg.Pressed)
+
+// What happens with the focus on the first button of the board, then these
+// keys, then the space bar.
+fun after(app: App<State, Msg>, keys: List<Key>) -> String {
+    fun pressed(window: WindowTest<State, Msg>, key: Key) -> WindowTest<State, Msg> {
+        window.press(key)
+    }
+    start = app.test().window(600.0, 400.0).press(Key.Tab).press(Key.Tab)
+    keys.append(Key.Space).fold(start, pressed).state().said.skip(2).join(" ")
+}
+
+print("right: {after(app, [Key.Right])}")
+print("right, right, right: {after(app, [Key.Right, Key.Right, Key.Right])}")
+print("down, right (over what is disabled): {after(app, [Key.Down, Key.Right])}")
+print("right, down (over what is disabled): {after(app, [Key.Right, Key.Down])}")
+print("up: {after(app, [Key.Up])}")
+print("end: {after(app, [Key.Other("End")])}")
+print("end, home: {after(app, [Key.Other("End"), Key.Other("Home")])}")
+print("a field keeps them: {after(app, [Key.Down, Key.Down, Key.Up])}")
+
+// Outside such a grid they are the app's.
+outside = app.test().window(600.0, 400.0).press(Key.Tab).press(Key.Down)
+print("outside: {outside.state().said.join(" ")}")
+print(app.test().html().split("data-arrows").length() - 1)
+
+// The grid as the whole app.
+fun whole(chosen: Int) -> Ui<Int> {
+    grid(columns = 2, arrow_keys = true) {
+        for place in 0..4 { button("{place}", on_click = place) }
+    }
+}
+
+fun choose(chosen: Int, place: Int) -> Step<Int, Int> {
+    Step(place)
+}
+
+alone = App(0, whole, choose).test().window(600.0, 400.0).press(Key.Tab)
+print("alone: {alone.press(Key.Right).press(Key.Down).press(Key.Space).state()}")

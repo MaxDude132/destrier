@@ -926,6 +926,25 @@ app = Server(middleware = [rate_limit(100, per = Duration.of_minutes(1), count =
 
 **`security_headers(...)`** adds the headers that make browsers safer with the app's pages, unless the answer already has them: `x-content-type-options: nosniff`, `x-frame-options` (`frame = "DENY"`, or `"SAMEORIGIN"`), `referrer-policy` (`referrer = "strict-origin-when-cross-origin"`), `cross-origin-opener-policy: same-origin`, `content-security-policy` (`content_security_policy = "default-src 'self'"`, or `""` for none; never on `/docs`, which loads Swagger UI from a CDN; the default one is left out of files, because it would keep a page's WebAssembly program from starting: give one with `script-src 'self' 'wasm-unsafe-eval'` to have it there), and over HTTPS, `strict-transport-security` for `strict_transport` (365 days).
 
+That last header makes browsers refuse plain HTTP for the app's name that long, and by default for every name under it: an app on `example.com` promises it for `other.example.com` too, whoever runs that. With `include_subdomains = false` it speaks for its own name alone. (A site is also held to what its parent domain promised.)
+
+A page of the server holds small scripts that Destrier writes, to start its program and to keep the clicks made before. `security_headers` adds their hashes to the `script-src` of that page's policy, and those of the page's own `inline_script`s, the admin's too, so the policy needs no `'unsafe-inline'` for scripts and nothing to change when Destrier does. Widgets carry their styles in the page, which `style-src` has to allow:
+
+```destrier
+from server import Server, security_headers
+
+app = Server(
+    middleware = [
+        security_headers(
+            content_security_policy = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'",
+            include_subdomains = false,
+        ),
+    ],
+)
+```
+
+A policy whose `script-src` has `'unsafe-inline'` or `'none'` stays as written.
+
 **`sessions(secret)`** is described in [Signing in](#signing-in), and **`oauth(providers, secret)`** in [Signing in with Google, GitHub and others](oauth.md).
 
 A request's `client` is the address it came from, and its `attributes` hold what the server attaches to it: `"scheme"` (`"http"` or `"https"`) and, behind `sessions`, `"signed_in"`. A middleware reads the request's query values with `query_values(request)` (a `Map<String, List<String>>`) and its cookies with `request_cookies(request)` (a `Map<String, String>`), both from `server`. Its `url` is the path alone (`/users/3`), in `app.test` as over the network.

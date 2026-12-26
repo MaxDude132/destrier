@@ -24,7 +24,8 @@
 // chooses its own with `mood: Mood? = option(none, short = "o")`, and
 // `option("C", heading = "Details")` starts a group of the help. The type
 // says what the option takes: text, an `Int`, a `Float`, an enum without
-// fields by a variant's name, a `Bool` (`--verbose`, `--no-verbose`), a list
+// fields by a variant's name (or by what its own `name() -> String` gives),
+// a `Bool` (`--verbose`, `--no-verbose`), a list
 // of them for an option given several times, a class for a group of options
 // of its own (`details: Details` gives those of `Details`). A field with a default value,
 // an optional one, a `Bool` or a list may be left out. A field
@@ -66,7 +67,8 @@ class ArgumentOption {
     many: Bool
     // May be left out.
     optional: Bool
-    // An enum's variants, each as `Name=shown-name`.
+    // An enum's variants, each as `Name=shown-name`: as the enum's own
+    // `name()` says when it has one.
     variants: List<String>
     // The default as written in the class, "" when it has none to show.
     preset: String
@@ -95,12 +97,14 @@ class ArgumentOption {
 // field chose, `-` for none, empty when it did not say; `groups` the fields
 // that lead to its class, with dots between them; flags: `m` for a list, `o`
 // when it may be left out; `only` is empty, or `+` and the fields it may be
-// given with), its default, its comment and the heading it starts.
+// given with), its default, its comment, the heading it starts, and the
+// names an enum gives its variants itself, in their order.
 fun argument_options(
     kinds: List<String>,
     presets: List<String>,
     about: List<String>,
     headings: List<String>,
+    names: List<List<String>> = [],
 ) -> List<ArgumentOption> {
     fun field_of(kind: String) -> String {
         kind.split(":").first() ?? ""
@@ -136,6 +140,11 @@ fun argument_options(
             letter
         }
         nothing: List<String> = []
+        own_names = names.get(each.first) ?? nothing
+        fun renamed(variant: Pair<Int, String>) -> String {
+            own_name = own_names.get(variant.first)
+            own_name? { "{variant_name(variant.second)}={own_name}" } else { variant.second }
+        }
         only_with: List<String>? = if only.is_empty() {
             none
         } else if only == "+" {
@@ -148,7 +157,11 @@ fun argument_options(
             parts.get(1) ?? "string",
             flags.contains("m"),
             flags.contains("o"),
-            if variants.is_empty() { nothing } else { variants.split("|") },
+            if variants.is_empty() {
+                nothing
+            } else {
+                variants.split("|").with_index().map(renamed)
+            },
             presets.get(each.first) ?? "",
             about.get(each.first) ?? "",
             short,
@@ -165,8 +178,8 @@ private fun is_option(option: ArgumentOption) -> Bool {
 }
 
 private fun shown_variant(variant: String) -> String {
-    parts = variant.split("=")
-    parts.get(1) ?? variant
+    equals = variant.index_of("=") ?? return variant
+    variant.slice(equals + 1, variant.length())
 }
 
 private fun variant_name(variant: String) -> String {
@@ -374,13 +387,11 @@ fun arguments_json(
                     "`{other.long()}`"
                 }
                 names = options.filter(is_allowed).filter(is_option).map(shown).join(", ")
-                fail wrong(
-                    if names.is_empty() {
-                        "{it} does not go with `{option.long()}`, which takes no other option"
-                    } else {
-                        "{it} does not go with `{option.long()}`, which only takes {names}"
-                    },
-                )
+                fail wrong(if names.is_empty() {
+                    "{it} does not go with `{option.long()}`, which takes no other option"
+                } else {
+                    "{it} does not go with `{option.long()}`, which only takes {names}"
+                })
             }
         }
     }
@@ -410,13 +421,17 @@ fun arguments_json(
             }
             fail wrong("`{option.long()}` is true or false, not `{text}`")
         }
+        fun exactly(variant: String) -> Bool {
+            shown_variant(variant) == text
+        }
         fun named(variant: String) -> Bool {
             plain_name(shown_variant(variant)) == plain_name(text)
         }
-        variant = option.variants.find(named) ??
-            fail wrong(
-                "`{option.long()}` is one of {option.variants.map(shown_variant).join(", ")}, not `{text}`",
-            )
+        variant = option.variants.find(exactly) ??
+            option.variants.find(named) ??
+                fail wrong(
+                    "`{option.long()}` is one of {option.variants.map(shown_variant).join(", ")}, not `{text}`",
+                )
         to_json(variant_name(variant))
     }
     fun entry(option: ArgumentOption) -> String ! ArgumentError {
