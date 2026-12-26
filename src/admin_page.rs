@@ -107,10 +107,12 @@ pub fn embedded_files(
         files.push((served, bytes));
     }
     files.push(("/admin/admin.css".to_string(), STYLES.as_bytes().to_vec()));
+    let html = driver::page_html(NAME, reload, &page_head, "/admin/", None);
     files.push((
-        "/admin/index.html".to_string(),
-        driver::page_html(NAME, reload, &page_head, "/admin/", None).into_bytes(),
+        "!admin-scripts".to_string(),
+        crate::head::script_hashes(&html).join(" ").into_bytes(),
     ));
+    files.push(("/admin/index.html".to_string(), html.into_bytes()));
     Ok(files)
 }
 

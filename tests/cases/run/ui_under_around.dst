@@ -1,0 +1,46 @@
+// Styles for the width of the nearest widget around with `under` (issue
+// #505).
+from ui import App, Step, Style, Ui, button, column, grid, row, text
+
+fun name(bar: Int) -> Ui<Int> {
+    text(
+        "Am{bar}",
+        style = Style(size = 16, under_around = [440 -> Style(size = 10), 300 -> Style(size = 8)]),
+    )
+}
+
+fun view(state: Int) -> Ui<Int> {
+    column {
+        grid(style = Style(columns = 4, under = [440 -> Style(columns = 2)])) {
+            for bar in 0..2 {
+                button(on_click = bar) { name(bar) }
+            }
+            // One with a place of its own follows that one.
+            text(
+                "own",
+                style = Style(
+                    size = 16,
+                    under = [100 -> Style(bold = true)],
+                    under_around = [150 -> Style(size = 9)],
+                ),
+            )
+            // The nearest around it, not the grid.
+            row(style = Style(under = [50 -> Style(gap = 1)])) { name(3) }
+        }
+        // None around: nothing to follow.
+        name(4)
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(message)
+}
+
+app = App(0, view, update)
+fun is_text(line: String) -> Bool {
+    line.contains("text ")
+}
+for width in [250.0, 400.0, 800.0] {
+    print("{width}")
+    print(app.test().window(width, 300.0).text().split("\n").filter(is_text).join("\n"))
+}

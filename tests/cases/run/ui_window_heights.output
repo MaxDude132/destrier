@@ -1,0 +1,65 @@
+800.0 by 700.0
+  text "table" at 0,0 width 75.981 size 30 line height 1.5 color #1d2030
+  text "first" at 0,45 width 57.063 size 16 line height 1.5 color #1d2030
+  text "second" at 0,220 width 57.063 size 16 line height 1.5 color #1d2030
+  text "gone" at 0,395 width 39.93 size 16 line height 1.5 color #1d2030
+
+800.0 by 640.0
+  text "table" at 0,0 width 75.981 size 30 line height 1.5 color #1d2030
+  text "first" at 0,45 width 57.063 size 16 line height 1.5 color #1d2030
+  text "second" at 0,285 width 57.063 size 16 line height 1.5 color #1d2030
+  text "gone" at 0,365 width 39.93 size 16 line height 1.5 color #1d2030
+
+800.0 by 600.0
+  text "table" at 0,0 width 70.916 size 28 line height 1.5 color #1d2030
+  text "first" at 0,42 width 57.063 size 16 line height 1.5 color #1d2030
+  text "second" at 0,267 width 57.063 size 16 line height 1.5 color #1d2030
+  text "gone" at 0,342 width 39.93 size 16 line height 1.5 color #1d2030
+
+800.0 by 510.0
+  text "table" at 0,0 width 70.916 size 28 line height 1.5 color #1d2030
+  text "table" at 1.167,0 width 70.916 size 28 line height 1.5 color #1d2030
+  text "first" at 0,42 width 57.063 size 16 line height 1.5 color #1d2030
+  text "second" at 0,233.25 width 57.063 size 16 line height 1.5 color #1d2030
+  text "gone" at 0,297 width 39.93 size 16 line height 1.5 color #1d2030
+
+800.0 by 390.0
+  text "table" at 0,0 width 35.458 size 14 line height 1.5 color #1d2030
+  text "table" at 0.583,0 width 35.458 size 14 line height 1.5 color #1d2030
+  text "first" at 0,21 width 57.063 size 16 line height 1.5 color #1d2030
+  text "second" at 0,167.25 width 57.063 size 16 line height 1.5 color #1d2030
+
+400.0 by 700.0
+  text "table" at 0,0 width 75.981 size 30 line height 1.5 color #1d2030
+  text "first" at 0,45 width 57.063 size 16 line height 1.5 color #1d2030
+  text "second" at 0,220 width 57.063 size 16 line height 1.5 color #1d2030
+  text "gone" at 0,395 width 39.93 size 16 line height 1.5 color #1d2030
+
+400.0 by 699.0
+  text "table" at 0,0 width 68.383 size 27 line height 1.5 color #1d2030
+  text "first" at 0,40.5 width 57.063 size 16 line height 1.5 color #1d2030
+  text "second" at 0,215.5 width 57.063 size 16 line height 1.5 color #1d2030
+  text "gone" at 0,390.5 width 39.93 size 16 line height 1.5 color #1d2030
+
+400.0 by 620.0
+  text "table" at 0,0 width 65.851 size 26 line height 1.5 color #1d2030
+  text "first" at 0,39 width 57.063 size 16 line height 1.5 color #1d2030
+  text "second" at 0,271.5 width 57.063 size 16 line height 1.5 color #1d2030
+  text "gone" at 0,349 width 39.93 size 16 line height 1.5 color #1d2030
+
+400.0 by 590.0
+  text "table" at 0,0 width 65.851 size 26 line height 1.5 color #1d2030
+  text "first" at 0,39 width 57.063 size 16 line height 1.5 color #1d2030
+  text "second" at 57.063,39 width 57.063 size 16 line height 1.5 color #1d2030
+  text "gone" at 0,334 width 39.93 size 16 line height 1.5 color #1d2030
+
+@media (max-height: 520px){.s5e7e9d11a298{font-size:12px;font-weight:700;}}
+@media (max-height: 629px){.s5e7e9d11a298{font-size:28px;}}
+@media (max-height: 399px){.s5e7e9d11a298{font-size:14px;}}
+@media (max-width: 599px) and (max-height: 699px){.s5e7e9d11a298{font-size:27px;}}
+@media (max-width: 599px) and (max-height: 629px){.s5e7e9d11a298{font-size:26px;}}.s3d6b2e5faa93{align-items:stretch;grid-template-rows:1fr 1fr;}
+@media (max-height: 649px){.s3d6b2e5faa93{align-items:stretch;grid-template-rows:3fr 1fr;}}
+@media (max-width: 599px) and (max-height: 599px){.s3d6b2e5faa93{align-items:stretch;grid-template-rows:3fr;}}.s3d6b2e5faa93{height:calc(50.0vh / var(--ui-zoom, 1));height:calc(50.0dvh / var(--ui-zoom, 1));grid-template-columns:repeat(1,minmax(0,1fr));}
+@media (max-width: 599px) and (max-height: 599px){.s3d6b2e5faa93{grid-template-columns:repeat(2,minmax(0,1fr));}}.s0ddfb2b71fec{flex-grow:1;flex-basis:0;min-width:0;}
+@media (max-height: 649px){.s0ddfb2b71fec{flex-grow:3;flex-basis:0;min-width:0;}}.s2cfca580b9ff{flex-grow:1;flex-basis:0;min-width:0;}
+@media (max-height: 499px){.sc150865cabc5{display:none;}}</style><div class="ui-column"><span class="ui-text s5e7e9d11a298">table</span><div class="ui-grid s3d6b2e5faa93"><span class="ui-text s0ddfb2b71fec">first</span><span class="ui-text s2cfca580b9ff">second</span></div><span class="ui-text sc150865cabc5">gone</span></div></div>

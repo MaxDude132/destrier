@@ -1,0 +1,18 @@
+250.0
+  text "Am0" at 53.322,8 width 18.355 size 8 line height 1.5 color #ffffff
+  text "Am1" at 178.322,8 width 18.355 size 8 line height 1.5 color #ffffff
+  text "own" at 0,28 width 125 size 9 line height 1.5 color #1d2030
+  text "Am3" at 125,28.75 width 18.355 size 8 line height 1.5 color #1d2030
+  text "Am4" at 0,41.5 width 36.711 size 16 line height 1.5 color #1d2030
+400.0
+  text "Am0" at 88.528,8 width 22.944 size 10 line height 1.5 color #ffffff
+  text "Am1" at 288.528,8 width 22.944 size 10 line height 1.5 color #ffffff
+  text "own" at 0,31 width 200 size 16 line height 1.5 color #1d2030
+  text "Am3" at 200,37 width 18.355 size 8 line height 1.5 color #1d2030
+  text "Am4" at 0,55 width 36.711 size 16 line height 1.5 color #1d2030
+800.0
+  text "Am0" at 81.645,8 width 36.711 size 16 line height 1.5 color #ffffff
+  text "Am1" at 281.645,8 width 36.711 size 16 line height 1.5 color #ffffff
+  text "own" at 400,0 width 200 size 16 line height 1.5 color #1d2030
+  text "Am3" at 600,14 width 18.355 size 8 line height 1.5 color #1d2030
+  text "Am4" at 0,40 width 36.711 size 16 line height 1.5 color #1d2030

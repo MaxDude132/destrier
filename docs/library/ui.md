@@ -244,7 +244,7 @@ The new order is the program's to keep: `on_move` is where to save it.
 
 | Widget | What it is | On the web |
 | --- | --- | --- |
-| `grid(columns = 2, gap)` | Its widgets in equal columns, row after row; see [Grids that share a height](#grids-that-share-a-height) | `div` with a CSS grid |
+| `grid(columns = 2, gap)` | Its widgets in equal columns, row after row; see [Grids that share a height](#grids-that-share-a-height). With `arrow_keys = true`, the arrow keys go through its widgets (see [Keys](#keys-on-a-board)) | `div` with a CSS grid |
 | `table(headers, rows)` | A table: a header cell for each header, then each row, a list of one widget a column | `table`, `thead`, `tbody`, `th`, `td` |
 | `lazy_list(items, view, row_height = 40, height)` | A long list that scrolls, `view` making each item's row; every row is `row_height` pixels tall, so only the rows in sight are built and drawn in a window, and a page skips drawing the others | `div` of rows with `content-visibility: auto` |
 | `switch(on, on_change, label)` | A switch for a setting that takes effect at once | `input type="checkbox" role="switch"` |
@@ -530,8 +530,10 @@ A `Style` sets how a widget looks and takes room. Every field is optional: a sty
 | `columns`, `min_column` | A grid's number of columns, or as many columns at least `min_column` pixels wide as fit |
 | `window_height`, `max_window_height` | A share of the window's height (1.0 is all of it), whatever the widget holds; on a phone, what the browser's bars leave of it. `max_window_height` is the most it takes: `0.36` lets a picture have its own height in a tall window and give way in a low one; with `max_height` too, the smaller of the two counts |
 | `short` | A style laid over this one, and over `narrow` and `wide`, in windows lower than the theme's `short` height (500): a phone held sideways |
+| `under_height` | Styles for several heights of the window: `under_height = [700 -> Style(zoom = 0.9), 630 -> Style(zoom = 0.86)]`; see [Fitting a dense screen](#fitting-a-dense-screen) |
 | `narrow`, `wide` | Styles laid over this one on screens narrower than the theme's `narrow` width (600) or at least its `wide` width (1,024) |
 | `under` | Styles for the width of the widget's own place, whatever the window's: `under = [440 -> Style(columns = 4)]`; see [Styles for a widget's own width](#styles-for-a-widgets-own-width) |
+| `under_around` | The same for the width of the nearest widget around it that has `under` |
 | `zoom` | The widget and all inside it larger or smaller (1.0 as they are): sizes, text, gaps and borders are multiplied, and so is the room they take; see [Fitting a dense screen](#fitting-a-dense-screen) |
 | `shift_x`, `shift_y`, `scale`, `rotate` | The widget drawn moved by so many pixels, scaled (1.0 as it is) and turned by so many degrees clockwise around its middle, without changing the room it takes or moving the widgets around it (`zoom` changes both) |
 | `transition`, `appear`, `animation` | How it changes look, the look it starts from when it shows, and a look it goes to and back, over and over; see [Animations](#animations) |
@@ -555,6 +557,8 @@ print(card().with(padding = 4).padding ?? 0)
 16
 4
 ```
+
+Each event of `on_pointer` holds the `size` its drawing has, so that a point can be told in the program's own units, whatever the width of the drawing: `pointer.at.x / pointer.size.width * 400.0` is where it is on a canvas 400 wide.
 
 Fields apply in one fixed order (margin, border, background, padding, content), so the order they are written in never changes the result. On the web each distinct style is one generated CSS class, written once in the page's stylesheet; `narrow` and `wide` are media queries, so a page rendered ahead is already right for the screen before its script runs.
 
@@ -585,6 +589,42 @@ print(App(0, score, update).test().click("bar-7").state)
 ```
 
 Such a widget takes the width of its place, as with `fill_width` (up to its `max_width`). What places it among its neighbours is its own: `width`, `min_width`, `max_width`, `margin`, `grow`, `fill_width`, `fill_height`, `order`, `hidden` and `sticky` are not read from the styles of `under`. `narrow`, `wide` and `short` win over them. A dialog, a toast and a menu do not take `under`. On the web these are container queries.
+
+A widget inside such a grid is as wide as its cell, which does not tell how many columns there are. `under_around` holds styles for the width of the nearest widget around it that has `under`. Here the names of the bars get smaller when the score has 4 bars a line, whatever the width of a bar:
+
+```destrier
+from ui import App, Style, Step, Ui, button, grid, text
+
+fun score(state: Int) -> Ui<Int> {
+    grid(style = Style(columns = 8, under = [440 -> Style(columns = 4)])) {
+        for bar in 0..8 {
+            button(on_click = bar) {
+                text("Am", style = Style(size = 16, under_around = [440 -> Style(size = 10)]))
+            }
+        }
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(message)
+}
+
+fun is_name(line: String) -> Bool {
+    line.contains("Am")
+}
+
+for width in [400.0, 800.0] {
+    shown = App(0, score, update).test().window(width, 300.0).text()
+    print(shown.split("\n").filter(is_name).first() ?? "")
+}
+```
+
+```text output
+  text "Am" at 41.709,8 width 16.582 size 10 line height 1.5 color #ffffff
+  text "Am" at 36.734,8 width 26.531 size 16 line height 1.5 color #ffffff
+```
+
+What `under` leaves to the widget itself, `under_around` does too, and the styles of `under` win over its. A widget with both has a place of its own, and follows that one for both; with no widget with `under` around it, `under_around` does nothing.
 
 ### Grids that share a height
 
@@ -638,6 +678,43 @@ In a grid with `min_column`, whose columns depend on the room, all rows take the
 ### Fitting a dense screen
 
 `zoom` draws a widget and all inside it larger or smaller, and lays them out for it, so a screen made for a tall window can fit a low one without giving every size twice: `Style(window_height = 1.0, fill_width = true, short = Style(zoom = 0.8))` fills an 844 by 320 window with a layout made for 1055 by 400. `window_height` stays a share of the window, for the widget and those inside it. `scale` is for effects: it changes the drawing alone, and the widget keeps the room and the layout it had.
+
+`short` is one height for the whole app, the theme's. When a screen needs more steps, `under_height` holds styles for windows lower than so many pixels: the lowest one that fits wins, and they win over `short`. In a `narrow` or `wide` part, they are for low windows of that width only, here a phone held upright with the browser's bars, then a smaller phone:
+
+```destrier
+from ui import App, Step, Style, Ui, column, text
+
+fun view(state: Int) -> Ui<Int> {
+    column(
+        style = Style(
+            window_height = 1.0,
+            narrow = Style(under_height = [700 -> Style(zoom = 0.9), 630 -> Style(zoom = 0.86)]),
+        ),
+    ) {
+        text("table", style = Style(size = 20))
+    }
+}
+
+fun update(state: Int, message: Int) -> Step<Int, Int> {
+    Step(message)
+}
+
+fun drawn(width: Float, height: Float) -> String {
+    App(0, view, update).test().window(width, height).text()
+}
+
+print(drawn(390.0, 844.0).contains("scale 0.9"))
+print(drawn(390.0, 664.0).contains("scale 0.9"))
+print(drawn(390.0, 620.0).contains("scale 0.86"))
+print(drawn(900.0, 620.0).contains("scale 0.86"))
+```
+
+```text output
+false
+true
+true
+false
+```
 
 ### Animations
 
@@ -857,6 +934,31 @@ An app has routes, a head and commands exactly as a [page](browser.md) does: `@a
 ### Keys, the screen and the pointer
 
 `App(..., on_key = Msg.Key)` hears each key press that nothing with the focus uses, as a `KeyPress` of the [graphics](graphics.md#apps) module (its `key`, the keys held with it, whether it repeats): the arrows on a board made of buttons, Escape, shortcuts. A text field, a slider, a drop-down list and a drawing with key events keep their keys, except shortcuts (`press.shortcut()`: Control, or Command on a Mac), which are always heard. In a page the arrows then no longer scroll it.
+
+### Keys on a board
+
+`grid(arrow_keys = true)` is for a board of buttons: with the focus on one of its widgets, an arrow gives the focus to the nearest one in that direction that is enabled, first of those in the same row or column, and Home and End go to the first and the last. A text field, a slider or a list in it keeps its own keys. Anywhere else the arrows scroll the page as they always do, and Tab goes through the widgets one by one. The app's `on_key` does not hear the keys that the board uses.
+
+```destrier
+from ui import App, Key, Step, Ui, button, grid
+
+fun board(chosen: Int) -> Ui<Int> {
+    grid(columns = 4, arrow_keys = true) {
+        for place in 0..16 { button("{place}", on_click = place, enabled = place != 5) }
+    }
+}
+
+fun update(chosen: Int, place: Int) -> Step<Int, Int> {
+    Step(place)
+}
+
+window = App(0, board, update).test().window(400.0, 300.0).press(Key.Tab)
+print(window.press(Key.Right).press(Key.Down).press(Key.Space).state())
+```
+
+```text output
+9
+```
 
 The commands `fullscreen(on, done)`, `pointer_lock(on, done)` and `preferences(done)` work as in a [graphics app](graphics.md#apps), in a page and in a window, with `on_fullscreen`, `on_pointer_lock` and `on_preferences` of `App` telling what the person changed. `pointer_lock` holds the pointer in the drawing pressed last, whose `on_pointer` gets the movements. The style and the theme follow the device by themselves (`narrow`, `wide`, `dark_theme`); `preferences` is for the rest: controls on the screen for a device used by touch, no movement for a person who asked for less.
 

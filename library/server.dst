@@ -81,8 +81,8 @@ class Server {
     logger: Logger? = Logger(name = "server")
     // How many jobs run at the same time while serving.
     job_workers: Int = 4
-    // How many proxies stand before the server (1 on Railway, Fly.io or
-    // behind nginx). With one or more, `request.client` is the address the
+    // How many proxies stand before the server (1 on Fly.io or behind nginx,
+    // 2 on Railway). With one or more, `request.client` is the address the
     // farthest of them was called from (`x-forwarded-for`), and the scheme
     // the one it was called with (`x-forwarded-proto`): rate limits, `Secure`
     // cookies, `strict-transport-security` and the log follow. With 0 those
@@ -1980,14 +1980,18 @@ fun client_address(request: Request) -> String {
 // "SAMEORIGIN"), a referrer policy, a content security policy (left out of
 // /docs, which loads Swagger UI from a CDN; "" for none; the default one is
 // left out of files, since a page's program would not start under it: give
-// one with "script-src 'self' 'wasm-unsafe-eval'" for them), and over HTTPS,
-// `strict-transport-security` for `strict_transport`. Headers the response
+// one with "script-src 'self' 'wasm-unsafe-eval'" for them: the hashes of the
+// scripts Destrier writes in a page are added to it), and over HTTPS,
+// `strict-transport-security` for `strict_transport`: browsers then refuse
+// plain HTTP for this name that long, and for every name under it, whoever
+// runs them, unless `include_subdomains = false`. Headers the response
 // already has are kept.
 fun security_headers(
     content_security_policy: String = "default-src 'self'",
     frame: String = "DENY",
     referrer: String = "strict-origin-when-cross-origin",
     strict_transport: Duration = Duration.of_days(365),
+    include_subdomains: Bool = true,
 ) -> (Request, (Request) -> Response) -> Response {
     fun layer(request: Request, next: (Request) -> Response) -> Response {
         response = next(request)
@@ -2003,9 +2007,16 @@ fun security_headers(
         // A page's program is WebAssembly, which the default policy stops.
         for_apis = content_security_policy == "default-src 'self'" &&
             response.headers.contains_key("x-destrier-file")
-        policy = if url == "/docs" || for_apis { "" } else { content_security_policy }
+        policy = if url == "/docs" || for_apis {
+            ""
+        } else if is_page(response) {
+            with_scripts(content_security_policy, server_state("scripts", field(url)))
+        } else {
+            content_security_policy
+        }
         transport = if https {
-            "max-age={strict_transport.nanoseconds / 1000000000}; includeSubDomains"
+            names = if include_subdomains { "; includeSubDomains" } else { "" }
+            "max-age={strict_transport.nanoseconds / 1000000000}{names}"
         } else {
             ""
         }
@@ -2020,6 +2031,54 @@ fun security_headers(
         response.with(headers = wanted.fold(response.headers, add))
     }
     layer
+}
+
+// Whether a response is a page the server serves: its frontend's, the
+// admin's, or an HTML file of `files`.
+private fun is_page(response: Response) -> Bool {
+    response.headers.contains_key("x-destrier-file") &&
+        (response.headers.get("content-type") ?? "").starts_with("text/html")
+}
+
+// A content security policy that also lets the scripts of these hashes
+// (`'sha256-...'`, with spaces between them) run: they join the sources of
+// `script-src`, or those of `default-src` as a `script-src` when there is
+// none. A policy that already allows them all, or none at all, stays as it
+// is: a hash makes browsers pass over `'unsafe-inline'`, and `'none'`.
+private fun with_scripts(policy: String, hashes: String) -> String {
+    fun name_of(directive: String) -> String {
+        (directive.words().first() ?? "").lowercase()
+    }
+    fun allowing(directive: String) -> String {
+        sources = directive.words()
+        fun is_new(hash: String) -> Bool {
+            !sources.contains(hash)
+        }
+        if sources.contains("'unsafe-inline'") || sources.contains("'none'") {
+            directive
+        } else {
+            (sources + hashes.words().filter(is_new)).join(" ")
+        }
+    }
+    fun is_for_scripts(directive: String) -> Bool {
+        ["script-src", "script-src-elem"].contains(name_of(directive))
+    }
+    fun is_default(directive: String) -> Bool {
+        name_of(directive) == "default-src"
+    }
+    fun changed(directive: String) -> String {
+        if is_for_scripts(directive) { allowing(directive) } else { directive }
+    }
+    directives = policy.split(";").map(trimmed).filter(is_named)
+    if hashes.is_empty() {
+        policy
+    } else if directives.any(is_for_scripts) {
+        directives.map(changed).join("; ")
+    } else {
+        fallback = directives.find(is_default) ?? return policy
+        sources = fallback.words().skip(1).join(" ")
+        (directives + [allowing("script-src {sources}")]).join("; ")
+    }
 }
 
 // The language of each request, for handlers' `lang: Language` and

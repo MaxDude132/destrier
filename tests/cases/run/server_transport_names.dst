@@ -1,0 +1,23 @@
+// `strict-transport-security` with and without the names under the server's
+// (issue #500).
+from http import Request
+from server import Server, security_headers
+
+asked = Request.get("/").with_header("x-forwarded-proto", "https")
+
+every = Server(middleware = [security_headers()], trusted_proxies = 1)
+
+@every.get("/")
+fun first() -> String {
+    "home"
+}
+print(every.test(asked).header("strict-transport-security") ?? "none")
+
+alone = Server(middleware = [security_headers(include_subdomains = false)], trusted_proxies = 1)
+
+@alone.get("/")
+fun second() -> String {
+    "home"
+}
+print(alone.test(asked).header("strict-transport-security") ?? "none")
+print(alone.test(Request.get("/")).header("strict-transport-security") ?? "none")

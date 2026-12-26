@@ -1,0 +1,39 @@
+// An enum that names its variants itself is written and shown by those names
+// (issue #504).
+from cli import parse_arguments, option
+enum Meter {
+    Four
+    Six
+
+    fun name() -> String {
+        match self {
+            Meter.Four => "4/4"
+            Meter.Six => "6/8"
+        }
+    }
+}
+enum Mood {
+    VeryDark
+    Calm
+}
+class Options {
+    // Time signature.
+    meter: Meter = Meter.Six
+    // Others.
+    others: List<Meter> = []
+    last: Meter? = none
+    mood: Mood = Mood.VeryDark
+    first: Meter = option(Meter.Four, heading = "More")
+}
+fun show(given: List<String>) {
+    match parse_arguments<Options>(given) {
+        Failure(problem) => print(problem)
+        options => print(
+            "{options.meter.name()} {options.others.length()} {options.mood.name()} {options.first.name()} {options.last? { options.last.name() } else { "-" }}",
+        )
+    }
+}
+show(["--meter", "4/4", "--others=6/8", "--others", "4/4", "--mood", "Calm", "--last", "6/8"])
+
+show(["--meter", "six"])
+show(["--help"])

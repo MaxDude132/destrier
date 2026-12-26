@@ -122,6 +122,8 @@ styles = [
     "contain_scroll" -> Style(contain_scroll = true),
     "frame" -> Style(frame = Frame("/f.png")),
     "under" -> Style(under = [400 -> Style(bold = true)]),
+    "under_height" -> Style(under_height = [400 -> Style(bold = true)]),
+    "under_around" -> Style(under_around = [400 -> Style(bold = true)]),
     "animation" -> Style(animation = Animation(Style(opacity = 0.5))),
 ]
 fun unseen(each: Pair<String, Style>) -> Bool {

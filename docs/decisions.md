@@ -295,5 +295,7 @@ Every design decision, newest areas last, with the date it was made and a link t
 | File permissions are written `rwxr-xr-x`, not in octal | 2026-12-26 | [item 439](spec-questions.md#item-439) |
 | What a C function writes through a pointer comes back as fields of a struct | 2026-12-26 | [item 440](spec-questions.md#item-440) |
 | A TOML document keeps its text, and changes touch only their own bytes | 2026-12-26 | [item 441](spec-questions.md#item-441) |
+| `under_around` follows the nearest widget around with `under`, not a named place | 2026-12-26 | [item 449](spec-questions.md#item-449) |
+| `security_headers` lets the scripts Destrier writes in a page run, by their hashes | 2026-12-26 | [item 445](spec-questions.md#item-445) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

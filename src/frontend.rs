@@ -255,6 +255,27 @@ fn write_packed(folder: &Path, built: &Built) -> Result<(), String> {
     Ok(())
 }
 
+/// The hashes of the scripts in the pages a server answers with, for
+/// `security_headers`: read in pages without their content, which could hold
+/// a script of someone else's.
+fn page_scripts(name: &str, reload: Option<u16>, head: &PageHead) -> Vec<String> {
+    let room = driver::Ready {
+        head: "\u{1}",
+        view: "\u{2}",
+        language: Some("\u{3}"),
+    };
+    let mut hashes = Vec::new();
+    for ready in [None, Some(&room)] {
+        let html = driver::page_html(name, reload, head, "/", ready);
+        for hash in head::script_hashes(&html) {
+            if !hashes.contains(&hash) {
+                hashes.push(hash);
+            }
+        }
+    }
+    hashes
+}
+
 /// The files a server keeps in the program, each followed by itself
 /// compressed (`!gzip` and its path) when that is worth it.
 pub fn with_packed(files: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
@@ -1012,6 +1033,12 @@ pub fn embedded_files(
             files.push(("!routes".to_string(), built.paths.join("\n").into_bytes()));
         }
         let name = &built.name;
+        files.push((
+            "!scripts".to_string(),
+            page_scripts(name, reload, &built.head)
+                .join(" ")
+                .into_bytes(),
+        ));
         // The page without content, for the paths not rendered ahead (`/`
         // too when it is not: deep links are served this page).
         if !built.ready.iter().any(|ready| ready.path == "/") {

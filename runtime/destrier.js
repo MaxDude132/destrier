@@ -650,7 +650,7 @@ function pressForApp(element, happened, send) {
     (["INPUT", "TEXTAREA", "SELECT"].includes(String(target.tagName).toUpperCase()) &&
       !["checkbox", "button", "submit"].includes(target.type)) ||
     Boolean(target.classList?.contains("ui-grip"));
-  if (!shortcut && (uses || drawingForKeys(target))) return;
+  if (!shortcut && (uses || drawingForKeys(target) || boardOf(happened))) return;
   const key = graphicsKey(happened);
   if (!uses && !shortcut && ["Left", "Right", "Up", "Down"].includes(key)) happened.preventDefault();
   send(`event ${element.__destrier.keydown}\n${pressLines(happened)}`);
@@ -1392,6 +1392,62 @@ function moveLists(root) {
     if (to === undefined) return;
     happened.preventDefault();
     if (to !== index && to >= 0 && to < rows.length) move(grip, to, true);
+  });
+}
+
+// What has the focus in a grid whose widgets the arrow keys go through
+// (`grid(arrow_keys = true)`), when `happened` is one of its keys that the
+// widget has no use for itself.
+function boardOf(happened) {
+  if (happened.ctrlKey || happened.metaKey || happened.altKey || happened.shiftKey) return null;
+  if (!["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End"].includes(happened.key)) return null;
+  const target = happened.target;
+  const board = target?.closest?.("[data-arrows]");
+  if (!board || board === target) return null;
+  const tag = String(target.tagName).toUpperCase();
+  const uses =
+    ["TEXTAREA", "SELECT", "VIDEO", "AUDIO"].includes(tag) ||
+    (tag === "INPUT" && !["checkbox", "button", "submit"].includes(target.type)) ||
+    target.classList?.contains("ui-grip") ||
+    drawingForKeys(target);
+  return uses ? null : board;
+}
+
+// Moves the focus in a grid to the nearest widget in an arrow's direction,
+// first of those level with the one that has it, or to the first or last
+// (next_on_board of library/ui.dst is the same for windows).
+function moveOnBoards(root) {
+  document.addEventListener("keydown", (happened) => {
+    const board = root.contains(happened.target) ? boardOf(happened) : null;
+    if (!board) return;
+    happened.preventDefault();
+    const from = happened.target;
+    // (Those of a grid inside it with keys of its own are not its own.)
+    const others = tabStops(board).filter((each) => each.closest("[data-arrows]") === board);
+    if (happened.key === "Home" || happened.key === "End") {
+      others[happened.key === "Home" ? 0 : others.length - 1]?.focus();
+      return;
+    }
+    const [across, down] = {
+      ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1],
+    }[happened.key];
+    const here = from.getBoundingClientRect();
+    let best = null;
+    for (const each of others) {
+      if (each === from) continue;
+      const box = each.getBoundingClientRect();
+      const x = box.left + box.width / 2 - here.left - here.width / 2;
+      const y = box.top + box.height / 2 - here.top - here.height / 2;
+      const ahead = x * across + y * down;
+      if (ahead <= 0.5) continue;
+      const aside = Math.abs(x * down + y * across);
+      const level = aside < (across === 0 ? box.width + here.width : box.height + here.height) / 2 - 0.5;
+      const distance = ahead * ahead + aside * aside;
+      if (!best || (level && !best.level) || (level === best.level && distance < best.distance)) {
+        best = { each, level, distance };
+      }
+    }
+    best?.each.focus();
   });
 }
 
@@ -5004,6 +5060,7 @@ export async function run(url, root) {
     closeMenus(root);
     keepTabInDialogs(root);
     moveLists(root);
+    moveOnBoards(root);
     listenForDrawingKeys(root, send);
   }
   // Files dropped beside the page's drop zones (`on_drop`) are not opened
