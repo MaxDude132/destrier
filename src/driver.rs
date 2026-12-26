@@ -84,6 +84,8 @@ const IMAGES_RUNTIME: &str = include_str!("../runtime/images.c");
 
 /// The `zip` module: DEFLATE both ways, CRC-32 and the parts of an archive.
 const ZIP_RUNTIME: &str = include_str!("../runtime/zip.c");
+/// The `html` module: pages read forgivingly.
+const HTML_RUNTIME: &str = include_str!("../runtime/html.c");
 const STB_IMAGE_WRITE_HEADER: &str = include_str!("../runtime/stb/stb_image_write.h");
 const CGLTF_HEADER: &str = include_str!("../runtime/stb/cgltf.h");
 const STB_TRUETYPE_HEADER: &str = include_str!("../runtime/stb/stb_truetype.h");
@@ -923,6 +925,8 @@ struct Uses {
     images: bool,
     /// ZIP archives (`zip` module): zip.c.
     zip: bool,
+    /// Pages read (`html` module): html.c.
+    html: bool,
     graphics: bool,
     /// The websocket client: the `http` module's `WebSocket`, and every
     /// app's window (an app may open sockets).
@@ -989,6 +993,7 @@ impl Uses {
             metrics: module.get_function("destrier_metrics_run").is_some(),
             images: module.get_function("destrier_image_run").is_some(),
             zip: module.get_function("destrier_zip_run").is_some(),
+            html: module.get_function("destrier_html_run").is_some(),
             redis: [
                 "destrier_redis_run",
                 "destrier_redis_listen",
@@ -1033,6 +1038,7 @@ impl Uses {
             (self.redis, 'r'),
             (self.images, 'i'),
             (self.zip, 'z'),
+            (self.html, 'h'),
             (self.graphics, 'g'),
             (self.websocket, 'w'),
             (self.network, 't'),
@@ -1056,6 +1062,7 @@ impl Uses {
             redis: text.contains('r'),
             images: text.contains('i'),
             zip: text.contains('z'),
+            html: text.contains('h'),
             graphics: text.contains('g'),
             websocket: text.contains('w'),
             network: text.contains('t'),
@@ -1480,6 +1487,11 @@ impl RuntimeSource {
             source.push_str("\n#include \"zip.c\"\n");
             parts.push(("zip.c", ZIP_RUNTIME));
             flags.push("-DDESTRIER_ZIP".into());
+        }
+        if uses.html {
+            source.push_str("\n#include \"html.c\"\n");
+            parts.push(("html.c", HTML_RUNTIME));
+            flags.push("-DDESTRIER_HTML".into());
         }
         // Before sound.c, for a reason of its own (below).
         if uses.graphics || uses.sound_player {
@@ -2443,9 +2455,9 @@ fn without_comments(script: &str) -> String {
 
 /// The modules a page cannot use: they need files, a network server or the
 /// process (spec item: what runs in the browser).
-pub const NOT_IN_BROWSER: [&str; 17] = [
+pub const NOT_IN_BROWSER: [&str; 18] = [
     "files", "system", "sql", "server", "http", "security", "metrics", "trace", "mail", "storage",
-    "oauth", "log", "hashing", "images", "push", "network", "updates",
+    "oauth", "log", "hashing", "images", "push", "network", "updates", "html",
 ];
 
 /// What a page's renderer gives for one path: the head's HTML (its title,

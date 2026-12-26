@@ -31,6 +31,7 @@
   - [JSON](library/json.md)
   - [Validation](library/validation.md)
   - [HTTP requests](library/http.md)
+  - [HTML pages](library/html.md)
   - [Connections and packets](library/network.md)
   - [System](library/system.md)
   - [Command-line options](library/cli.md)

@@ -1780,7 +1780,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 pointer_return.fn_type(&[pointer], false)
             }
             "destrier_hash_run" => pointer_return.fn_type(&[pointer; 3], false),
-            "destrier_image_run" | "destrier_zip_run" => {
+            "destrier_image_run" | "destrier_zip_run" | "destrier_html_run" => {
                 pointer_return.fn_type(&[pointer; 2], false)
             }
             "destrier_regex_run" => {

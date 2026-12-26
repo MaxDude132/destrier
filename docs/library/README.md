@@ -15,6 +15,7 @@ Destrier's standard library comes in two parts.
 - [Random numbers and time](random-and-time.md): the `random` module (seeded generators as values) and the `time` module (instants, durations, dates, time zones, `now` and `sleep`).
 - [JSON](json.md): the `json` module, typed (`parse<User>`, `to_json`) and untyped (the `Json` enum).
 - [HTTP](http.md): the `http` module (`get`, `post`, `put`, `delete`, `send`).
+- [HTML pages](html.md): the `html` module (`read_html`, `decode_html`, `unescape`).
 - [Connections and packets](network.md): the `network` module (TCP connections with or without TLS, listening on a port, UDP packets).
 - [Web servers](server.md): the `server` module (FastAPI-style apps: routes declared with annotations, parameters read and checked from the request, JSON answers, dependencies, middleware, websockets, OpenAPI docs, forms and uploads checked by their bytes, a media folder, sessions and signing in, CORS, rate limits).
 - [Widgets: one interface for every target](ui.md): the `ui` module (one widget set for every target: layout, text, images, buttons and links, structure widgets, `Style` values and a `Theme` with dark mode, Elm style apps with routes and a head; on the web, semantic HTML with a generated stylesheet, rendered ahead; `app.test()` clicking widgets).

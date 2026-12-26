@@ -1606,7 +1606,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "url_escape" | "url_unescape" => vec!["text".into()],
             "hash_run" => vec!["algorithm".into(), "secret".into(), "data".into()],
             "image_run" => vec!["request".into(), "image".into()],
-            "zip_run" => vec!["request".into(), "data".into()],
+            "zip_run" | "html_run" => vec!["request".into(), "data".into()],
             "server_state" | "security_run" | "mail_run" | "metrics_run" | "log_run"
             | "socket_run" => {
                 vec!["operation".into(), "arguments".into()]
@@ -2025,7 +2025,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::List(Rc::new(CType::Int)),
                 }
             }
-            "image_run" | "zip_run" => {
+            "image_run" | "zip_run" | "html_run" => {
                 let [request, data] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
                 let answer = self.call_runtime_value(
                     &format!("destrier_{name}"),

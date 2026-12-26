@@ -1,0 +1,203 @@
+// Pages written by others, read for what is in them: a title, `meta` tags,
+// links, the data in a script.
+//
+//     from html import read_html, decode_html
+//
+//     answer = send(Request.get(address).with(public_only = true, body_limit = 3000000))!
+//     page = read_html(decode_html(answer.body, answer.header("content-type") ?? ""))
+//     title = page.meta("og:title") ?? page.title()
+//
+// Reading never fails: a page that is not valid HTML, as most are not, gives
+// what can be read of it.
+
+from json import parse
+
+// An element of a page: `tag`, in small letters, its attributes, and what is
+// in it. The page itself is one without a tag, and so is a piece of text,
+// its `words`.
+class Element {
+    tag: String = ""
+    words: String = ""
+    // By name in small letters; `<input disabled>` has `disabled` as "".
+    attributes: Map<String, String> = Map()
+    children: List<Element> = []
+
+    // The value of an attribute, none when the element does not have it.
+    fun attribute(name: String) -> String? {
+        self.attributes.get(name.lowercase())
+    }
+
+    // The first element inside this one, at any depth, that is a `tag` (""
+    // for any), has the attribute `having` and the value `of` for it (none
+    // for any).
+    fun find(tag: String = "", having: String = "", of: String? = none) -> Element? {
+        wanted = Wanted(tag.lowercase(), having.lowercase(), of)
+        first_in(self.children, wanted)
+    }
+
+    // All of them, in the page's order.
+    fun find_all(tag: String = "", having: String = "", of: String? = none) -> List<Element> {
+        all_in(self.children, Wanted(tag.lowercase(), having.lowercase(), of))
+    }
+
+    // The text a reader sees in it: scripts and styles left out, each run of
+    // spaces and line ends as one space. Of a `script` or a `style` itself,
+    // its code as it is written.
+    fun text() -> String {
+        if is_code(self) {
+            return self.children.map(own_words).join("")
+        }
+        plain(html_run("spaces", shown_text(self).to_bytes()))
+    }
+
+    // What the page's `<title>` says, "" without one.
+    fun title() -> String {
+        found = self.find("title")
+        found? { found.text() } else { "" }
+    }
+
+    // The `content` of the first `meta` tag so named, by its `property`
+    // (`og:title`), its `name` (`description`) or its `itemprop`; none
+    // without one, or when it is empty.
+    fun meta(name: String) -> String? {
+        wanted = name.lowercase()
+        fun named(tag: Element) -> Bool {
+            fun says(key: String) -> Bool {
+                given = tag.attribute(key)
+                given? { given.trim().lowercase() == wanted } else { false }
+            }
+            says("property") || says("name") || says("itemprop")
+        }
+        fun content(tag: Element) -> String? {
+            given = (tag.attribute("content") ?? "").trim()
+            if given.is_empty() { none } else { given }
+        }
+        self.find_all("meta", having = "content").filter(named).map(content).present().first()
+    }
+}
+
+// The page `text` holds. At most `max_size` characters of it are read. Its
+// elements are never more than 180 deep: deeper ones are laid beside each
+// other.
+fun read_html(text: String, max_size: Int = 5000000) -> Element {
+    read = if text.length() > max_size { text.slice(0, max_size) } else { text }
+    match parse<Element>(plain(html_run("tree", read.to_bytes()))) {
+        Failure(error) => panic("html: {error.message}")
+        page => page
+    }
+}
+
+// The text of a page's bytes. Its encoding is what its first bytes say, or
+// `content_type` (the answer's header, "text/html; charset=iso-8859-1"), or
+// the page's own `<meta charset>`; when none does, UTF-8 if the bytes are
+// that, else Windows-1252. UTF-8, UTF-16, Windows-1252, ISO-8859-1 and
+// ISO-8859-15 are read. Bytes that are no text become "�".
+fun decode_html(bytes: Bytes, content_type: String = "") -> String {
+    plain(html_run("decode {content_type}", bytes))
+}
+
+// `text` with its character references as what they stand for: `&amp;` as
+// `&`, `&eacute;` and `&#233;` as `é`.
+fun unescape(text: String) -> String {
+    plain(html_run("unescape", text.to_bytes()))
+}
+
+// What `find` looks for.
+private class Wanted {
+    tag: String
+    having: String
+    of: String?
+
+    fun fits(element: Element) -> Bool {
+        if element.tag.is_empty() || !self.tag.is_empty() && element.tag != self.tag {
+            return false
+        }
+        if self.having.is_empty() {
+            return true
+        }
+        given = element.attributes.get(self.having) ?? return false
+        of = self.of
+        of? { given == of } else { true }
+    }
+}
+
+private fun first_in(elements: List<Element>, wanted: Wanted) -> Element? {
+    for element in elements {
+        if wanted.fits(element) {
+            return element
+        }
+        inside = first_in(element.children, wanted)
+        inside? {
+            return inside
+        }
+    }
+    none
+}
+
+private fun all_in(elements: List<Element>, wanted: Wanted) -> List<Element> {
+    fun here(element: Element) -> List<Element> {
+        inside = all_in(element.children, wanted)
+        if wanted.fits(element) { [element] + inside } else { inside }
+    }
+    elements.flat_map(here)
+}
+
+private fun is_code(element: Element) -> Bool {
+    element.tag == "script" || element.tag == "style"
+}
+
+private fun own_words(element: Element) -> String {
+    element.words
+}
+
+// The elements that go on in the line they are in; the others stand apart.
+private fun in_line(tag: String) -> Bool {
+    [
+        "",
+        "a",
+        "abbr",
+        "b",
+        "bdi",
+        "bdo",
+        "cite",
+        "code",
+        "data",
+        "del",
+        "dfn",
+        "em",
+        "font",
+        "i",
+        "ins",
+        "kbd",
+        "label",
+        "mark",
+        "q",
+        "s",
+        "samp",
+        "small",
+        "span",
+        "strong",
+        "sub",
+        "sup",
+        "time",
+        "u",
+        "var",
+        "wbr",
+    ].contains(tag)
+}
+
+private fun shown_text(element: Element) -> String {
+    if is_code(element) || element.tag == "template" {
+        return ""
+    }
+    inside = element.words + element.children.map(shown_text).join("")
+    if in_line(element.tag) { inside } else { " {inside} " }
+}
+
+// The runtime's answer, which is UTF-8.
+private fun plain(bytes: Bytes) -> String {
+    match bytes.to_text() {
+        Failure(_) => ""
+        text => text
+    }
+}

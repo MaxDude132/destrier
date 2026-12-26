@@ -2855,3 +2855,13 @@ Build step 5 (the thread pool) needed these.
     - **The address connected to is checked**, by libcurl's hook for opening a socket (and in the runtime's own client where it connects), so a name that changes its answer in between does not get through. Of IPv6, only what is given out counts as public (2000::/3), and NAT64 addresses of public IPv4 ones. IPv4-mapped addresses are always refused.
     - **No proxy**: one would look the name up itself.
     - **Tests:** `a_request_keeps_to_its_limits` in `tests/http.rs`, run with libcurl, and by hand with the runtime's own client.
+426. **Reading HTML (issue #487).** Built on 2026-12-26: a module `html` with `read_html`, `decode_html` and `unescape`.
+    - **A tree rather than a stream of tags**, searched by tag, attribute and value. `title()` and `meta(name)` are there because nearly every use begins with them.
+    - **Not the standard's repairs**: end tags left out, raw text and named references are read as the HTML standard says; misplaced tables and crossed formatting are not put right.
+    - **Limits:** 180 levels, then elements are laid side by side; 5,000,000 characters, or `max_size`. The time grows with the page's length alone.
+    - **Not in pages** built for the browser.
+    - **Tests:** `html_pages.dst` in `tests/cases/run`; 450,000 random pages through runtime/html.c with the address and undefined behavior checkers.
+427. **Functions that go down a tree.** Fixed on 2026-12-26, found while building item 426.
+    - The compiler never finished on a function going down a class that holds itself, when it called a function kept in each level or returned an element it found: what it acts on was one level longer each time. Past 8 fields and elements from a parameter, it is now taken to be anything, which only makes statements wait.
+    - Reading JSON into a class that holds itself through a field with a default took twice as long with each level, when the runtime could not read the class by itself (a map in it, say). Each field is now read once.
+    - **Tests:** `tree_walks.dst` in `tests/cases/run`.

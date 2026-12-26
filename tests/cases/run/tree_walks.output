@@ -1,0 +1,9 @@
+hello
+bye
+hello
+bye
+hello
+bye
+not found
+61 folder 1
+$.folders[0].name: expected text, found the number 1

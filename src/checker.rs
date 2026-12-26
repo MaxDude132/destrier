@@ -6855,6 +6855,13 @@ impl Checker {
                 ],
                 Type::Bytes,
             ),
+            "html_run" => (
+                vec![
+                    ("request".to_string(), Type::String),
+                    ("data".to_string(), Type::Bytes),
+                ],
+                Type::Bytes,
+            ),
             "zip_run" => (
                 vec![
                     ("request".to_string(), Type::String),

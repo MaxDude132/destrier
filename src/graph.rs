@@ -795,6 +795,11 @@ struct Skeleton {
 /// How deep classes and values are followed into fields and list elements.
 const DEPTH: usize = 3;
 
+/// The most fields and elements a summary follows from a parameter. A
+/// function going down a tree finds a longer path each time it is analyzed:
+/// past this one, what is there is unknown, which is always safe.
+const LONGEST_PATH: usize = 8;
+
 #[derive(Clone, Debug, Default, PartialEq)]
 struct Summary {
     /// Targets acted on by a call.
@@ -887,6 +892,29 @@ impl Abstract {
                 .map(|element| Arc::new((*element).clone().truncate(depth - 1)));
         }
         self
+    }
+
+    /// Forgets which part of a parameter it comes from, when that is further
+    /// than [`LONGEST_PATH`], so that summaries stay finite.
+    fn forget_far(self) -> Abstract {
+        if self.origin.as_ref().is_some_and(Access::is_far) {
+            return Abstract::any();
+        }
+        if self.fields.is_empty() && self.element.is_none() {
+            return self;
+        }
+        Abstract {
+            fields: self
+                .fields
+                .iter()
+                .map(|(name, field)| (name.clone(), field.clone().forget_far()))
+                .collect::<BTreeMap<_, _>>()
+                .into(),
+            element: self
+                .element
+                .map(|element| Arc::new((*element).clone().forget_far())),
+            ..self
+        }
     }
 
     /// Whether anything is known deeper than `depth` fields or elements.
@@ -1018,6 +1046,7 @@ pub fn acts_on_nothing(short: &str) -> bool {
         | "url_unescape"
         | "image_run"
         | "zip_run"
+        | "html_run"
         // The rows read together: a cache of what the program reads,
         // whose reads count as the table reads that fill it.
         | "sql_batch_new"
@@ -1040,6 +1069,10 @@ impl Access {
             path,
             method: None,
         }
+    }
+
+    fn is_far(&self) -> bool {
+        self.path.len() > LONGEST_PATH
     }
 
     fn with_method(&self, method: &str) -> Access {
@@ -1320,8 +1353,11 @@ impl<'a> Analyzer<'a> {
             None => value.value,
         };
         let summary = Summary {
-            effects: forget_locals(&value.effects),
-            returns: returned.map_targets(&forget_locals).truncate(DEPTH),
+            effects: forget_far(&forget_locals(&value.effects)),
+            returns: returned
+                .map_targets(&|targets| forget_far(&forget_locals(targets)))
+                .truncate(DEPTH)
+                .forget_far(),
         };
         (summary, graph)
     }
@@ -3666,7 +3702,17 @@ fn forget_locals(targets: &Targets) -> Targets {
         .collect()
 }
 
-/// A value seen from outside a block: the bindings made inside it are gone.
+/// What far parts of the parameters do is not followed: it may be anything.
+fn forget_far(targets: &Targets) -> Targets {
+    targets
+        .iter()
+        .map(|target| match target {
+            Target::Argument(access) if access.is_far() => Target::Any,
+            other => other.clone(),
+        })
+        .collect()
+}
+
 /// `()`, `Unit` or `Unit ! E`: a type whose function throws its last value
 /// away.
 fn is_unit_type(ty: &TypeExpression) -> bool {
@@ -3678,6 +3724,7 @@ fn is_unit_type(ty: &TypeExpression) -> bool {
     }
 }
 
+/// A value seen from outside a block: the bindings made inside it are gone.
 fn forget_scope(value: Value, scope: &HashMap<String, Local>) -> Value {
     // Most blocks act on no file or address named by a binding.
     let named = |target: &Target| {

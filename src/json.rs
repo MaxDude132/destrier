@@ -423,6 +423,7 @@ impl Generator<'_> {
                 let has_field = self.helper("has_field");
                 let at = self.helper("at");
                 let mut checks = Vec::new();
+                let mut read_fields = Vec::new();
                 for (index, (field, field_type)) in class_fields.iter().enumerate() {
                     if field.contains('#') {
                         continue;
@@ -432,29 +433,26 @@ impl Generator<'_> {
                         format!("{at}({read}({field_of}(fields, \"{field}\")), \".{field}\")");
                     if index < required {
                         let _ = writeln!(body, "    read{index} = {read}");
-                        checks.push(format!("{errors}(read{index})"));
                     } else {
+                        // Read once, like the others: a class that holds
+                        // itself would double the work with each level.
+                        let field_text = self.type_text(field_type);
                         let error_type = self.helper("JsonError");
+                        let given = self.helper("given_field");
                         let _ = writeln!(
                             body,
-                            "    empty{index}: List<{error_type}> = []\n    check{index} = if {has_field}(fields, \"{field}\") {{ {errors}({read}) }} else {{ empty{index} }}"
+                            "    read{index}: List<{field_text}> ! {error_type} = if {has_field}(fields, \"{field}\") {{ {given}({read}) }} else {{ [] }}"
                         );
-                        checks.push(format!("check{index}"));
                     }
+                    checks.push(format!("{errors}(read{index})"));
+                    read_fields.push(index);
                 }
                 // The problems are gathered only when there are some.
                 if !checks.is_empty() {
                     let is_failure = self.helper("is_failure");
-                    let tests: Vec<String> = checks
+                    let tests: Vec<String> = read_fields
                         .iter()
-                        .enumerate()
-                        .map(|(index, check)| {
-                            if index < required {
-                                format!("{is_failure}(read{index})")
-                            } else {
-                                format!("!{check}.is_empty()")
-                            }
-                        })
+                        .map(|index| format!("{is_failure}(read{index})"))
                         .collect();
                     let _ = writeln!(
                         body,
@@ -464,13 +462,7 @@ impl Generator<'_> {
                     );
                 }
                 let mut arguments = Vec::new();
-                for (index, (field, field_type)) in class_fields.iter().enumerate() {
-                    let read = if field.contains('#') {
-                        String::new()
-                    } else {
-                        self.reader(field_type)
-                    };
-                    let at = self.helper("at");
+                for (index, (field, _)) in class_fields.iter().enumerate() {
                     if index == required {
                         let constructor = self.constructor(*id);
                         let _ = writeln!(
@@ -482,9 +474,10 @@ impl Generator<'_> {
                     if field.contains('#') {
                         let _ = writeln!(body, "    field{index} = defaulted.{field}");
                     } else if index >= required {
+                        let or_default = self.helper("or_default");
                         let _ = writeln!(
                             body,
-                            "    field{index} = if {has_field}(fields, \"{field}\") {{ {at}({read}({field_of}(fields, \"{field}\")), \".{field}\")! }} else {{ defaulted.{field} }}"
+                            "    field{index} = {or_default}(read{index}!, defaulted.{field})"
                         );
                     } else {
                         let _ = writeln!(body, "    field{index} = read{index}!");
