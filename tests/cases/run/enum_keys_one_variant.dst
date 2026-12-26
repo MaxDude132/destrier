@@ -1,0 +1,37 @@
+// A map or set made with one variant takes the others of its enum.
+enum Level {
+    Low
+    High
+    Custom { value: Int }
+}
+fun one<K>(key: K) -> Set<K> {
+    Set(key)
+}
+fun always(number: Int) -> Level {
+    Level.Low
+}
+s: Set<Level> = one(Level.Low)
+print(s.contains(Level.High))
+groups = [1, 2].group_by(always)
+print(groups.get(Level.High) is none)
+print((groups.get(Level.Low) ?? []).length())
+pairs = Map((Level.Low -> 3) -> "three")
+print(pairs[Level.Low -> 3]!)
+print(pairs.contains_key(Level.High -> 3))
+other = ["a" -> Level.Low].map(swap).to_map()
+fun swap(pair: Pair<String, Level>) -> Pair<Level, String> {
+    pair.second -> pair.first
+}
+print((other.get(Level.Custom(2)) ?? "-") + (other.get(Level.Low) ?? "-"))
+print((1..3).map(always).to_set().contains(Level.Custom(1)))
+m = Map(Level.Low -> 1)
+for entry in m.with(Level.Custom(4), 2).entries() {
+    match entry.first {
+        Level.Low => print("low")
+        Level.High => print("high")
+        Level.Custom { value: number } => print(number)
+    }
+}
+t = [Level.Low -> 1].to_map()
+print(t.get(Level.High) ?? -1)
+print([Level.Low].to_set().union([Level.High].to_set()).length())

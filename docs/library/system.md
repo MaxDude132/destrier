@@ -1,11 +1,16 @@
 # System
 
-`from system import arguments, environment, exit, run, run_all, start, Command, Output, Process, RunError`
+`from system import arguments, environment, current_folder, program_path, system_name, processor_name, read_input, write_output, exit, run, run_all, start, Command, Output, Process, RunError`
 
 | Function | Gives | Notes |
 | --- | --- | --- |
 | `arguments()` | `List<String>` | The command-line arguments given after the program's name; empty when there are none |
 | `environment(name)` | `String?` | The value of an environment variable; `none` when it is not set (an empty value is `""`) |
+| `current_folder()` | `String` | The folder the program was started from, which relative paths start at |
+| `program_path()` | `String` | The file of the running program itself |
+| `system_name()`, `processor_name()` | `String` | `linux`, `macos`, `windows`, `android`, `ios`, or `browser` in a page; `x86_64`, `aarch64`... |
+| `read_input(count)` | `Bytes` | `count` bytes of the input, waiting for them; fewer at its end |
+| `write_output(contents)` | `Unit` | Writes text or bytes to the output as they are, with no line break |
 | `exit(code)` | never returns | Stops the program with an exit code from 0 to 255 |
 | `run(program, arguments, ...)` | `Output ! RunError` | Runs another program and waits for it |
 | `run_all(commands)` | `List<Output> ! RunError` | Runs several programs at the same time and waits for all of them |
@@ -41,6 +46,30 @@ print("reading {path}")
 
 ```text output
 reading notes.txt
+```
+
+## Exact input and output
+
+`print` ends its line, and `read_line` reads one. A program that talks to another one often needs neither: a prompt stays on its line, and a protocol says how many bytes come next. `write_output(contents)` writes text or bytes as they are, in order with `print`'s lines, at once. `read_input(count)` waits for that many bytes and gives them, fewer when the input ends first. It goes on from where `read_line` stopped, so a header can be read by line and its body by size, as language servers do:
+
+```destrier
+from system import read_input, write_output
+
+fun answer(body: String) {
+    write_output("Content-Length: {body.to_bytes().length()}\n\n{body}")
+}
+
+header = read_line() ?? "Content-Length: 0"
+size = (header.split(": ").last() ?? "").to_int() ?? 0
+read_line() ?? ""
+body = read_input(size)
+answer("got {body.length()} bytes")
+```
+
+```text output
+Content-Length: 11
+
+got 0 bytes
 ```
 
 ## Error output: `eprint`

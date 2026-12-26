@@ -1303,12 +1303,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 self.retype_empty_collection(value, target, span)
             }
             (CType::Map(key, element), CType::Map(actual_key, actual))
-                if key == actual_key && self.list_items_convert(actual, element) =>
+                if self.list_items_convert(actual_key, key)
+                    && self.list_items_convert(actual, element) =>
             {
-                // A copy with each value converted: its keys and values as
-                // lists, the values converted, put in a new map.
-                let (key, element, actual) =
-                    ((**key).clone(), (**element).clone(), (**actual).clone());
+                // A copy with each key and value converted: both as lists,
+                // their items converted, put in a new map.
+                let (key, actual_key) = ((**key).clone(), (**actual_key).clone());
+                let (element, actual) = ((**element).clone(), (**actual).clone());
                 let keys = self.call_runtime_value(
                     "destrier_map_list",
                     &[
@@ -1322,6 +1323,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 )?;
                 let values =
                     self.convert_list(values.into_pointer_value(), &actual, &element, span)?;
+                let keys = if key == actual_key {
+                    keys
+                } else {
+                    self.convert_list(keys.into_pointer_value(), &actual_key, &key, span)?
+                        .into()
+                };
                 let empty = self.new_map(&key, Some(&element), span)?;
                 let copy = self
                     .call_runtime_value("destrier_map_from_lists", &[empty, keys, values.into()])?;
@@ -2653,11 +2660,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             Type::Unit => CType::Unit,
             Type::List(element) => CType::List(Rc::new(self.concretize(element)?)),
             Type::Generator(element) => CType::Generator(Rc::new(self.concretize(element)?)),
-            Type::Set(element) => CType::Set(Rc::new(self.concretize(element)?)),
-            Type::Map(key, value) => CType::Map(
-                Rc::new(self.concretize(key)?),
-                Rc::new(self.concretize(value)?),
-            ),
+            Type::Set(element) => {
+                let element = self.concretize(element)?;
+                CType::Set(Rc::new(self.key_of(element)))
+            }
+            Type::Map(key, value) => {
+                let key = self.concretize(key)?;
+                CType::Map(Rc::new(self.key_of(key)), Rc::new(self.concretize(value)?))
+            }
             Type::Optional(inner) => CType::optional(self.concretize(inner)?),
             Type::Fallible(success, error) => {
                 CType::fallible(self.concretize(success)?, self.concretize(error)?)
@@ -2827,6 +2837,40 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 _ => actual.clone(),
             },
         })
+    }
+
+    /// The concrete type of the keys of a map, or of the items of a set,
+    /// made with one of type `ty`: a variant is a value of its enum there
+    /// (see `Types::key_of`).
+    pub(super) fn key_of(&mut self, ty: CType) -> CType {
+        match &ty {
+            CType::Class(instance) if self.is_pair_instance(*instance) => {
+                let template = match self.checked.types.class_arguments(self.class_of(*instance)) {
+                    Some((template, _)) => template,
+                    None => self.class_of(*instance),
+                };
+                let fields = self.instances[*instance].fields.clone();
+                let keys: Vec<CType> = fields
+                    .iter()
+                    .map(|field| self.key_of(field.clone()))
+                    .collect();
+                if keys == fields {
+                    return ty;
+                }
+                self.generic_instance(template, keys)
+                    .map_or(ty, CType::Class)
+            }
+            CType::Class(instance) => {
+                let own = Type::Class(self.class_of(*instance));
+                match self.checked.types.enum_of(&own) {
+                    Some(id) => self.concretize(&Type::Enum(id)).unwrap_or(ty),
+                    None => ty,
+                }
+            }
+            CType::List(item) => CType::List(Rc::new(self.key_of((**item).clone()))),
+            CType::Optional(inner) => CType::optional(self.key_of((**inner).clone())),
+            _ => ty,
+        }
     }
 
     /// The concrete type of a collection's items declared as `declared`,

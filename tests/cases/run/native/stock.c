@@ -32,9 +32,12 @@ void item_free(Item *item) {
 }
 
 // Returns nothing: every answer is written.
-void divide(int32_t *quotient, int32_t number, int32_t *rest, int32_t by, float *exact, bool *even) {
+void divide(int32_t *quotient, int32_t number, int32_t *rest, int32_t by, bool *even) {
     *quotient = number / by;
     *rest = number % by;
-    *exact = (float)number / (float)by;
     *even = number % by == 0;
+}
+
+void halve(int32_t number, float *half) {
+    *half = (float)number / 2;
 }

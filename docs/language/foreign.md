@@ -42,7 +42,7 @@ machine. The program passes and receives Destrier values:
 | `Pointer` | `void *` | `Pointer` |
 | a handle's name | `void *` | the handle |
 | a struct's name | the struct, by value | the struct's class |
-| `List<Int32>`, `List<Float>`... | a pointer to an array | `List<Int>`, `List<Float>` |
+| `List<Int32>`, `List<Pointer>`... | a pointer to an array | `List<Int>`, `List<Pointer>`... |
 | a callback's name | a function pointer | a function |
 
 Use `Int32` for C's `int` and `Int64` for `long` on 64-bit Linux and macOS. A
@@ -162,7 +162,7 @@ their C types: `Point(x = 1.0, y = 2.0)`, `point.x`. A field is a number,
 `Bool` or `Pointer`; a number C's field can't hold fails the call, as an
 argument would.
 
-`List<Int32>` (or any other number type) takes a list, copied into a C array
+`List<Int32>` (or any other number type, or `Pointer`) takes a list, copied into a C array
 for the call and freed after it; what C writes into the array is not copied
 back. C gets no length with an array: pass it as another argument. A C
 function can't give a list.
@@ -233,6 +233,78 @@ print(sum_with(4, square)!)
 C's own `qsort` takes a callback with `Pointer`s to the elements:
 `callback Compare(a: Pointer, b: Pointer) -> Int32` and `fun sort(base:
 Pointer, count: Size, width: Size, compare: Compare) = "qsort"`.
+
+## Output parameters
+
+Many C functions return a status and write what they made through a pointer
+they are given: `int open(const char *name, Database **database)`. Declare
+such a parameter `out`, with the type of what is written. The call does not
+take it: it gives a struct of the block, with a field of its name and type for
+each `out` parameter, and a field `result` for what the C function returns
+(left out when it returns nothing).
+
+```destrier file=native/shelf.c
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+
+typedef struct Book { int64_t pages; } Book;
+
+// Gives 0 and a book, or 1.
+int32_t book_open(int64_t pages, Book **book) {
+    if (pages <= 0) {
+        return 1;
+    }
+    *book = malloc(sizeof **book);
+    (*book)->pages = pages;
+    return 0;
+}
+
+int64_t shelf_pages(Book *const *books, size_t count) {
+    int64_t total = 0;
+    for (size_t index = 0; index < count; index++) {
+        total += books[index]->pages;
+    }
+    return total;
+}
+
+void book_close(Book *book) {
+    free(book);
+}
+```
+
+```destrier
+foreign "./native/shelf.c" {
+    struct Opened { result: Int32, book: Pointer }
+    fun open(pages: Int64, out book: Pointer) -> Opened = "book_open"
+    fun pages(books: List<Pointer>, count: Size) -> Int64 = "shelf_pages"
+    fun close(book: Pointer) = "book_close"
+}
+
+fun opened(pages: Int) -> Pointer ! ForeignError {
+    made = open(pages)!
+    if made.result != 0 {
+        fail ForeignError("book_open", "no book of {pages} pages", made.result)
+    }
+    made.book
+}
+
+books = [opened(120)!, opened(80)!]
+print(pages(books, books.length())!)
+print(open(0)!.result)
+for book in books {
+    close(book)!
+}
+```
+
+```text output
+200
+1
+```
+
+What C does not write is 0, `false` or a null pointer. An `out` parameter is a
+number, `Bool` or `Pointer`. An array that C fills is not one: give C memory
+of its own (`malloc`) and read it with a small C function.
 
 ## Order and threads
 

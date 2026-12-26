@@ -22,8 +22,9 @@ from path import join
 | `delete_folder(path)` | `Unit ! FileError` | The folder and everything in it |
 | `copy_file(path, to)` | `Unit ! FileError` | Copies one file, of any size, with its permissions; replaces `to` |
 | `move_file(path, to)` | `Unit ! FileError` | Moves or renames a file or a folder; replaces a file at `to` |
-| `file_info(path)` | `FileInfo ! FileError` | `size` in bytes, `modified` (an [`Instant`](random-and-time.md)) and `is_folder` |
+| `file_info(path)` | `FileInfo ! FileError` | `size` in bytes, `modified` (an [`Instant`](random-and-time.md)), `is_folder` and `permissions` (`rw-r--r--`) |
 | `is_folder(path)` | `Bool` | `false` for a file, and when nothing is there |
+| `set_permissions(path, permissions)` | `Unit ! FileError` | Who may read, write and run it: `"rwxr-xr-x"` is a program anyone can run. The owner, the group and everyone else, three letters each. Windows only keeps whether the owner may write |
 | `read_lines(path)` | `Generator<String ! FileError>` | The lines of a file one at a time, for files of any size |
 | `temporary_folder()` | `TemporaryFolder ! FileError` | A new empty folder, deleted by its `with` block (below) |
 

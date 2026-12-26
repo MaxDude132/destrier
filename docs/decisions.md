@@ -289,5 +289,11 @@ Every design decision, newest areas last, with the date it was made and a link t
 | Errors go to Sentry by `SENTRY_DSN`, without personal data and without a setting to add it | 2026-12-26 | [item 429](spec-questions.md#item-429) |
 | WebP comes from libwebp, bundled like SQLite | 2026-12-26 | [item 430](spec-questions.md#item-430) |
 | Links that work once are tied to what they change, with no table of tokens | 2026-12-26 | [item 431](spec-questions.md#item-431) |
+| A class asks for a written `equals` or `compare` by declaring it without a body | 2026-12-26 | [item 437](spec-questions.md#item-437) |
+| Enums are ordered by variant, then fields, and can be map keys, with nothing to declare | 2026-12-26 | [item 437](spec-questions.md#item-437) |
+| Patterns joined by `\|` bind no names | 2026-12-26 | [item 438](spec-questions.md#item-438) |
+| File permissions are written `rwxr-xr-x`, not in octal | 2026-12-26 | [item 439](spec-questions.md#item-439) |
+| What a C function writes through a pointer comes back as fields of a struct | 2026-12-26 | [item 440](spec-questions.md#item-440) |
+| A TOML document keeps its text, and changes touch only their own bytes | 2026-12-26 | [item 441](spec-questions.md#item-441) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

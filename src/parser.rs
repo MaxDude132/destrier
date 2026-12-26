@@ -3838,10 +3838,9 @@ fn resolve_handles(program: &mut Program, diagnostics: &mut Vec<Diagnostic>) {
                     let fits = matches!(
                         element.ty,
                         ForeignType::Float32 | ForeignType::Float | ForeignType::Pointer
-                    )
-                        || (element.ty.is_integer()
-                            && element.handle.is_none()
-                            && element.element.is_none());
+                    ) || (element.ty.is_integer()
+                        && element.handle.is_none()
+                        && element.element.is_none());
                     if !fits || element.optional {
                         diagnostics.push(
                             Diagnostic::error(

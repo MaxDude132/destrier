@@ -1632,11 +1632,7 @@ fn can_be_taken(ty: &CType) -> bool {
 /// `waits[later][earlier]`: whether a statement always starts after another
 /// one is done, directly or not. Edges for what the statements act on do not
 /// count: they may be released while the block runs.
-fn waits(
-    edges: &[(usize, usize, bool)],
-    reasons: &[Vec<Reason>],
-    count: usize,
-) -> Vec<Vec<bool>> {
+fn waits(edges: &[(usize, usize, bool)], reasons: &[Vec<Reason>], count: usize) -> Vec<Vec<bool>> {
     let mut waits = vec![vec![false; count]; count];
     for later in 0..count {
         for (index, (from, to, droppable)) in edges.iter().enumerate() {

@@ -196,3 +196,47 @@ origin
 1
 [(1, 2), (3, 0)]
 ```
+
+Both methods can be declared without a body: the compiler then writes them, comparing the fields one after another, in the order they are declared. A field that cannot be compared (a function, say) is an error. Declaring them is what makes a class comparable: a class without them never is.
+
+```destrier
+class Version {
+    major: Int
+    minor: Int
+
+    fun equals(other: Version) -> Bool
+    fun compare(other: Version) -> Int
+}
+
+names = Map(Version(1, 10) -> "new", Version(1, 9) -> "old")
+print(names.values())
+print(Version(2, 0) == Version(2, 0))
+```
+
+```text output
+["old", "new"]
+true
+```
+
+## Enums as keys
+
+An enum is a map key, a set item and can be sorted with nothing to declare, when its fields can. Values come in the order of the variants, then of their fields.
+
+```destrier
+enum Level {
+    Low
+    High
+    Custom { value: Int }
+}
+
+counts = Map(Level.High -> 2, Level.Custom(7) -> 1, Level.Low -> 5)
+print(counts[Level.High]!)
+print(counts.values())
+print(Set(Level.Low, Level.Low).length())
+```
+
+```text output
+2
+[5, 2, 1]
+1
+```

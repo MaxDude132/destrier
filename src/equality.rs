@@ -80,7 +80,10 @@ pub fn write_body(method: &mut Function, fields: &[Field]) -> Result<(), Diagnos
             let _ = match (plain, index == last) {
                 (true, true) => writeln!(text, "{mine} - {theirs}"),
                 (true, false) => {
-                    writeln!(text, "if {mine} != {theirs} {{ {mine} - {theirs} }} else {{")
+                    writeln!(
+                        text,
+                        "if {mine} != {theirs} {{ {mine} - {theirs} }} else {{"
+                    )
                 }
                 (false, true) => writeln!(text, "{ORDER}({mine}, {theirs})"),
                 (false, false) => writeln!(

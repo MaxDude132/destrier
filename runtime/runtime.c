@@ -12250,13 +12250,14 @@ List *destrier_list_present(List *list, const TypeInfo *value_type, ItemTaker ta
 }
 
 // Adds every item of a list to `map` (owned): pairs split into key and value
-// by `split`, or, for a set (`split` NULL), the items themselves.
+// by `split`, or, for a set, the items themselves (`split` then turns each
+// into the set's type, or is NULL when they have it).
 Map *destrier_map_from_list(Map *map, List *list, PairSplitter split) {
     for (int64_t index = 0; index < list->length; index++) {
         char *slot = element_at(list, index);
         if (split != NULL) {
             char key[map->key_type->size];
-            char value[map->value_type->size > 0 ? map->value_type->size : 1];
+            char value[map->value_type != NULL && map->value_type->size > 0 ? map->value_type->size : 1];
             split(slot, key, value);
             map = destrier_map_with_owned(map, key, value);
         } else {
@@ -12694,7 +12695,7 @@ Map *destrier_map_from_generator(Map *map, Generator *generator, PairSplitter sp
     while (iterator->next(iterator, item)) {
         if (split != NULL) {
             char key[map->key_type->size];
-            char value[map->value_type->size > 0 ? map->value_type->size : 1];
+            char value[map->value_type != NULL && map->value_type->size > 0 ? map->value_type->size : 1];
             split(item, key, value);
             map = destrier_map_with_owned(map, key, value);
             if (element->release != NULL) {

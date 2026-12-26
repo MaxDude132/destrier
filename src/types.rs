@@ -893,6 +893,25 @@ impl Types {
         }
     }
 
+    /// The type of the keys of a map, or of the items of a set, made with one
+    /// of type `ty`. One variant (`Map(Level.Low -> 1)`) makes a map of its
+    /// enum's values: another is as good a key to look up or to add.
+    pub fn key_of(&mut self, ty: &Type) -> Type {
+        match ty {
+            Type::Class(class) if self.is_pair(*class) => {
+                let Some((template, arguments)) = self.classes[*class].instance_of.clone() else {
+                    return ty.clone();
+                };
+                let arguments = arguments.iter().map(|part| self.key_of(part)).collect();
+                Type::Class(self.instantiate(template, arguments))
+            }
+            Type::Class(_) => self.enum_of(ty).map_or_else(|| ty.clone(), Type::Enum),
+            Type::List(item) => Type::List(Box::new(self.key_of(item))),
+            Type::Optional(inner) => Type::optional(self.key_of(inner)),
+            _ => ty.clone(),
+        }
+    }
+
     /// When `name` is not a member of the class itself but reaches it
     /// through an exposed field, the index of that field in `fields`.
     pub fn exposed_via(&self, class: ClassId, name: &str) -> Option<usize> {

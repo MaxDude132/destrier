@@ -826,6 +826,20 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         if frame.is_some() {
             self.type_arguments.pop();
         }
+        // A generic function speaks of its own `S` too: given a function, a
+        // parameter `(S) -> T` is what that function is here, not what the
+        // caller's `S` would make of it.
+        let mut hints = hints;
+        for (slot, value) in order_arguments(&names, arguments, span)? {
+            let declared = &signature.parameters[slot].1;
+            if matches!(hints[slot], Some(CType::Function(_)))
+                && self.checked.types.is_generic(declared)
+                && let Some(given) = self.checked.expression_types.get(&value.span).cloned()
+                && let Some(given @ CType::Function(_)) = self.concretize(&given)
+            {
+                hints[slot] = Some(given);
+            }
+        }
         let lent = self.lent_slots(callable);
         let Some(values) = self.evaluate_lent_arguments(&names, &hints, arguments, span, &lent)?
         else {

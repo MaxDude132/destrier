@@ -1040,6 +1040,7 @@ impl Checker {
             "set items"
         };
         self.require_key(&key, span, what);
+        let key = self.types.key_of(&key);
         if name == "Map" {
             Type::Map(Box::new(key), Box::new(value))
         } else {
@@ -1219,9 +1220,12 @@ impl Checker {
         }
         let shown = self.display(ty);
         let help = if matches!(ty, Type::Class(_)) {
-            format!("give `{shown}` a method `fun compare(other: {shown}) -> Int`, or write the body here")
+            format!(
+                "give `{shown}` a method `fun compare(other: {shown}) -> Int`, or write the body here"
+            )
         } else {
-            "write the body of `compare`, leaving this field out or ordering it your way".to_string()
+            "write the body of `compare`, leaving this field out or ordering it your way"
+                .to_string()
         };
         self.error(
             Diagnostic::error(format!("`compare` cannot order `{shown}` values"), span)
@@ -7641,6 +7645,7 @@ impl Checker {
                 match parts {
                     Some((key, value)) => {
                         self.require_key(&key, field.span, "map keys");
+                        let key = self.types.key_of(&key);
                         Some(Type::Map(Box::new(key), Box::new(value)))
                     }
                     None if matches!(element, Type::Never | Type::Error) => {
@@ -7838,7 +7843,7 @@ impl Checker {
                 ),
                 "to_set" => (
                     Vec::new(),
-                    Type::Set(Box::new(item.clone())),
+                    Type::Set(Box::new(self.types.key_of(&item))),
                     self.is_key_type(&item),
                     "`Int`, `Float`, `String` or `Bool` items, enums, classes with `equals` and `compare`, or pairs or lists of these",
                     "give the class `equals` and `compare` methods, or use a field of each item, as in `users.map(name_of).to_set()`".to_string(),
@@ -8032,6 +8037,7 @@ impl Checker {
                 return Type::Error;
             }
             self.require_key(&key, function_span, "the keys of `.group_by`");
+            let key = self.types.key_of(&key);
             return Type::Map(Box::new(key), Box::new(Type::List(Box::new(item))));
         }
         result
@@ -8267,7 +8273,11 @@ impl Checker {
                     );
                     // The arm's body is still checked, without a cascade of
                     // unknown names.
-                    bindings.extend(names.into_iter().map(|(name, _, span)| (name, Type::Error, span)));
+                    bindings.extend(
+                        names
+                            .into_iter()
+                            .map(|(name, _, span)| (name, Type::Error, span)),
+                    );
                 }
                 covered
             }

@@ -1136,9 +1136,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ],
                 )?;
                 self.release(function.value, &function.ty)?;
-                Value {
+                let wanted = CType::Map(
+                    Rc::new(self.key_of(key.clone())),
+                    Rc::new(list_type.clone()),
+                );
+                let grouped = Value {
                     value: grouped,
                     ty: CType::Map(Rc::new(key), Rc::new(list_type)),
+                };
+                Value {
+                    value: self.convert(grouped, &wanted, span)?,
+                    ty: wanted,
                 }
             }
             "zip" => return self.zip(receiver, arguments, span).map(Some),
@@ -1809,12 +1817,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 .expect("a comparison gives a number");
             this.builder.build_return(Some(&order))?;
             this.builder.position_at_end(otherwise);
-            let left = this
-                .builder
-                .build_int_z_extend(present[0], i64_type, "")?;
-            let right = this
-                .builder
-                .build_int_z_extend(present[1], i64_type, "")?;
+            let left = this.builder.build_int_z_extend(present[0], i64_type, "")?;
+            let right = this.builder.build_int_z_extend(present[1], i64_type, "")?;
             let order = this.builder.build_int_sub(left, right, "")?;
             this.builder.build_return(Some(&order))?;
             Ok(())
@@ -2631,6 +2635,29 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         ))
     }
 
+    /// Whether a key of this type can be shown: a class or an enum needs a
+    /// `to_string` for that, and none to be a key.
+    fn has_text(&mut self, ty: &CType) -> bool {
+        match ty {
+            CType::List(item) | CType::Set(item) | CType::Optional(item) => self.has_text(item),
+            CType::Map(key, value) => self.has_text(key) && self.has_text(value),
+            CType::Class(instance) if self.is_pair_instance(*instance) => {
+                let fields = self.instances[*instance].fields.clone();
+                fields.iter().all(|field| self.has_text(field))
+            }
+            CType::Class(instance) => {
+                self.method(self.class_of(*instance), "to_string").is_some()
+                    || self.enum_method(ty, "to_string").is_some()
+                    || self.has_exposed(ty, "to_string")
+            }
+            CType::Dynamic(shape) => {
+                self.enum_method(ty, "to_string").is_some()
+                    || self.dynamic_method(*shape, "to_string").is_some()
+            }
+            _ => true,
+        }
+    }
+
     /// `map[key]`: the value (retained) or a `KeyError` failure. Takes the
     /// map borrowed and the key owned.
     pub(super) fn map_index(
@@ -2665,7 +2692,17 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let good_end = self.current_block();
         self.builder.build_unconditional_branch(merge)?;
         self.builder.position_at_end(bad);
-        let text = self.text_of(key_copy, span)?;
+        let text = if self.has_text(&key_copy.ty) {
+            self.text_of(key_copy, span)?
+        } else {
+            self.release(key_copy.value, &key_copy.ty)?;
+            Value {
+                value: self
+                    .string_literal("this one (its type has no `to_string`)")
+                    .into(),
+                ty: CType::String,
+            }
+        };
         let error = self.build_object(instance, vec![text], span)?;
         let bad_value = self.failure(error.value, &ty)?;
         let bad_end = self.current_block();
@@ -3172,7 +3209,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     (**item).clone()
                 };
                 let empty = self.new_map(&item, None, span)?;
-                self.call_runtime_value(add_all, &[empty, items.value, self.null().into()])?
+                let converter = if item == *element || *element == CType::Never {
+                    self.null().into()
+                } else {
+                    let converter = self.key_converter(element, &item)?;
+                    converter.as_global_value().as_pointer_value().into()
+                };
+                self.call_runtime_value(add_all, &[empty, items.value, converter])?
             }
             (CType::Map(key, value), CType::Class(instance)) => {
                 let empty = self.new_map(key, Some(value), span)?;
@@ -3198,6 +3241,42 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             _ => unreachable!("checked collection type"),
         };
         Ok(Value { value: result, ty })
+    }
+
+    /// `void split(ptr item, ptr key_out, ptr value_out)` for a set: a
+    /// borrowed item in memory, retained and converted to the set's type.
+    fn key_converter(&mut self, element: &CType, key: &CType) -> Result<FunctionValue<'ctx>> {
+        let pointer = self.pointer_type();
+        let function_type = self
+            .context
+            .void_type()
+            .fn_type(&[pointer.into(), pointer.into(), pointer.into()], false);
+        let name = self.fresh("split");
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        let (element, key) = (element.clone(), key.clone());
+        let (result, _) = self.with_function(function, Returns::Known(CType::Unit), |this| {
+            let item = function
+                .get_nth_param(0)
+                .expect("item")
+                .into_pointer_value();
+            let key_out = function.get_nth_param(1).expect("key").into_pointer_value();
+            let item = this
+                .builder
+                .build_load(this.llvm_type(&element), item, "")?;
+            this.retain(item, &element)?;
+            let item = Value {
+                value: item,
+                ty: element,
+            };
+            let converted = this.convert(item, &key, Span::default())?;
+            this.builder.build_store(key_out, converted)?;
+            this.builder.build_return(None)?;
+            Ok(())
+        })?;
+        let _: () = result;
+        Ok(function)
     }
 
     /// `void split(ptr pair, ptr key_out, ptr value_out)`: the fields of a
