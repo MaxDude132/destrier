@@ -50,7 +50,7 @@
 //! parameters release those arguments after the call.
 
 use super::Callable;
-use crate::stable::{HashMap, HashSet};
+use crate::stable::HashMap;
 use crate::syntax::*;
 
 /// For each callable, whether each of its parameters (`self` first for a
@@ -87,14 +87,14 @@ pub fn infer(
     // Parameters a method reuses in place.
     let mut last_uses = Vec::new();
     for (callable, function) in callables {
-        let mut last = HashSet::default();
+        let mut last = super::reuse::LastUses::default();
         super::reuse::last_uses(&function.body, methods, &mut last);
         let names = &parameters[callable];
         visit_block(&function.body, &mut |expression| {
             if let ExpressionKind::Call { callee, .. } = &expression.kind
                 && let ExpressionKind::Field { object, field } = &callee.kind
                 && REUSING_METHODS.contains(&field.name.as_str())
-                && last.contains(&object.span)
+                && last.contains(object)
                 && let Some(name) = holder_of(object)
                 && let Some(index) = names.iter().position(|other| other == name)
             {
@@ -107,7 +107,7 @@ pub fn infer(
                 left,
                 ..
             } = &expression.kind
-                && last.contains(&left.span)
+                && last.contains(left)
                 && let Some(name) = holder_of(left)
                 && let Some(index) = names.iter().position(|other| other == name)
                 && match &left.kind {
@@ -121,7 +121,7 @@ pub fn infer(
             // place (lower.rs, `lower_string_onto`).
             if let ExpressionKind::String(parts) = &expression.kind
                 && let Some(StringPart::Interpolation(first)) = parts.first()
-                && last.contains(&first.span)
+                && last.contains(first)
                 && let Some(name) = name_of(first)
                 && let Some(index) = names.iter().position(|other| other == name)
             {
@@ -177,7 +177,7 @@ pub fn infer(
                 return;
             };
             let given = |value: &Expression| {
-                (last.contains(&value.span))
+                (last.contains(value))
                     .then(|| holder_of(value))
                     .flatten()
                     .and_then(|name| names.iter().position(|other| other == name))

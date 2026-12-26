@@ -1,0 +1,21 @@
+error: `match` does not cover every case
+ --> check/errors/any_of_patterns.dst:7:11
+  |
+7 |     match shape {
+  |           ^^^^^ missing `Shape.Dot`
+  = help: add arms for the missing cases, or end with `_ => ...`
+
+error: `radius` cannot be bound by one of several patterns
+ --> check/errors/any_of_patterns.dst:8:24
+  |
+8 |         Shape.Circle { radius } | Shape.Square { .. } => radius
+  |                        ^^^^^^ the other patterns do not give it
+  = help: patterns with `|` between them bind no names: write `_`, or an arm for each
+
+error: this pattern is a `Int`, but the value is `String`
+  --> check/errors/any_of_patterns.dst:13:15
+   |
+13 |         "a" | 3 => 1
+   |               ^ can never match
+
+3 errors found in check/errors/any_of_patterns.dst

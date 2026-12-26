@@ -901,7 +901,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let name = super::reuse::binding(expression)
                     .or_else(|| super::reuse::binding_field(expression).map(|(name, _)| name));
                 if let Some(name) = name
-                    && self.last_uses.contains(&expression.span)
+                    && self.last_uses.contains(expression)
                     && !names.iter().any(|other| other == name)
                 {
                     names.push(name.to_string());

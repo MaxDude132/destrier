@@ -132,10 +132,39 @@ pub fn binding(expression: &Expression) -> Option<&str> {
     }
 }
 
-/// The spans of the `Name` expressions in a function body that read their
-/// binding for the last time, and of the `Field` expressions on a binding
-/// that read that field for the last time.
-pub fn last_uses(body: &Block, methods: &Methods, found: &mut HashSet<Span>) {
+/// The names read for the last time, and the fields of a name, by their span
+/// and what they read: a call that the compiler wrote may have the span of
+/// its argument (`sql.encode_instant(noon)` has that of `noon`).
+#[derive(Default)]
+pub struct LastUses(HashSet<(Span, String)>);
+
+impl LastUses {
+    /// Whether this expression, a binding or a field of one, reads it for
+    /// the last time.
+    pub fn contains(&self, expression: &Expression) -> bool {
+        Self::key(expression).is_some_and(|key| self.0.contains(&key))
+    }
+
+    fn insert(&mut self, expression: &Expression) {
+        self.0.extend(Self::key(expression));
+    }
+
+    fn key(expression: &Expression) -> Option<(Span, String)> {
+        let read = match binding(expression) {
+            Some(name) => name.to_string(),
+            None => {
+                let (name, field) = binding_field(expression)?;
+                format!("{name}.{field}")
+            }
+        };
+        Some((expression.span, read))
+    }
+}
+
+/// The `Name` expressions in a function body that read their binding for the
+/// last time, and the `Field` expressions on a binding that read that field
+/// for the last time.
+pub fn last_uses(body: &Block, methods: &Methods, found: &mut LastUses) {
     // Under the debugger a value is never taken over: it shows them all.
     if crate::probes::mode() == Some(crate::probes::Mode::Debug) {
         return;
@@ -145,7 +174,7 @@ pub fn last_uses(body: &Block, methods: &Methods, found: &mut HashSet<Span>) {
 
 struct Finder<'a> {
     methods: &'a Methods<'a>,
-    found: &'a mut HashSet<Span>,
+    found: &'a mut LastUses,
 }
 
 impl Finder<'_> {
@@ -248,7 +277,7 @@ impl Finder<'_> {
         match &expression_.kind {
             ExpressionKind::Name(_) | ExpressionKind::SelfValue => {
                 if binding(expression_).is_some_and(|name| !after.reads(name)) {
-                    self.found.insert(expression_.span);
+                    self.found.insert(expression_);
                 }
             }
             ExpressionKind::Field { object, .. } => {
@@ -256,7 +285,7 @@ impl Finder<'_> {
                     && !self.methods.may_be(object, field)
                     && !after.reads_field(name, field)
                 {
-                    self.found.insert(expression_.span);
+                    self.found.insert(expression_);
                 }
                 self.expression(object, after)
             }

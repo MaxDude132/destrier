@@ -123,7 +123,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         expression: &Expression,
         fields: bool,
     ) -> Result<Option<Value<'ctx>>> {
-        if !self.last_uses.contains(&expression.span) {
+        if !self.last_uses.contains(expression) {
             return Ok(None);
         }
         if let Some(name) = super::reuse::binding(expression) {
@@ -3602,7 +3602,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             );
         }
         let name = super::reuse::binding(object)?;
-        if !self.last_uses.contains(&object.span) {
+        if !self.last_uses.contains(object) {
             return None;
         }
         let local = self.lookup(name)?;
@@ -3627,7 +3627,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         object: &Expression,
     ) -> Option<(CType, PointerValue<'ctx>, IntValue<'ctx>)> {
         let (holder, field) = super::reuse::binding_field(object)?;
-        if !self.last_uses.contains(&object.span) {
+        if !self.last_uses.contains(object) {
             return None;
         }
         let local = self.lookup(holder)?;

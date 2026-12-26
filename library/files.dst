@@ -89,7 +89,7 @@ private fun add_permission(mode: Int, letter: String) -> Int {
 fun is_folder(path: String) -> Bool {
     match file_facts(path) {
         Failure(_) => false
-        facts => facts.ends_with("d")
+        facts => facts.split(" ").get(2) == "d"
     }
 }
 

@@ -478,7 +478,7 @@ pub struct Generator<'ctx, 'program> {
     states: Vec<FunctionState<'ctx>>,
     /// Names read for the last time, by the span of the `Name` expression
     /// (see reuse.rs), for the function bodies lowered so far.
-    last_uses: HashSet<Span>,
+    last_uses: reuse::LastUses,
     /// The names of every method (see reuse.rs).
     methods: reuse::Methods<'program>,
     /// Which parameters of each function and method are borrowed (see
@@ -691,7 +691,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             strings: HashMap::default(),
             constant_objects: HashMap::default(),
             states: Vec::new(),
-            last_uses: HashSet::default(),
+            last_uses: reuse::LastUses::default(),
             methods,
             borrowing,
             borrowed_read: None,

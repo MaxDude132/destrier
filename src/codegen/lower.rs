@@ -506,7 +506,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             };
             steps.push((instance, index, kept, narrowed));
         }
-        if self.last_uses.contains(&expression.span)
+        if self.last_uses.contains(expression)
             && matches!(ty, CType::List(_) | CType::Map(..) | CType::Set(_))
         {
             return Ok(None);
@@ -959,7 +959,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let ExpressionKind::Name(name) = &first.kind else {
             return None;
         };
-        if !self.last_uses.contains(&first.span) {
+        if !self.last_uses.contains(first) {
             return None;
         }
         let local = self.lookup(name)?;
