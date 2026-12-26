@@ -91,7 +91,9 @@ docker run -e DESTRIER_LOG_LEVEL=debug shop
 
 ## The server's lines
 
-A server writes one line per request through its `logger` setting, `Logger(name = "server")` by default: the method and path as the message, then `status`, `milliseconds` (numbers in JSON) and `client`, at `error` level for a 5xx answer and `info` otherwise. A handler that panics adds an `error` line, `a request panicked`, with the panic in its `panic` field. `Server(logger = none)` writes neither.
+A server writes one line per request through its `logger` setting, `Logger(name = "server")` by default: the method and path as the message, then `status`, `milliseconds` (numbers in JSON) and `client`, at `error` level for a 5xx answer and `info` otherwise. A handler that panics adds an `error` line, `a request panicked`, with the panic in its `panic` field and the line of the program it was written on in `at`. `Server(logger = none)` writes neither.
+
+To be told of errors rather than look for them, have them [sent to Sentry](metrics-and-traces.md#errors-sent-to-sentry).
 
 ```destrier check
 from server import Server

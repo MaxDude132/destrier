@@ -30,6 +30,7 @@
   - [Random numbers and time](library/random-and-time.md)
   - [JSON](library/json.md)
   - [Validation](library/validation.md)
+  - [Accounts](library/authentication.md)
   - [HTTP requests](library/http.md)
   - [HTML pages](library/html.md)
   - [Connections and packets](library/network.md)

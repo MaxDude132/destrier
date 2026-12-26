@@ -61,34 +61,34 @@ fun md5(data: Data) -> String {
 // The HMAC-SHA256 of `data` with `secret`, in hexadecimal: what webhooks
 // (GitHub's `X-Hub-Signature-256`, Stripe's, Slack's) send to prove who
 // sent them. Compare it with `security.same_text`, never `==`.
-// `security.sign` gives the same signature in base64url.
-fun hmac_sha256(data: Data, secret: String) -> String {
+// The secret is text or bytes. `security.sign` gives the same signature in base64url.
+fun hmac_sha256(data: Data, secret: Data) -> String {
     keyed("sha256", data, secret)
 }
 
 // The HMAC-SHA512 of `data` with `secret`, in hexadecimal.
-fun hmac_sha512(data: Data, secret: String) -> String {
+fun hmac_sha512(data: Data, secret: Data) -> String {
     keyed("sha512", data, secret)
 }
 
 // The HMAC-SHA1 of `data` with `secret`, in hexadecimal, for services that
 // still sign with it (Twilio, older webhooks).
-fun hmac_sha1(data: Data, secret: String) -> String {
+fun hmac_sha1(data: Data, secret: Data) -> String {
     keyed("sha1", data, secret)
 }
 
 // ----- What the module uses --------------------------------------------------
 
 private fun digest(algorithm: String, data: Data) -> String {
-    hex = hash_run(algorithm, "", data.to_bytes())
+    hex = hash_run(algorithm, "".to_bytes(), data.to_bytes())
     if hex.is_empty() {
         panic("hashing: unknown hash {algorithm}")
     }
     hex
 }
 
-private fun keyed(algorithm: String, data: Data, secret: String) -> String {
-    hex = hash_run("hmac:" + algorithm, secret, data.to_bytes())
+private fun keyed(algorithm: String, data: Data, secret: Data) -> String {
+    hex = hash_run("hmac:" + algorithm, secret.to_bytes(), data.to_bytes())
     if hex.is_empty() {
         panic("hashing: unknown hash {algorithm}")
     }

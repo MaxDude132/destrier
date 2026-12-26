@@ -1625,6 +1625,7 @@ pub fn link_program(
         || uses.mail
         || uses.redis
         || uses.websocket
+        || uses.images
         || android_http
     {
         let library = work.path.join("libdestrier_bundled.a");
@@ -1636,21 +1637,21 @@ pub fn link_program(
         };
         if bytes.is_empty() && ios.is_some() {
             return Err(BuildError::Tool(
-                "this `dst` was built without Xcode's iOS SDKs, so it has no SQLite and TLS for \
+                "this `dst` was built without Xcode's iOS SDKs, so it has no SQLite, TLS and WebP for \
                  iOS programs: install Xcode and build `dst` again"
                     .to_string(),
             ));
         }
         if bytes.is_empty() && android.is_some() {
             return Err(BuildError::Tool(
-                "this `dst` was built without the Android NDK, so it has no SQLite and TLS for \
+                "this `dst` was built without the Android NDK, so it has no SQLite, TLS and WebP for \
                  Android programs: set ANDROID_NDK_HOME and build `dst` again"
                     .to_string(),
             ));
         }
         if bytes.is_empty() {
             return Err(BuildError::Tool(
-                "this `dst` was built without MinGW-w64's GCC, so it has no SQLite and TLS for \
+                "this `dst` was built without MinGW-w64's GCC, so it has no SQLite, TLS and WebP for \
                  Windows programs: install MinGW-w64 and build `dst` again"
                     .to_string(),
             ));
@@ -2455,9 +2456,26 @@ fn without_comments(script: &str) -> String {
 
 /// The modules a page cannot use: they need files, a network server or the
 /// process (spec item: what runs in the browser).
-pub const NOT_IN_BROWSER: [&str; 18] = [
-    "files", "system", "sql", "server", "http", "security", "metrics", "trace", "mail", "storage",
-    "oauth", "log", "hashing", "images", "push", "network", "updates", "html",
+pub const NOT_IN_BROWSER: [&str; 19] = [
+    "files",
+    "system",
+    "sql",
+    "server",
+    "http",
+    "security",
+    "metrics",
+    "trace",
+    "mail",
+    "storage",
+    "oauth",
+    "log",
+    "hashing",
+    "images",
+    "push",
+    "network",
+    "updates",
+    "html",
+    "authentication",
 ];
 
 /// What a page's renderer gives for one path: the head's HTML (its title,

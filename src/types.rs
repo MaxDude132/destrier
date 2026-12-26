@@ -282,7 +282,9 @@ fn taking(name: &str, parameters: &[(&str, Type)], return_type: Type) -> Signatu
 pub fn bytes_static(name: &str) -> Option<Signature> {
     let bytes = Type::optional(Type::Bytes);
     Some(match name {
-        "from_hex" | "from_base64" => taking(name, &[("text", Type::String)], bytes),
+        "from_hex" | "from_base64" | "from_base32" => {
+            taking(name, &[("text", Type::String)], bytes)
+        }
         "from_list" => taking(name, &[("items", Type::List(Box::new(Type::Int)))], bytes),
         "from_int" | "from_int_little" => {
             taking(name, &[("value", Type::Int), ("size", Type::Int)], bytes)
@@ -602,6 +604,7 @@ impl Types {
                 method("to_hex", Type::String),
                 method("to_base64", Type::String),
                 method("to_base64url", Type::String),
+                method("to_base32", Type::String),
                 method("to_bytes", Type::Bytes),
             ],
             Type::String => {

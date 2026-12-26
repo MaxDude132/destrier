@@ -288,17 +288,21 @@ class SignedIn<T> {
 // `token = true`, the answer's body also holds a bearer token for API
 // clients: `{"access_token": "...", "token_type": "bearer", "expires_in": ...}`.
 // With `redirect`, the browser is sent there (303); otherwise the answer is
-// a 204.
+// a 204. `end_others = true` ends every other session of the same value, as a
+// new password should; the sessions need a `store` for it.
 class SignIn<T> {
     value: T
     token: Bool = false
     redirect: String = ""
+    end_others: Bool = false
 }
 
 // What a sign-out handler answers: the session cookie is cleared (and the
-// stored session forgotten).
+// stored session forgotten). `everywhere = true` ends the person's sessions on
+// other devices too; the sessions need a `store` for it.
 class SignOut {
     redirect: String = ""
+    everywhere: Bool = false
 }
 
 // The token of an `authorization: Bearer <token>` header, as a handler's
@@ -333,12 +337,14 @@ class Basic {
 
 // Where `sessions(...)` keeps sessions when not in the cookie itself: three
 // functions, given a session's id. `save` gets the time it expires, in Unix
-// seconds. `memory_store()` is one; one over a database table is a few
-// lines.
+// seconds. `forget_all`, given a value, forgets every session that `save` got
+// it for: `SignIn(id, end_others = true)` and `SignOut(everywhere = true)`
+// need it. `memory_store()` is one; one over a database table is a few lines.
 class SessionStore {
     load: (String) -> String?
     save: (String, String, Int) -> ()
     forget: (String) -> ()
+    forget_all: ((String) -> ())? = none
 }
 
 // A parameter's default value `depends(current_user)`: the server calls
@@ -747,7 +753,9 @@ class App {
         chosen = search(0)
         chosen? {
             found = chosen.first
-            server_route(found.path)
+            // With who is signed in, for a report of what goes wrong.
+            signed = context.request.attributes.get("signed_in")
+            server_route(signed? { "{found.path}\n{signed}" } else { found.path })
             values = chosen.second
             answer = found.handle(context.with(parameters = values))
             match answer {
@@ -843,7 +851,7 @@ class App {
             return taken.wait
         }
         // While serving, another runner may start for the jobs after it.
-        server_state("job_running", "")
+        server_state("job_running", field("job {taken.name}"))
         fun named(job: Job) -> Bool {
             job.name == taken.name
         }
@@ -859,11 +867,17 @@ class App {
             -1
         }
         if !failure.is_empty() {
-            job_log(if again < 0 {
-                "job {taken.name} failed, run {runs} of {retries + 1}, kept as failed: {failure}"
+            if again < 0 {
+                job_log(
+                    "job {taken.name} failed, run {runs} of {retries + 1}, kept as failed: {failure}",
+                    failed = "job {taken.name}",
+                    why = failure,
+                )
             } else {
-                "job {taken.name} failed, run {runs} of {retries + 1}, runs again later: {failure}"
-            })
+                job_log(
+                    "job {taken.name} failed, run {runs} of {retries + 1}, runs again later: {failure}",
+                )
+            }
         }
         self.store.finish(taken, failure, again)
         -1
@@ -892,9 +906,14 @@ class App {
             }
             next = next_after(scheduled, at)
             if self.store.claim(scheduled.name, due, next) {
+                server_state("schedule_running", field("schedule {scheduled.name}"))
                 failure = scheduled.run()
                 if !failure.is_empty() {
-                    job_log("scheduled {scheduled.name} failed: {failure}")
+                    job_log(
+                        "scheduled {scheduled.name} failed: {failure}",
+                        failed = "schedule {scheduled.name}",
+                        why = failure,
+                    )
                 }
             }
             next
@@ -1271,8 +1290,10 @@ fun wake_jobs() {
     server_state("job_wake", "")
 }
 
-fun job_log(text: String) {
-    server_state("job_log", field(text))
+// `failed` names what failed for good, and `why`: they are reported too
+// (`SENTRY_DSN`).
+fun job_log(text: String, failed: String = "", why: String = "") {
+    server_state("job_log", field(text) + field(failed) + field(why))
 }
 
 // The time a job queued now with a delay is due.
@@ -1663,6 +1684,9 @@ fun sessions(
             return response
         }
         signed? {
+            if response.headers.contains_key("x-destrier-sign-in-alone") {
+                end_sessions(store, signed)
+            }
             new_token = store? {
                 id = random_token()
                 store.save(id, signed, now().unix_seconds() + seconds)
@@ -1675,6 +1699,7 @@ fun sessions(
                 .headers
                 .without("x-destrier-sign-in")
                 .without("x-destrier-sign-in-token")
+                .without("x-destrier-sign-in-alone")
             answered = if wants_token && response.status == 204 {
                 body = "\{\"access_token\":{to_json(new_token)},\"token_type\":\"bearer\",\"expires_in\":{seconds}}"
                 Response.of(200, "OK", headers.with("content-type", "application/json"), body)
@@ -1683,6 +1708,9 @@ fun sessions(
             }
             answered.with_cookie(cookie, new_token, max_age = max_age, secure = https)
         } else {
+            if response.headers.get("x-destrier-sign-out") ?? "" == "everywhere" {
+                value? { end_sessions(store, value) } else { () }
+            }
             store? {
                 token? { store.forget(token) } else { () }
             } else {
@@ -1693,6 +1721,18 @@ fun sessions(
         }
     }
     layer
+}
+
+// Ends every session of `value`.
+private fun end_sessions(store: SessionStore?, value: String) {
+    where = store? { store.forget_all } else { none }
+    where? {
+        where(value)
+    } else {
+        panic(
+            "server: ending someone's other sessions needs `sessions(..., store = ...)` with a store that has `forget_all`",
+        )
+    }
 }
 
 // Sessions kept in the server's memory: lost when it stops, and not shared
@@ -1707,7 +1747,10 @@ fun memory_store() -> SessionStore {
     fun forget(id: String) {
         server_state("store_delete", field(id))
     }
-    SessionStore(load, save, forget)
+    fun forget_all(value: String) {
+        server_state("store_delete_all", field(value))
+    }
+    SessionStore(load, save, forget, forget_all)
 }
 
 // Cross-origin requests (CORS): lets pages of the `origins` sites call the
@@ -2560,20 +2603,19 @@ fun read_optional_basic(context: Context) -> Basic? {
 }
 
 // The answers of `SignIn` and `SignOut`, for the session middleware.
-fun sign_in_response(redirect: String, token: Bool, value: String) -> Response {
+fun sign_in_response(redirect: String, token: Bool, end_others: Bool, value: String) -> Response {
     base = sign_answer(redirect)
     flag = if token { "1" } else { "" }
+    headers = base.headers.with("x-destrier-sign-in", value).with("x-destrier-sign-in-token", flag)
     base.with(
-        headers = base
-            .headers
-            .with("x-destrier-sign-in", value)
-            .with("x-destrier-sign-in-token", flag),
+        headers = if end_others { headers.with("x-destrier-sign-in-alone", "1") } else { headers },
     )
 }
 
 fun sign_out_response(sign_out: SignOut) -> Response {
     base = sign_answer(sign_out.redirect)
-    base.with(headers = base.headers.with("x-destrier-sign-out", "1"))
+    said = if sign_out.everywhere { "everywhere" } else { "1" }
+    base.with(headers = base.headers.with("x-destrier-sign-out", said))
 }
 
 private fun sign_answer(redirect: String) -> Response {

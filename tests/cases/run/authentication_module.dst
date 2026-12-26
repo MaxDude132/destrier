@@ -1,0 +1,130 @@
+// The `authentication` module: tokens that work once, new passwords, codes of an
+// authenticator app and recovery codes.
+from authentication import OneUse, Granted, LinkError, email_address, password_problem
+from authentication import Authenticator, authenticator, new_authenticator
+from authentication import recovery_codes, code_hash, use_recovery_code
+from files import read_file, write_file, delete_file
+from hashing import hmac_sha256, hmac_sha1, hmac_sha512
+from security import seal
+from time import Duration, Instant
+
+secret = "a secret of thirty-two characters!"
+
+// What the accounts have now: account 1's is in a file, as in a database.
+file = "destrier-accounts-case.txt"
+
+fun password_of(id: Int) -> String? {
+    if id != 1 {
+        return none
+    }
+    match read_file("destrier-accounts-case.txt") {
+        Failure(_) => none
+        text => text
+    }
+}
+
+fun told(result: Granted ! LinkError) -> String {
+    match result {
+        Failure(error) => "{error} ({error.status()})"
+        granted => "account {granted.account} \"{granted.value}\""
+    }
+}
+
+write_file(file, "old hash")!
+resets = OneUse("password reset", secret, password_of)
+token = resets.token(1)
+print("good: {told(resets.check(token))}")
+print("still: {told(resets.check(token))}")
+print("altered: {told(resets.check(token.slice(5, token.length()) + token.slice(0, 5)))}")
+print("cut: {told(resets.check(token.slice(0, 20)))}")
+print("empty: {told(resets.check(""))}")
+print("another's: {told(resets.check(seal("1", secret)))}")
+print("no account: {told(resets.check(resets.token(2)))}")
+late = OneUse("password reset", secret, password_of, expires_in = Duration.of_seconds(0))
+print("late: {told(resets.check(late.token(1)))}")
+changes = OneUse("address", secret, password_of)
+print("another purpose: {told(resets.check(changes.token(1, value = "ann@example.com")))}")
+print("value: {told(changes.check(changes.token(1, value = "ann@example.com")))}")
+write_file(file, "new hash")!
+print("used: {told(resets.check(token))}")
+print("new one: {told(resets.check(resets.token(1)))}")
+delete_file(file)!
+print("gone: {told(resets.check(token))}")
+
+for text in [
+    " Ann@Example.com ",
+    "ann@localhost",
+    "ann",
+    "a@b@c.d",
+    "@example.com",
+    "ann@.com",
+    "a b@example.com",
+    "élise@exemple.fr",
+] {
+    print("{text}: {email_address(text) ?? "none"}")
+}
+
+about = ["Ann Lee", "annabel.lee@example.com"]
+for password in [
+    "short",
+    "password",
+    "Sunshine2024!",
+    "12345678",
+    "annabel.lee1",
+    "Example.com",
+    "correct horse",
+    "tr0ub4dor&3",
+] {
+    problem = password_problem(password, about)
+    print("{password}: {problem? { problem.to_string() } else { "good" }}")
+}
+print(password_problem("tr0ub4dor&3", least = 12)? { "short" } else { "good" })
+print(password_problem("x" + "tr0ub4dor".repeat(40))? { "long" } else { "good" })
+
+// RFC 6238's vectors for SHA-1, their last six digits.
+sample = Authenticator("12345678901234567890".to_bytes())
+for seconds in [59, 1111111109, 1111111111, 1234567890, 2000000000, 20000000000] {
+    print("{seconds}: {sample.code(at = Instant.of_unix_seconds(seconds))}")
+}
+at = Instant.of_unix_seconds(1111111109)
+step = 1111111109 / 30
+print(sample.check("081804", 0, at = at) == step)
+print(sample.check("081 804", step - 1, at = at) == step)
+print("used: {sample.check("081804", step, at = at) ?? -1}")
+print("wrong: {sample.check("081805", 0, at = at) ?? -1} {sample.check("", 0, at = at) ?? -1}")
+print("a step late: {sample.check("081804", 0, at = Instant.of_unix_seconds(1111111139)) == step}")
+print("two steps late: {sample.check("081804", 0, at = Instant.of_unix_seconds(1111111169)) ?? -1}")
+print(sample)
+print(
+    (authenticator("gezd gnbv gy3t qojq gezd gnbv gy3t qojq") ?? new_authenticator()).to_string() ==
+        sample.to_string(),
+)
+print(authenticator("not a key!") is none)
+print(sample.address("Gift Wyse", "ann@example.com"))
+print(new_authenticator().to_string().length())
+
+codes = recovery_codes()
+one = codes.get(3) ?? ""
+print("{codes.length()} {one.length()} {codes.to_set().length()}")
+hashes = codes.map(code_hash)
+left = use_recovery_code(one.uppercase().replace("-", " "), hashes) ?? []
+print("{left.length()} {left.contains(code_hash(one))}")
+print(use_recovery_code(one, left) is none)
+
+// RFC 4648's vectors, and secrets of bytes that are not text (RFC 4231's).
+for text in ["", "f", "fo", "foo", "foob", "fooba", "foobar"] {
+    coded = text.to_bytes().to_base32()
+    back = Bytes.from_base32(coded.lowercase().replace("=", "")) ?? "?".to_bytes()
+    print("{coded} {back == text.to_bytes()}")
+}
+print(
+    Bytes.from_base32("A") is none &&
+        Bytes.from_base32("MZ=XW") is none &&
+        Bytes.from_base32("M1") is none,
+)
+key = Bytes.from_hex("aa".repeat(20)) ?? "".to_bytes()
+data = Bytes.from_hex("dd".repeat(50)) ?? "".to_bytes()
+print(hmac_sha256(data, key))
+print(hmac_sha1(data, key))
+print(hmac_sha512(data, key).slice(0, 32))
+print(hmac_sha256("what do ya want for nothing?", "Jefe"))

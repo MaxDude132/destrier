@@ -628,8 +628,42 @@ _Noreturn void destrier_panic_text(const char *message) {
     raise_panic(copy_text(message));
 }
 
-_Noreturn void destrier_panic(String *message) {
-    destrier_panic_text(message->bytes);
+// Where the last panics were written (`shop.dst:12 total`), by their
+// message, which goes from thread to thread as it is.
+typedef struct PanicPlace {
+    const char *message;
+    const char *place;
+} PanicPlace;
+#define PANIC_PLACES 32
+static PanicPlace panic_places[PANIC_PLACES];
+static size_t panic_place_next;
+static pthread_mutex_t panic_place_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The place of a panic, or NULL; forgotten once asked.
+__attribute__((unused)) static const char *panic_place(const char *message) {
+    const char *found = NULL;
+    pthread_mutex_lock(&panic_place_lock);
+    for (size_t index = 0; index < PANIC_PLACES; index++) {
+        if (message != NULL && panic_places[index].message == message) {
+            found = panic_places[index].place;
+            panic_places[index] = (PanicPlace){0};
+        }
+    }
+    pthread_mutex_unlock(&panic_place_lock);
+    return found;
+}
+
+// `panic(message)`, written at `place` (NULL when not known).
+_Noreturn void destrier_panic(String *message, const char *place) {
+    char *copy = copy_text(message->bytes);
+    // Forgets another one whose message was here.
+    panic_place(copy);
+    if (boundary != NULL && place != NULL) {
+        pthread_mutex_lock(&panic_place_lock);
+        panic_places[panic_place_next++ % PANIC_PLACES] = (PanicPlace){copy, place};
+        pthread_mutex_unlock(&panic_place_lock);
+    }
+    raise_panic(copy);
 }
 
 // ----- Limits on work ----------------------------------------------------------
@@ -4280,6 +4314,11 @@ static size_t log_server_field_count = 0;
 
 #define LOG_FIELD_ROOM 512
 
+#ifdef DESTRIER_OBSERVE
+static void report_logged(const char *logger, const char *message, const LogField *fields,
+                          size_t count);
+#endif
+
 // What the `log` module calls. "write": output, path, format, level,
 // logger's name, message, then names and values in turns. "server": the
 // same before the message (none for `logger = none`), the server's
@@ -4327,6 +4366,11 @@ String *destrier_log_run(String *operation, String *arguments) {
             return destrier_string_new("", 0);
         }
         log_line(output, fields[1], fields[2], level, fields[4], fields[5], named, pairs);
+#ifdef DESTRIER_OBSERVE
+        if (level == LOG_ERROR) {
+            report_logged(fields[4], fields[5], named, pairs);
+        }
+#endif
         free(named);
     }
     for (size_t index = 0; index < count; index++) {
@@ -6322,6 +6366,76 @@ String *destrier_bytes_from_base64(String *text) {
     } else if (count == 3) {
         buffer[written++] = (char)(group >> 10);
         buffer[written++] = (char)(group >> 2);
+    }
+    String *bytes = destrier_string_new(buffer, written);
+    free(buffer);
+    return bytes;
+}
+
+// Base32 (RFC 4648), padded.
+String *destrier_bytes_to_base32(String *bytes) {
+    const unsigned char *data = (const unsigned char *)bytes->bytes;
+    char *buffer = allocate_bytes((size_t)(bytes->length + 4) / 5 * 8 + 1);
+    int64_t written = 0;
+    uint32_t group = 0;
+    int bits = 0;
+    for (int64_t at = 0; at < bytes->length; at++) {
+        group = (group << 8 | data[at]) & 0xFFFF;
+        bits += 8;
+        while (bits >= 5) {
+            bits -= 5;
+            buffer[written++] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[group >> bits & 31];
+        }
+    }
+    if (bits > 0) {
+        buffer[written++] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[group << (5 - bits) & 31];
+    }
+    while (written % 8 != 0) {
+        buffer[written++] = '=';
+    }
+    String *text = destrier_string_new(buffer, written);
+    free(buffer);
+    return text;
+}
+
+// Base32 in either case, padded or not, as bytes, or NULL. White space and
+// dashes are skipped, since keys are often shown in groups.
+String *destrier_bytes_from_base32(String *text) {
+    char *buffer = allocate_bytes((size_t)text->length / 8 * 5 + 6);
+    int64_t written = 0;
+    uint32_t group = 0;
+    int bits = 0;
+    int count = 0;
+    bool ended = false;
+    for (int64_t at = 0; at < text->length; at++) {
+        char digit = text->bytes[at];
+        if (digit == ' ' || digit == '-' || digit == '\r' || digit == '\n') {
+            continue;
+        }
+        if (digit == '=') {
+            ended = true;
+            continue;
+        }
+        int value = digit >= 'A' && digit <= 'Z'   ? digit - 'A'
+                    : digit >= 'a' && digit <= 'z' ? digit - 'a'
+                    : digit >= '2' && digit <= '7' ? digit - '2' + 26
+                                                   : -1;
+        if (value < 0 || ended) {
+            free(buffer);
+            return NULL;
+        }
+        group = (group << 5 | (uint32_t)value) & 0xFFFF;
+        bits += 5;
+        count = (count + 1) % 8;
+        if (bits >= 8) {
+            bits -= 8;
+            buffer[written++] = (char)(group >> bits);
+        }
+    }
+    // No number of bytes takes 1, 3 or 6 digits more than a whole group.
+    if (count == 1 || count == 3 || count == 6) {
+        free(buffer);
+        return NULL;
     }
     String *bytes = destrier_string_new(buffer, written);
     free(buffer);

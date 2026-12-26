@@ -1508,12 +1508,18 @@ static String *web_call_closure(Closure *closure, Adapter1 adapter, void *argume
     }
     fflush(stdout);
     const char *panicked = panic_message != NULL ? panic_message : "(no message)";
+    const char *place = panic_place(panic_message);
+    // `shop.dst:12 total`: the file and line alone.
+    char *line = place == NULL ? NULL : strndup(place, strcspn(place, " "));
     if (log_server_on) {
-        LogField fields[] = {{"panic", panicked, false}};
-        log_server_line(LOG_ERROR, "a request panicked", fields, 1);
+        LogField fields[] = {{"panic", panicked, false}, {"at", line, false}};
+        log_server_line(LOG_ERROR, "a request panicked", fields, line == NULL ? 1 : 2);
     } else {
-        fprintf(stderr, "server: a request panicked: %s\n", panicked);
+        fprintf(stderr, "server: a request panicked: %s%s%s\n", panicked,
+                line == NULL ? "" : ", at ", line == NULL ? "" : line);
     }
+    free(line);
+    report_panic(panicked, place);
     free(panic_message);
     panic_message = NULL;
     // Undo what the handler's open atomic groups did.
@@ -2351,6 +2357,18 @@ static void web_state_prune(int64_t nanoseconds) {
     }
 }
 
+// Ends the sessions holding `value`. Called with the lock held.
+static void web_state_end_sessions(const char *value) {
+    for (size_t bucket = 0; bucket < WEB_STATE_BUCKETS; bucket++) {
+        for (WebState *state = web_states[bucket]; state != NULL; state = state->next) {
+            if (state->value != NULL && strcmp(state->value, value) == 0 &&
+                strncmp(state->key, "session ", 8) == 0) {
+                state->expires = 1;  // pruned later
+            }
+        }
+    }
+}
+
 // The fields of a Destrier text, as up to `room` copies; gives how many.
 static size_t web_state_arguments(String *text, char **items, size_t *lengths, size_t room) {
     const char *at = text->bytes;
@@ -2522,9 +2540,12 @@ static String *web_jobs_state(const char *name, String *arguments) {
         web_jobs_hold(NULL);
     } else if (strcmp(name, "job_running") == 0) {
         // A runner took a job: when none is left waiting, another starts.
+        report_working(items[0]);
         pthread_mutex_lock(&web_jobs_lock);
         web_jobs_grow();
         pthread_mutex_unlock(&web_jobs_lock);
+    } else if (strcmp(name, "schedule_running") == 0) {
+        report_working(items[0]);
     } else if (strcmp(name, "job_take") == 0) {
         // Gives the wait in milliseconds ("0" when one is taken), then the
         // job's id, name, arguments and attempts.
@@ -2565,6 +2586,10 @@ static String *web_jobs_state(const char *name, String *arguments) {
     } else if (strcmp(name, "job_log") == 0) {
         fflush(stdout);
         fprintf(stderr, "server: %s\n", items[0]);
+        // What failed for good, and why.
+        if (items[1][0] != '\0') {
+            report_failed(items[1], items[2]);
+        }
     } else if (strcmp(name, "job_start") == 0) {
         web_job_workers = (int)web_number(items[0]);
         web_job_schedules = items[1][0] != '\0';
@@ -2698,6 +2723,11 @@ String *destrier_server_state(String *operation, String *arguments) {
         if (state != NULL && state->value != NULL) {
             state->expires = 1;  // pruned later
         }
+        pthread_mutex_unlock(&web_state_lock);
+    } else if (strcmp(name, "store_delete_all") == 0) {
+        // Every session that holds this value.
+        pthread_mutex_lock(&web_state_lock);
+        web_state_end_sessions(items[0]);
         pthread_mutex_unlock(&web_state_lock);
     } else if (strcmp(name, "multipart") == 0) {
         // For `app.test`: the parts of a multipart body given as text. Its
@@ -6016,7 +6046,9 @@ static int64_t web_jobs_step(const char *kind, const char *state, char **rest) {
     // A run takes turns on the files it writes with requests and other
     // runs, as a request does.
     web_turn_begin();
+    report_working("");
     String *answer = web_call(&text);
+    report_working("");
     web_turn_end();
     free(text.bytes);
     if (answer == NULL) {
@@ -6264,6 +6296,7 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
 #endif
 
     fflush(stdout);
+    reporting();
     fprintf(stderr, "server: listening on %s://%s:%d (Ctrl-C to stop)\n",
             web_tls != NULL ? "https" : "http", host->bytes[0] == '\0' ? "0.0.0.0" : host->bytes,
             bound_port);

@@ -1,6 +1,7 @@
 //! Tests of what a server tells the systems that watch it: its metrics,
 //! the traces it sends to an OpenTelemetry collector (played here by a
-//! small server), and its answers compressed.
+//! small server), what goes wrong, sent to Sentry (played by the same), and
+//! its answers compressed.
 
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -342,5 +343,221 @@ fn a_server_tells_what_it_does() {
         .find(|span| span["name"] == "GET /fails")
         .expect("the failed request");
     assert_eq!(failed["status"]["code"], 2);
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+/// What goes wrong in a server, for `SENTRY_DSN`. (A job named `other`, like
+/// parameters of the library, is no reason to take those for it.)
+const FAILING: &str = r#"from server import Server, sessions, SignIn, SignedIn
+from log import Logger
+
+app = Server(
+    middleware = [sessions("0123456789012345678901234567890123456789", secure = false)],
+)
+
+class Broken {
+    message: String
+
+    fun status() -> Int {
+        503
+    }
+}
+
+fun deep(n: Int) -> String {
+    panic("no {n} for ana@example.com at 10.1.2.3 or fe80::1, 12:30:45")
+}
+
+@app.post("/in")
+fun enter(who: Int) -> SignIn<Int> {
+    SignIn(who)
+}
+
+@app.get("/boom/{n}")
+fun boom(n: Int, user: SignedIn<Int>?) -> String {
+    deep(n)
+}
+
+@app.get("/fails")
+fun fails() -> String ! Broken {
+    fail Broken("not today")
+}
+
+@app.get("/logs")
+fun logs() -> String {
+    Logger(name = "billing").error(
+        "not charged for bo@example.com",
+        ["amount" -> "12", "client_ip" -> "1.2.3.4", "note" -> "see 10.0.0.1"],
+    )
+    Logger().warning("only a warning")
+    "ok"
+}
+
+@app.job(retries = 0)
+fun panicking(text: String) {
+    panic("job panics")
+}
+
+@app.job(retries = 0)
+fun other(text: String) -> () ! Broken {
+    fail Broken("refused {text.length()}")
+}
+
+@app.get("/panicking")
+fun queue_panicking() -> String {
+    panicking.later("private argument")
+    "ok"
+}
+
+@app.get("/other")
+fun queue_other() -> String {
+    other.later("private argument")
+    "ok"
+}
+
+app.serve(port = 0)!
+"#;
+
+#[test]
+fn what_goes_wrong_is_reported() {
+    let work = std::env::temp_dir().join(format!("destrier-reports-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).expect("a temporary directory");
+    std::fs::write(work.join("shop.dst"), FAILING).unwrap();
+    let built = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["build", "shop.dst"])
+        .current_dir(&work)
+        .output()
+        .expect("the dst binary runs");
+    assert!(
+        built.status.success(),
+        "shop.dst does not compile:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let (sentry_port, sent) = collector();
+    let mut child = Command::new(work.join("shop"))
+        .current_dir(&work)
+        .env(
+            "SENTRY_DSN",
+            format!("http://public@127.0.0.1:{sentry_port}/42"),
+        )
+        .env("SENTRY_ENVIRONMENT", "staging")
+        .env("SENTRY_RELEASE", "shop@1.4")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("the server starts");
+    let mut errors = BufReader::new(child.stderr.take().unwrap());
+    let mut first = String::new();
+    errors.read_line(&mut first).unwrap();
+    let port: u16 = first
+        .rsplit(':')
+        .next()
+        .and_then(|rest| rest.split(' ').next())
+        .and_then(|port| port.trim().parse().ok())
+        .unwrap_or_else(|| panic!("no port in `{first}`"));
+    let mut signing = TcpStream::connect(("127.0.0.1", port)).expect("the server accepts");
+    write!(
+        signing,
+        "POST /in?who=7 HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    signing.read_to_string(&mut answer).unwrap();
+    let cookie = answer
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("Set-Cookie: ")
+                .or(line.strip_prefix("set-cookie: "))
+        })
+        .and_then(|cookie| cookie.split(';').next())
+        .unwrap_or_else(|| panic!("no cookie in {answer}"));
+
+    // Each asks one report, and nothing in it says more than it should.
+    let next = || {
+        let (path, head, body) = sent
+            .recv_timeout(Duration::from_secs(10))
+            .expect("a report");
+        assert_eq!(path, "/api/42/envelope/");
+        assert!(head.contains("sentry_key=public\r\n"), "{head}");
+        for private in [
+            "ana@",
+            "bo@",
+            "10.1.2.3",
+            "10.0.0.1",
+            "fe80",
+            "1.2.3.4",
+            "127.0.0.1",
+            "hidden",
+            "argument",
+        ] {
+            assert!(!body.contains(private), "{private} in {body}");
+        }
+        let mut lines = body.lines();
+        let envelope: Value = serde_json::from_str(lines.next().unwrap()).expect("JSON");
+        let item: Value = serde_json::from_str(lines.next().unwrap()).expect("JSON");
+        let event = lines.next().unwrap();
+        assert_eq!(item["type"], "event");
+        assert_eq!(item["length"], event.len());
+        let event: Value = serde_json::from_str(event).expect("JSON");
+        assert_eq!(event["event_id"], envelope["event_id"]);
+        assert_eq!(event["environment"], "staging");
+        assert_eq!(event["release"], "shop@1.4");
+        event
+    };
+    let (head, _) = request(
+        port,
+        "/boom/5?name=hidden",
+        &format!("Cookie: {cookie}; more=hidden\r\n"),
+    );
+    assert!(head.starts_with("http/1.1 500"), "{head}");
+    let event = next();
+    assert_eq!(event["transaction"], "GET /boom/{n}");
+    assert_eq!(event["tags"]["route"], "/boom/{n}");
+    assert_eq!(event["tags"]["method"], "GET");
+    assert_eq!(event["tags"]["status"], "500");
+    assert_eq!(event["user"]["id"], "7");
+    let panicked = &event["exception"]["values"][0];
+    assert_eq!(panicked["type"], "panic");
+    assert_eq!(
+        panicked["value"],
+        "no 5 for [email] at [address] or [address], 12:30:45"
+    );
+    let frame = &panicked["stacktrace"]["frames"][0];
+    assert_eq!(frame["filename"], "shop.dst");
+    assert_eq!(frame["lineno"], 17);
+    assert_eq!(frame["function"], "deep");
+
+    request(port, "/fails", "");
+    let event = next();
+    assert_eq!(event["message"], "GET /fails answered 503");
+    assert!(event["user"].is_null(), "{event}");
+
+    request(port, "/logs", "");
+    let event = next();
+    assert_eq!(event["message"], "not charged for [email]");
+    assert_eq!(event["logger"], "billing");
+    assert_eq!(event["transaction"], "GET /logs");
+    assert_eq!(
+        event["extra"],
+        serde_json::json!({"amount": "12", "note": "see [address]"})
+    );
+
+    request(port, "/panicking", "");
+    let event = next();
+    assert_eq!(event["transaction"], "job panicking");
+    assert_eq!(event["exception"]["values"][0]["value"], "job panics");
+    request(port, "/other", "");
+    let event = next();
+    assert_eq!(event["transaction"], "job other");
+    assert_eq!(event["exception"]["values"][0]["type"], "failed");
+
+    // Neither an answer that is no failure of the server's nor a page that
+    // is not there is reported.
+    request(port, "/nowhere", "");
+    stop(&mut child);
+    assert!(sent.recv_timeout(Duration::from_millis(300)).is_err());
+    let mut told = String::new();
+    errors.read_to_string(&mut told).unwrap();
+    assert!(!told.contains("sentry:"), "{told}");
     let _ = std::fs::remove_dir_all(&work);
 }

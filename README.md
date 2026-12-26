@@ -529,7 +529,7 @@ A statement waits for the statements that made the bindings it reads, and for th
 | `runtime/runtime.c` | The runtime linked into every program: reference counting, strings, lists, generators, console and files, and the thread pool |
 | `src/sql/` | Declared databases: the expansion of `database` items into row classes and model functions (`mod.rs`), the SQL reader that finds the tables a statement touches and the types of its columns (`analyze.rs`), schemas and their CREATE statements (`schema.rs`), and fetching references ahead in loops (`fetch.rs`) |
 | `runtime/sql.c`, `runtime/tls.c` | The runtime's SQL part, linked into programs that use databases: connection pools, transactions for `atomic`, the SQLite driver and the Postgres protocol; TLS and hashes over Mbed TLS |
-| `runtime/sqlite`, `runtime/mbedtls`, `build.rs` | SQLite 3.51.1 and Mbed TLS 3.6.5 (Apache-2.0), compiled once by `build.rs` into an archive that `dst` carries |
+| `runtime/sqlite`, `runtime/mbedtls`, `runtime/webp`, `build.rs` | SQLite 3.51.1, Mbed TLS 3.6.5 (Apache-2.0) and libwebp 1.6.0 (BSD), compiled once by `build.rs` into an archive that `dst` carries |
 | `src/format.rs` | `dst format`: prints the syntax tree back in the one Destrier style, with the comments |
 | `src/server.rs` | `dst lsp`: the language server (diagnostics, formatting, hover, go to definition, outline) |
 | `editors/vscode` | The VS Code extension: syntax colors and the language client |

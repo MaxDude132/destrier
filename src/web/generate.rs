@@ -247,6 +247,7 @@ pub fn generate(
     diagnostics.append(&mut rewriter.diagnostics);
     let mut job_calls = JobCalls {
         jobs: collected.jobs.iter().map(|job| job.name.clone()).collect(),
+        hidden: Vec::new(),
         diagnostics: Vec::new(),
     };
     for item in &mut program.items {
@@ -1274,6 +1275,11 @@ impl Generator {
     /// syntax.
     fn value_function(&mut self, full: String, ty: TypeExpression, value: &Expression) -> String {
         let placeholder = self.name(&full);
+        // A handler with several routes, or a dependency of several
+        // handlers, has one for all.
+        if self.defaults.iter().any(|made| made.name.name == full) {
+            return placeholder;
+        }
         let span = value.span;
         let parameters = Vec::new();
         self.defaults.push(Function {
@@ -1609,7 +1615,8 @@ impl Generator {
             sign_in if sign_in.starts_with("server.SignIn<") => {
                 let to_json = self.name("json.to_json");
                 format!(
-                    "{}({value}.redirect, {value}.token, {to_json}({value}.value))",
+                    "{}({value}.redirect, {value}.token, {value}.end_others, \
+                     {to_json}({value}.value))",
                     self.server("sign_in_response")
                 )
             }
@@ -2619,12 +2626,43 @@ fn job_table(name: &str, columns: &[(&str, &str, bool)], span: Span) -> Table {
 /// that named arguments and defaults work as in a call of the function).
 struct JobCalls {
     jobs: HashSet<String>,
+    /// The parameters and bindings in scope: a name of theirs is no job.
+    hidden: Vec<String>,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl super::visit::Visitor for JobCalls {
+    fn function(&mut self, function: &mut Function) {
+        let outside = self.hidden.len();
+        for parameter in &function.parameters {
+            if let Parameter::Named { name, .. } = parameter {
+                self.hidden.push(name.name.clone());
+            }
+        }
+        super::visit::walk_function(self, function);
+        self.hidden.truncate(outside);
+    }
+
+    fn block(&mut self, block: &mut Block) {
+        let outside = self.hidden.len();
+        super::visit::walk_block(self, block);
+        self.hidden.truncate(outside);
+    }
+
+    fn statement(&mut self, statement: &mut Statement) {
+        super::visit::walk_statement(self, statement);
+        if let Statement::Binding { name, .. } = statement {
+            self.hidden.push(name.name.clone());
+        }
+    }
+
     fn expression(&mut self, expression: &mut Expression) {
+        let outside = self.hidden.len();
+        if let ExpressionKind::For { variable, .. } = &expression.kind {
+            self.hidden.push(variable.name.clone());
+        }
         super::visit::walk_expression(self, expression);
+        self.hidden.truncate(outside);
         let ExpressionKind::Call { callee, arguments } = &mut expression.kind else {
             return;
         };
@@ -2634,7 +2672,7 @@ impl super::visit::Visitor for JobCalls {
         let ExpressionKind::Name(job) = &object.kind else {
             return;
         };
-        if !self.jobs.contains(job) {
+        if !self.jobs.contains(job) || self.hidden.contains(job) {
             return;
         }
         let span = callee.span;

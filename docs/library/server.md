@@ -463,7 +463,7 @@ gif, 2336 × 2336
 {"detail":[{"location":"body","field":"photo","message":"expected an image (PNG, JPEG, GIF, WebP or AVIF), found svg"}]}
 ```
 
-To keep a smaller copy, such as a thumbnail, read the upload's bytes and give them to the [`images`](images.md) module: `cover(read_bytes(form.photo.path)!, 200, 200)!` is a 200 × 200 picture of its middle, `fit(..., 1600, 1600)!` one no larger than 1600 pixels a side. PNG and JPEG uploads can be resized; `form.photo.only(["png", "jpeg"])!` refuses the others first.
+To keep a smaller copy, such as a thumbnail, read the upload's bytes and give them to the [`images`](images.md) module: `cover(read_bytes(form.photo.path)!, 200, 200)!` is a 200 × 200 picture of its middle, `fit(..., 1600, 1600)!` one no larger than 1600 pixels a side. PNG, JPEG, WebP and GIF uploads can be resized; `form.photo.only(["png", "jpeg", "webp", "gif"])!` refuses the others first.
 
 ### Limits
 
@@ -664,7 +664,7 @@ signed in as user 7
 401
 ```
 
-`SignIn` takes `redirect = "/home"` to send the browser on with a 303 (a sign-in form wants that), and `token = true` to also answer a bearer token for API clients, as `{"access_token": "...", "token_type": "bearer", "expires_in": 1209600}`. `SignedIn<T>` accepts that token in an `authorization: Bearer ...` header as well as the cookie, so one handler serves browsers and API clients. `SignOut(redirect = "/")` redirects too.
+`SignIn` takes `redirect = "/home"` to send the browser on with a 303 (a sign-in form wants that), and `token = true` to also answer a bearer token for API clients, as `{"access_token": "...", "token_type": "bearer", "expires_in": 1209600}`. `SignedIn<T>` accepts that token in an `authorization: Bearer ...` header as well as the cookie, so one handler serves browsers and API clients. `SignOut(redirect = "/")` redirects too. `SignIn(id, end_others = true)`, for when a password has changed, ends the person's other sessions, and `SignOut(everywhere = true)` ends them all; both need a `store` (below).
 
 `sessions` takes:
 
@@ -676,7 +676,7 @@ signed in as user 7
 | `store` | none | Where sessions live, when not in the cookie (see below) |
 | `secure` | over HTTPS | Whether the cookie is sent over HTTPS only |
 
-By default the signed-in value is sealed into the cookie itself, encrypted and signed with the secret (see [sealed tokens](security.md#sealed-tokens)): the server keeps nothing, and several server processes share sessions as long as they share the secret. A sealed cookie stays valid until it expires, even after `SignOut` (the browser forgets it, but a copy would still work). With a `store`, the cookie holds only a random id, the value stays on the server, and signing out forgets it at once. `memory_store()` keeps sessions in the server's memory: lost when it stops, and not shared between processes. A `SessionStore` is made of three functions, so one over a database table is a few lines:
+By default the signed-in value is sealed into the cookie itself, encrypted and signed with the secret (see [sealed tokens](security.md#sealed-tokens)): the server keeps nothing, and several server processes share sessions as long as they share the secret. A sealed cookie stays valid until it expires, even after `SignOut` (the browser forgets it, but a copy would still work). With a `store`, the cookie holds only a random id, the value stays on the server, and signing out forgets it at once. `memory_store()` keeps sessions in the server's memory: lost when it stops, and not shared between processes. A `SessionStore` is made of a few functions, so one over a database table is short. The last, `forget_all`, forgets the sessions of one value (a person's); it may be left out by a server that never ends them all:
 
 ```destrier check
 from server import Server, SessionStore, sessions
@@ -714,7 +714,18 @@ fun forget(token: String) {
     }
 }
 
-app = Server(middleware = [sessions(environment("SESSION_SECRET") ?? "", store = SessionStore(load, save, forget))])
+fun forget_all(value: String) {
+    match Session.filter(Session.value == value).delete() {
+        Failure(_) => panic("cannot forget the sessions")
+        succeeded => succeeded
+    }
+}
+
+fun kept() -> SessionStore {
+    SessionStore(load, save, forget, forget_all)
+}
+
+app = Server(middleware = [sessions(environment("SESSION_SECRET") ?? "", store = kept())])
 ```
 
 The session cookie is `HttpOnly` (the page's scripts cannot read it) and `SameSite=Lax`. A request that changes something (any method but GET, HEAD and OPTIONS), signed in by its cookie, must come from the server's own site: when the browser's `origin` header names another site, the answer is a 403. Together they stop cross-site request forgery without tokens in forms. Requests signed in with a bearer token are not checked, since browsers never add one by themselves.
@@ -761,7 +772,7 @@ stats for admin
 401 Basic realm="api", charset="UTF-8"
 ```
 
-The [security](security.md) module hashes passwords, makes random tokens (for API keys) and reads JSON Web Tokens. The [oauth](oauth.md) module signs people in with Google, GitHub or any OpenID Connect provider.
+The [authentication](authentication.md) module has what comes next: a new password by mail, confirming an address, and signing in with a second step. The [security](security.md) module hashes passwords, makes random tokens (for API keys) and reads JSON Web Tokens. The [oauth](oauth.md) module signs people in with Google, GitHub or any OpenID Connect provider.
 
 ## Cookies
 

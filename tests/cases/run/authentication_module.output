@@ -1,0 +1,63 @@
+good: account 1 ""
+still: account 1 ""
+altered: this link is not valid (400)
+cut: this link is not valid (400)
+empty: this link is not valid (400)
+another's: this link is not valid (400)
+no account: this link was already used (400)
+late: this link has expired (400)
+another purpose: this link is not valid (400)
+value: account 1 "ann@example.com"
+used: this link was already used (400)
+new one: account 1 ""
+gone: this link was already used (400)
+ Ann@Example.com : ann@example.com
+ann@localhost: none
+ann: none
+a@b@c.d: none
+@example.com: none
+ann@.com: none
+a b@example.com: none
+élise@exemple.fr: élise@exemple.fr
+short: a password needs at least 8 characters
+password: this password is too common
+Sunshine2024!: this password is too common
+12345678: this password is too common
+annabel.lee1: this password is too close to your name or address
+Example.com: this password is too close to your name or address
+correct horse: good
+tr0ub4dor&3: good
+short
+long
+59: 287082
+1111111109: 081804
+1111111111: 050471
+1234567890: 005924
+2000000000: 279037
+20000000000: 353130
+true
+true
+used: -1
+wrong: -1 -1
+a step late: true
+two steps late: -1
+GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ
+true
+true
+otpauth://totp/Gift%20Wyse:ann@example.com?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=Gift%20Wyse&algorithm=SHA1&digits=6&period=30
+32
+10 19 10
+9 false
+true
+ true
+MY====== true
+MZXQ==== true
+MZXW6=== true
+MZXW6YQ= true
+MZXW6YTB true
+MZXW6YTBOI====== true
+true
+773ea91e36800e46854db8ebd09181a72959098b3ef8c122d9635514ced565fe
+125d7342b9ac11cd91a39af48aa17b4f63f175d3
+fa73b0089d56a284efb0f0756c890be9
+5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843

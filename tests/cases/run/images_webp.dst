@@ -1,0 +1,72 @@
+// WebP images read and written, and the first picture of a GIF or of an
+// animated WebP.
+from images import image_info, fit, cover, ImageError
+
+// 64 x 40: the left half red, the right half blue, transparent below.
+sprite = Bytes.from_base64(
+    "UklGRsgAAABXRUJQVlA4WAoAAAAQAAAAPwAAJwAAQUxQSBcAAAABDzD/ERFCTdsGTPiTDoGON6L/6V3iAABWUDgg" +
+        "igAAALAGAJ0BKkAAKAA+bSySRaQioZarNthABsSgDOca7+Aatjyv5AJgB/gMIA/wHt/3cB+gACvM8DtHdanDCLMQ" +
+        "AP7wOD4HW8MoPaWd2zST/GAS8v1qJX69ln9iv+B+hKwNJvFHncU+bXFGe3GfkLzE/O74bZ0j1JtcIiunfnmfKoo0" +
+        "zvfbP+VkWAAAAA==",
+) ??
+    "".to_bytes()
+
+// The same without transparency, its EXIF saying "turn a quarter right".
+photo = Bytes.from_base64(
+    "UklGRtgAAABXRUJQVlA4WAoAAAAIAAAAPwAAJwAAVlA4IJgAAADwBgCdASpAACgAPm0ukkWkIqGYBABABsSgDJwa" +
+        "F+V66Rxj5AJgB/gMJA/qvt/3cB+gAID7z00qOKvWSm9meN7AAP7wODwiRC0sO0s8ae7Z+p/5A/ns7v179f8EP8pV" +
+        "DKb/pC/7tP0qynMK1iWEnSLa0HmyLufAMdZUgVWkXhfib5OivUK5nUJdAhNXPzASqUTly1fQAAAAAEVYSUYaAAAA" +
+        "TU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAA=",
+) ??
+    "".to_bytes()
+
+// The same as an animation of two pictures.
+animation = Bytes.from_base64(
+    "UklGRioBAABXRUJQVlA4WAoAAAACAAAAPwAAJwAAQU5JTQYAAAAAAAAAAABBTk1GfAAAAAAAAAAAAD8AAB0AAGQA" +
+        "AAJWUDggZAAAABAFAJ0BKkAAHgA+bTCURqQjIiEsCACADYljBigA+sAAfiBpgPxJ/AAF0UXiZ1y67kAA/vA4PHCZ" +
+        "bDbZ3Oeu/Oa/00NmYSbaehyKv8SF/4kL/xIVxn/KvdP9K3X5OmZckTmAAABBTk1GegAAAAAAAAAAAD8AAB0AAGQA" +
+        "AABWUDggYgAAALQEAJ0BKkAAHgA+bTCURoLAgAAA2JYwYoAPzUAH4gaYD8SfwABdFF4mdcuu5AAA/vUnWVTQMoX/" +
+        "gmUy9KaM2L8oBwnpTlo6j3+K3/it//Fb3Cr5S/17f5lNmYSA8qj36AAA",
+) ??
+    "".to_bytes()
+
+// The same as an animated GIF, its blue half transparent.
+gif = Bytes.from_base64(
+    "R0lGODlhQAAoAIEAABQo3MgeHgAAAAAAACH5BAkKAAAALAAAAABAACgAAAi0AAMIHEiwoMGDBAEoXMiwocOHDBFK" +
+        "nFgQosWLDSlqlIixo8WNICt6HBkxpEmSKAGYPJly5MqQLV2+3BjT40yaNTHe1JhT586JPS/+BBoU4lCORR8eRZhU" +
+        "6VKDTR0+hRq15NSBVa1eDZB14VasXVV+5Rp2LNmuZsOK/ao2bdmxbeG+ZTt3a1y6aOV2FcC3r9+/gAMLHky4sOHD" +
+        "iBMrXsy4sePHkCNLnky5suXLmDNr3sy5M+GAACH5BAkKAAAALAAAAABAACgAgRQo3MgeHgAAAAAAAAi0AAEIHEiw" +
+        "oMGDBAMoXMiwocOHDBFKnFgQosWLDSlqlIixo8WNICt6HBkxpEmSKAOYPJly5MqQLV2+3BjT40yaNTHe1JhT586J" +
+        "PS/+BBoU4lCORR8eRZhU6VKDTR0+hRq15NSBVa1eBZB14VasXVV+5Rp2LNmuZsOK/ao2bdmxbeG+ZTt3a1y6aOV2" +
+        "FcC3r9+/gAMLHky4sOHDiBMrXsy4sePHkCNLnky5suXLmDNr3sy5M+GAADs=",
+) ??
+    "".to_bytes()
+
+fun shown(image: Bytes) -> String {
+    match image_info(image) {
+        Failure(problem) => "error: {problem.message}"
+        info => "{info.width} x {info.height} {info.kind}"
+    }
+}
+
+fun made(result: Bytes ! ImageError) -> String {
+    match result {
+        Failure(problem) => "error: {problem.message}"
+        image => shown(image)
+    }
+}
+
+print("sprite: {shown(sprite)}")
+print("photo: {shown(photo)}")
+print("animation: {shown(animation)}")
+print("gif: {shown(gif)}")
+for image in [sprite, photo, animation, gif] {
+    print("its own kind: {made(fit(image, 20, 20))}")
+    for kind in ["webp", "png", "jpeg"] {
+        small = cover(image, 16, 16, kind = kind, quality = 70)!
+        // What was written is read again.
+        print("{kind}: {shown(small)}, again {made(fit(small, 8, 8, kind = "webp"))}")
+    }
+}
+print("cut short: {made(fit(sprite.slice(0, 60), 10, 10))}")
+print("gif out: {made(fit(gif, 10, 10, kind = "gif"))}")

@@ -1,0 +1,14 @@
+// Ending someone's other sessions without a store that can is a mistake of the
+// program, not something to pass over.
+from server import Server, SignIn, sessions
+from http import Request
+
+app = Server(middleware = [sessions("a secret of thirty-two characters!")])
+
+@app.post("/in")
+fun enter(alone: Bool = false) -> SignIn<Int> {
+    SignIn(1, end_others = alone)
+}
+
+print(app.test(Request.post("/in", "")).status)
+print(app.test(Request.post("/in?alone=true", "")).status)

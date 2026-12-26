@@ -95,9 +95,10 @@ Data that is not text: a picture, a zip, a hash. Like `String`, a `Bytes` value 
 | `to_int()`, `to_int_little()` | `Int` | The number the bytes write, the most significant byte first, or last (`little`); never negative, 0 for no bytes |
 | `to_hex()` | `String` | Two lowercase hexadecimal digits per byte |
 | `to_base64()`, `to_base64url()` | `String` | Base64, padded; or the URL-safe alphabet, unpadded |
+| `to_base32()` | `String` | Base32 (RFC 4648), padded |
 | `to_bytes()` | `Bytes` | The bytes themselves: `Bytes` fits wherever text or bytes are taken |
 
-`Bytes.from_hex(text)`, `Bytes.from_base64(text)` (either alphabet, padded or not, line breaks skipped) and `Bytes.from_list(items)` make bytes, or give `none` when the text or the list holds no bytes. Bytes join with `+` and compare with `==`.
+`Bytes.from_hex(text)`, `Bytes.from_base64(text)` (either alphabet, padded or not, line breaks skipped), `Bytes.from_base32(text)` (either case, padded or not, spaces and dashes skipped) and `Bytes.from_list(items)` make bytes, or give `none` when the text or the list holds no bytes. Bytes join with `+` and compare with `==`.
 
 A binary file is built from pieces:
 

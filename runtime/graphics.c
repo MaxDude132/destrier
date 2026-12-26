@@ -60,6 +60,10 @@ static pthread_mutex_t graphics_shared_lock = PTHREAD_MUTEX_INITIALIZER;
 #define STB_IMAGE_STATIC
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
+// (GIF for the `images` module alone, which then uses this one.)
+#ifdef DESTRIER_IMAGES
+#define STBI_ONLY_GIF
+#endif
 #define STBI_NO_STDIO
 #define STBI_NO_THREAD_LOCALS
 #define STBI_NO_SIMD

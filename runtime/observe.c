@@ -340,20 +340,8 @@ String *destrier_metrics_run(String *operation, String *arguments) {
     return destrier_string_new("", 0);
 }
 
-// The route `App.route` chose for the request, for its metrics and span.
+// The room for a route's path.
 #define ROUTE_ROOM 256
-
-void destrier_server_route(String *path) {
-    if (trace_current == NULL || trace_current->route == NULL) {
-        return;
-    }
-    size_t length = (size_t)path->length;
-    if (length >= ROUTE_ROOM) {
-        length = ROUTE_ROOM - 1;
-    }
-    memcpy(trace_current->route, path->bytes, length);
-    trace_current->route[length] = '\0';
-}
 
 static void metric_label(Buffer *out, const char *name, const char *value) {
     if (out->length > 0) {
@@ -473,6 +461,37 @@ static void trace_hex(char *out, const unsigned char *bytes, size_t count) {
     }
 }
 
+// Sends `body` to a collector: its answer's status, or 0 with why not.
+static int observe_post(const char *to, const char *with, Buffer *body, char **problem) {
+    pthread_once(&curl_once, load_curl);
+    Curl *handle = curl.problem == NULL ? curl.easy_init() : NULL;
+    if (handle == NULL) {
+        *problem = copy_text(curl.problem != NULL ? curl.problem : "cannot start a request");
+        return 0;
+    }
+    String *method = string_from_c("POST");
+    String *url = string_from_c(to);
+    String *headers = string_from_c(with);
+    String *text = destrier_string_new(body->bytes, (int64_t)body->length);
+    String *error = NULL;
+    int status = 0;
+    String *answer =
+        http_exchange_plain(&curl, handle, method, url, headers, text, small_word(10000), &error);
+    if (answer == NULL) {
+        *problem = copy_text(error->bytes);
+        destrier_release(error);
+    } else {
+        status = atoi(answer->bytes);
+    }
+    destrier_release(answer);
+    destrier_release(method);
+    destrier_release(url);
+    destrier_release(headers);
+    destrier_release(text);
+    curl.easy_cleanup(handle);
+    return status;
+}
+
 // Sends what waits. Called with the lock, which it gives up meanwhile.
 static void trace_send(void) {
     Buffer spans = trace_queue;
@@ -486,34 +505,13 @@ static void trace_send(void) {
     metric_text(&body, "]},\"scopeSpans\":[{\"scope\":{\"name\":\"destrier\"},\"spans\":[");
     buffer_add(&body, spans.bytes, spans.length);
     metric_text(&body, "]}]}]}");
-    pthread_once(&curl_once, load_curl);
-    Curl *handle = curl.problem == NULL ? curl.easy_init() : NULL;
     static bool told;
     char *problem = NULL;
-    if (handle == NULL) {
-        problem = copy_text(curl.problem != NULL ? curl.problem : "cannot start a request");
-    } else {
-        String *method = string_from_c("POST");
-        String *url = string_from_c(trace_url);
-        String *headers = string_from_c(trace_headers);
-        String *text = destrier_string_new(body.bytes, (int64_t)body.length);
-        String *error = NULL;
-        String *answer =
-            http_exchange_plain(&curl, handle, method, url, headers, text, small_word(10000), &error);
-        if (answer == NULL) {
-            problem = copy_text(error->bytes);
-            destrier_release(error);
-        } else if (answer->bytes[0] != '2') {
-            char status[64];
-            snprintf(status, sizeof status, "it answered with status %.3s", answer->bytes);
-            problem = copy_text(status);
-        }
-        destrier_release(answer);
-        destrier_release(method);
-        destrier_release(url);
-        destrier_release(headers);
-        destrier_release(text);
-        curl.easy_cleanup(handle);
+    int status = observe_post(trace_url, trace_headers, &body, &problem);
+    if (problem == NULL && status / 100 != 2) {
+        char text[64];
+        snprintf(text, sizeof text, "it answered with status %d", status);
+        problem = copy_text(text);
     }
     if (problem != NULL && !told) {
         told = true;
@@ -841,6 +839,474 @@ static char *trace_url_shown(const char *url) {
     return shown;
 }
 
+// ----- Reports of what went wrong --------------------------------------------
+//
+// With `SENTRY_DSN` in the environment, what goes wrong is sent to Sentry, or
+// to another service that reads the same (GlitchTip, Bugsink):
+//
+//     SENTRY_DSN=https://<key>@<server>/<project>
+//     SENTRY_ENVIRONMENT=production
+//     SENTRY_RELEASE=shop@1.4.0
+//
+// That is a handler that panics, an answer of 500 or more, a job or schedule
+// that failed for good, and a line logged as an error. A report says the
+// route, the method, the status and the id of who is signed in. Bodies,
+// headers, cookies, query strings and the client's address are not looked
+// at, and addresses (of mail and of computers) are taken out of the text.
+// Reports wait in a queue that a thread of its own sends.
+
+// A request the server answers (server.c).
+typedef struct ServedRequest {
+    TraceSpan span;
+    char route[ROUTE_ROOM];
+    // Who is signed in, as JSON, or "".
+    char user[128];
+    const char *method;
+    bool on;
+    // Whether what went wrong is reported already.
+    bool reported;
+} ServedRequest;
+
+typedef struct Report {
+    struct Report *next;
+    Buffer body;
+} Report;
+
+static pthread_once_t report_once = PTHREAD_ONCE_INIT;
+static bool report_on;
+static char *report_url;
+static char *report_headers;
+// The fields every event has.
+static char *report_common;
+
+static pthread_mutex_t report_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t report_changed = PTHREAD_COND_INITIALIZER;
+static Report *report_first;
+static Report *report_last;
+static size_t report_waiting;
+static bool report_sending;
+// Past this many waiting reports, new ones are dropped.
+#define REPORT_MOST 100
+
+// The job or schedule that runs on this thread, or "".
+static _Thread_local char report_work[128];
+
+__attribute__((unused)) static void report_working(const char *name) {
+    snprintf(report_work, sizeof report_work, "%s", name);
+}
+
+// The request being answered on this thread, or for it, or NULL.
+static ServedRequest *report_request(void) {
+    if (trace_current == NULL || trace_current->route == NULL) {
+        return NULL;
+    }
+    return (ServedRequest *)(trace_current->route - offsetof(ServedRequest, route));
+}
+
+// The route `App.route` chose for the request, for its metrics, its span and
+// its reports; after a line break, who is signed in, as JSON.
+void destrier_server_route(String *path) {
+    ServedRequest *served = report_request();
+    if (served == NULL) {
+        return;
+    }
+    size_t length = strcspn(path->bytes, "\n");
+    const char *user = path->bytes[length] == '\n' ? path->bytes + length + 1 : "";
+    if (length >= sizeof served->route) {
+        length = sizeof served->route - 1;
+    }
+    memcpy(served->route, path->bytes, length);
+    served->route[length] = '\0';
+    // An id: a number or a text, not a whole person.
+    if (strlen(user) < sizeof served->user && user[0] != '{' && user[0] != '[') {
+        strcpy(served->user, user);
+    }
+}
+
+static bool report_letter(char byte) {
+    return isalnum((unsigned char)byte) || (byte != '\0' && strchr("._%+-", byte) != NULL) ||
+           (unsigned char)byte >= 0x80;
+}
+
+// How many bytes of an address of a computer start at `text`, or 0.
+static size_t report_address(const char *text) {
+    size_t length = strspn(text, "0123456789.");
+    int a, b, c, d, read = 0;
+    if (length >= 7 && sscanf(text, "%3d.%3d.%3d.%3d%n", &a, &b, &c, &d, &read) == 4 &&
+        a < 256 && b < 256 && c < 256 && d < 256) {
+        return (size_t)read;
+    }
+    length = strspn(text, "0123456789abcdefABCDEF:");
+    size_t colons = 0;
+    bool digits = false;
+    for (size_t index = 0; index < length; index++) {
+        colons += text[index] == ':';
+        digits = digits || isdigit((unsigned char)text[index]);
+    }
+    char *twice = memmem(text, length, "::", 2);
+    bool address = digits && length > 2 && (colons == 7 || (twice != NULL && colons < 8));
+    return address && !isalnum((unsigned char)text[length]) ? length : 0;
+}
+
+// `text` without the mail addresses and the computers' addresses in it.
+static char *report_cleaned(const char *text) {
+    Buffer out = {0};
+    size_t word = 0;  // where the word before starts in `out`
+    for (const char *at = text; *at != '\0';) {
+        bool starts = at == text || !isalnum((unsigned char)at[-1]);
+        size_t address = starts && (isxdigit((unsigned char)*at) || *at == ':')
+                             ? report_address(at)
+                             : 0;
+        if (address > 0) {
+            metric_text(&out, "[address]");
+            at += address;
+            word = out.length;
+            continue;
+        }
+        if (*at == '@' && out.length > word) {
+            size_t length = 1;
+            bool dotted = false;
+            while (report_letter(at[length])) {
+                dotted = dotted || at[length] == '.';
+                length++;
+            }
+            if (dotted) {
+                out.length = word;
+                metric_text(&out, "[email]");
+                at += length;
+                word = out.length;
+                continue;
+            }
+        }
+        buffer_add(&out, at, 1);
+        if (!report_letter(*at)) {
+            word = out.length;
+        }
+        at++;
+    }
+    buffer_add(&out, "", 1);
+    return out.bytes;
+}
+
+static void report_text(Buffer *out, const char *text) {
+    char *cleaned = report_cleaned(text);
+    trace_json(out, cleaned);
+    free(cleaned);
+}
+
+// Whether a line's field is kept out, going by its name.
+static bool report_private(const char *name) {
+    static const char *const names[] = {"password", "secret", "token",  "cookie", "authorization",
+                                        "email",    "mail",   "client", "phone",  "address"};
+    for (size_t index = 0; index < sizeof names / sizeof names[0]; index++) {
+        size_t length = strlen(names[index]);
+        for (const char *at = name; *at != '\0'; at++) {
+            if (strncasecmp(at, names[index], length) == 0) {
+                return true;
+            }
+        }
+    }
+    return strcasecmp(name, "ip") == 0;
+}
+
+// Reads the DSN, `https://key@server/project`: whether it is one.
+static bool report_read(const char *dsn) {
+    const char *host = strstr(dsn, "://");
+    const char *at = host == NULL ? NULL : strchr(host, '@');
+    const char *project = at == NULL ? NULL : strrchr(at, '/');
+    if (project == NULL || strncmp(dsn, "http", 4) != 0 || at == host + 3 || project[1] == '\0' ||
+        strcspn(dsn, " \r\n") != strlen(dsn)) {
+        return false;
+    }
+    Buffer url = {0};
+    buffer_add(&url, dsn, (size_t)(host + 3 - dsn));
+    buffer_add(&url, at + 1, (size_t)(project - at));
+    metric_text(&url, "api/");
+    metric_text(&url, project + 1);
+    metric_text(&url, "/envelope/");
+    buffer_add(&url, "", 1);
+    report_url = url.bytes;
+    // An old DSN has a second key after the first.
+    size_t key = strcspn(host + 3, ":@");
+    Buffer headers = {0};
+    metric_text(&headers, "Content-Type: application/x-sentry-envelope\nX-Sentry-Auth: Sentry "
+                          "sentry_version=7, sentry_client=destrier/1, sentry_key=");
+    buffer_add(&headers, host + 3, key);
+    buffer_add(&headers, "", 1);
+    report_headers = headers.bytes;
+    return true;
+}
+
+static void *report_sender(void *unused) {
+    (void)unused;
+    serial_thread = true;
+    bool told = false;
+    int64_t quiet = 0;
+    pthread_mutex_lock(&report_lock);
+    for (;;) {
+        Report *report = report_first;
+        if (report == NULL) {
+            pthread_cond_wait(&report_changed, &report_lock);
+            continue;
+        }
+        report_first = report->next;
+        report_last = report_first == NULL ? NULL : report_last;
+        report_waiting--;
+        report_sending = true;
+        pthread_mutex_unlock(&report_lock);
+        char *problem = NULL;
+        int status = 200;
+        if (now() >= quiet) {
+            status = observe_post(report_url, report_headers, &report->body, &problem);
+        }
+        if (status == 429) {
+            // Too many: nothing for a minute.
+            quiet = now() + 60000000000;
+        } else if (problem == NULL && status / 100 != 2) {
+            char text[64];
+            snprintf(text, sizeof text, "it answered with status %d", status);
+            problem = copy_text(text);
+        }
+        if (problem != NULL && !told) {
+            told = true;
+            fprintf(stderr, "sentry: could not send a report: %s\n", problem);
+        }
+        free(problem);
+        free(report->body.bytes);
+        free(report);
+        pthread_mutex_lock(&report_lock);
+        report_sending = false;
+        pthread_cond_broadcast(&report_changed);
+    }
+    return NULL;
+}
+
+// The end of the program: what waits is sent, within two seconds.
+static void report_end_all(void) {
+    struct timespec until;
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += 2;
+    pthread_mutex_lock(&report_lock);
+    while ((report_first != NULL || report_sending) &&
+           pthread_cond_timedwait(&report_changed, &report_lock, &until) == 0) {
+    }
+    pthread_mutex_unlock(&report_lock);
+}
+
+static void report_start(void) {
+    const char *dsn = getenv("SENTRY_DSN");
+    if (dsn == NULL || dsn[0] == '\0') {
+        return;
+    }
+    if (!report_read(dsn)) {
+        fprintf(stderr, "sentry: SENTRY_DSN is not like https://key@server/project\n");
+        return;
+    }
+    const char *environment = getenv("SENTRY_ENVIRONMENT");
+    const char *release = getenv("SENTRY_RELEASE");
+    Buffer common = {0};
+    metric_text(&common, "\"platform\":\"other\",\"level\":\"error\",\"sdk\":{\"name\":\"destrier\","
+                         "\"version\":\"1\"},\"environment\":");
+    trace_json(&common, environment != NULL && environment[0] != '\0' ? environment : "production");
+    if (release != NULL && release[0] != '\0') {
+        metric_text(&common, ",\"release\":");
+        trace_json(&common, release);
+    }
+    buffer_add(&common, "", 1);
+    report_common = common.bytes;
+    destrier_sharing_forever();
+    pthread_t thread;
+    if (pthread_create(&thread, NULL, report_sender, NULL) != 0) {
+        return;
+    }
+    pthread_detach(thread);
+    atexit(report_end_all);
+    report_on = true;
+}
+
+// (Also called as the server starts, to tell of a DSN that is not one.)
+static inline bool reporting(void) {
+    pthread_once(&report_once, report_start);
+    return report_on;
+}
+
+// Sends one event: `what` holds the fields that say what went wrong, and
+// `name` where, when no request does.
+static void report_event(Buffer *what, const char *name, int status) {
+    unsigned char id[16];
+    char hex[33];
+    trace_random(id, sizeof id);
+    trace_hex(hex, id, sizeof id);
+    struct timespec time;
+    clock_gettime(CLOCK_REALTIME, &time);
+    Buffer event = {0};
+    metric_text(&event, "{\"event_id\":\"");
+    metric_text(&event, hex);
+    char text[64];
+    snprintf(text, sizeof text, "\",\"timestamp\":%lld.%03ld,", (long long)time.tv_sec,
+             (long)(time.tv_nsec / 1000000));
+    metric_text(&event, text);
+    metric_text(&event, report_common);
+    ServedRequest *served = report_request();
+    if (served != NULL) {
+        served->reported = true;
+        char where[ROUTE_ROOM + 16];
+        snprintf(where, sizeof where, "%s %s", served->method,
+                 served->route[0] != '\0' ? served->route : "(no route)");
+        metric_text(&event, ",\"transaction\":");
+        trace_json(&event, where);
+        metric_text(&event, ",\"tags\":{\"method\":");
+        trace_json(&event, served->method);
+        metric_text(&event, ",\"route\":");
+        trace_json(&event, served->route);
+        if (status > 0) {
+            snprintf(text, sizeof text, ",\"status\":\"%d\"", status);
+            metric_text(&event, text);
+        }
+        metric_text(&event, "}");
+        if (served->user[0] != '\0') {
+            // A text is in quotes already.
+            size_t length = strlen(served->user);
+            bool quoted = served->user[0] == '"' && length >= 2;
+            char *user = strndup(served->user + quoted, length - (quoted ? 2 : 0));
+            metric_text(&event, ",\"user\":{\"id\":");
+            report_text(&event, user);
+            metric_text(&event, "}");
+            free(user);
+        }
+    } else if (name != NULL) {
+        metric_text(&event, ",\"transaction\":");
+        trace_json(&event, name);
+    }
+    if (trace_on && trace_current != NULL) {
+        char trace[33];
+        char span[17];
+        trace_hex(trace, trace_current->trace, 16);
+        trace_hex(span, trace_current->span, 8);
+        metric_text(&event, ",\"contexts\":{\"trace\":{\"trace_id\":\"");
+        metric_text(&event, trace);
+        metric_text(&event, "\",\"span_id\":\"");
+        metric_text(&event, span);
+        metric_text(&event, "\"}}");
+    }
+    buffer_add(&event, what->bytes, what->length);
+    metric_text(&event, "}");
+    free(what->bytes);
+    Report *report = allocate_bytes(sizeof(Report));
+    *report = (Report){0};
+    metric_text(&report->body, "{\"event_id\":\"");
+    metric_text(&report->body, hex);
+    snprintf(text, sizeof text, "\"}\n{\"type\":\"event\",\"length\":%zu}\n", event.length);
+    metric_text(&report->body, text);
+    buffer_add(&report->body, event.bytes, event.length);
+    metric_text(&report->body, "\n");
+    free(event.bytes);
+    pthread_mutex_lock(&report_lock);
+    if (report_waiting >= REPORT_MOST) {
+        pthread_mutex_unlock(&report_lock);
+        free(report->body.bytes);
+        free(report);
+        return;
+    }
+    *(report_last == NULL ? &report_first : &report_last->next) = report;
+    report_last = report;
+    report_waiting++;
+    pthread_cond_broadcast(&report_changed);
+    pthread_mutex_unlock(&report_lock);
+}
+
+// `place` is a panic's: `shop.dst:12 total`, or NULL.
+static void report_exception(const char *type, const char *message, const char *place,
+                             const char *name, int status) {
+    Buffer what = {0};
+    metric_text(&what, ",\"exception\":{\"values\":[{\"type\":");
+    trace_json(&what, type);
+    metric_text(&what, ",\"value\":");
+    report_text(&what, message);
+    size_t file = place == NULL ? 0 : strcspn(place, " ");
+    while (file > 0 && place[file - 1] != ':') {
+        file--;
+    }
+    if (file > 0) {
+        char *path = strndup(place, file - 1);
+        const char *function = strchr(place, ' ');
+        char line[32];
+        snprintf(line, sizeof line, ",\"lineno\":%d", atoi(place + file));
+        metric_text(&what, ",\"stacktrace\":{\"frames\":[{\"filename\":");
+        trace_json(&what, path);
+        metric_text(&what, line);
+        metric_text(&what, ",\"in_app\":true,\"function\":");
+        trace_json(&what, function == NULL ? "" : function + 1);
+        metric_text(&what, "}]}");
+        free(path);
+    }
+    metric_text(&what, "}]}");
+    report_event(&what, name, status);
+}
+
+// A handler, or other work of the server, that panicked (server.c).
+__attribute__((unused)) static void report_panic(const char *message, const char *place) {
+    if (reporting()) {
+        report_exception("panic", message, place, report_work[0] != '\0' ? report_work : NULL, 500);
+    }
+}
+
+// A job or a schedule that failed for good (server.c).
+__attribute__((unused)) static void report_failed(const char *name, const char *why) {
+    if (reporting()) {
+        report_exception("failed", why, NULL, name, 0);
+    }
+}
+
+static void report_message(const char *message, int status, const char *more) {
+    Buffer what = {0};
+    metric_text(&what, ",\"message\":");
+    report_text(&what, message);
+    metric_text(&what, more);
+    report_event(&what, NULL, status);
+}
+
+// An answer of 500 or more that nothing else reported.
+static void report_answered(int status) {
+    ServedRequest *served = report_request();
+    if (served == NULL || !reporting()) {
+        return;
+    }
+    char message[ROUTE_ROOM + 64];
+    snprintf(message, sizeof message, "%s %s answered %d", served->method,
+             served->route[0] != '\0' ? served->route : "(no route)", status);
+    report_message(message, status, "");
+}
+
+// A line logged as an error.
+static void report_logged(const char *logger, const char *message, const LogField *fields,
+                          size_t count) {
+    if (!reporting()) {
+        return;
+    }
+    Buffer more = {0};
+    if (logger[0] != '\0') {
+        metric_text(&more, ",\"logger\":");
+        trace_json(&more, logger);
+    }
+    metric_text(&more, ",\"extra\":{");
+    bool first = true;
+    for (size_t index = 0; index < count; index++) {
+        if (report_private(fields[index].name)) {
+            continue;
+        }
+        metric_text(&more, first ? "" : ",");
+        first = false;
+        trace_json(&more, fields[index].name);
+        metric_text(&more, ":");
+        report_text(&more, fields[index].value);
+    }
+    metric_text(&more, "}");
+    buffer_add(&more, "", 1);
+    report_message(message, 0, more.bytes);
+    free(more.bytes);
+}
+
 // An HTTP request, in a span of its own when tracing.
 static String *http_exchange(const CurlCalls *calls, Curl *handle, String *method, String *url, String *headers,
                              String *body, int64_t timeout_word, String **error) {
@@ -881,20 +1347,12 @@ static String *http_exchange(const CurlCalls *calls, Curl *handle, String *metho
     return answer;
 }
 
-// A request the server answers (server.c).
-typedef struct ServedRequest {
-    TraceSpan span;
-    char route[ROUTE_ROOM];
-    const char *method;
-    bool on;
-} ServedRequest;
-
 __attribute__((unused)) static void served_begin(ServedRequest *served, const char *method,
                                                  const char *path, const char *header) {
 #ifdef DESTRIER_METRICS
     served->on = true;
 #else
-    served->on = tracing();
+    served->on = tracing() || reporting();
 #endif
     if (!served->on) {
         return;
@@ -910,6 +1368,8 @@ __attribute__((unused)) static void served_begin(ServedRequest *served, const ch
         }
     }
     served->route[0] = '\0';
+    served->user[0] = '\0';
+    served->reported = false;
     trace_begin(&served->span, 2, served->method, header);
     served->span.context.route = served->route;
     if (tracing()) {
@@ -938,6 +1398,9 @@ __attribute__((unused)) static void served_end(ServedRequest *served, int status
             snprintf(problem, sizeof problem, "status %d", status);
             span->problem = copy_text(problem);
         }
+    }
+    if (status >= 500 && !served->reported) {
+        report_answered(status);
     }
 #ifdef DESTRIER_METRICS
     metric_request(served->method, served->route, status, now() - span->moment);

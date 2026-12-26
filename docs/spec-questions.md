@@ -2870,3 +2870,25 @@ Build step 5 (the thread pool) needed these.
     - `dst migrations make` keeps the rule when a column of it is renamed, drops it before a column of it is dropped or changes type, and adds it last, once new columns are filled.
     - `create_or_update` finds the row by the table's only key, of one column or several, when it cannot be `none`.
     - **Tests:** `sql_unique_together.dst` in `tests/cases/run` (on Postgres and Redis too, `tests/sql.rs`), `unique_together` in `tests/migrations.rs`, two cases in `tests/cases/check/errors`.
+429. **Errors sent to Sentry (issue #485).** Built on 2026-12-26: a server with `SENTRY_DSN` in its environment reports panics, answers of 500 or more, jobs and schedules that failed for good, and error lines.
+    - **By the environment, like the traces**, rather than a hook (`Server(on_error = ...)`), which the issue gives as the alternative: nothing to write, and other services read the same reports.
+    - **Personal data:** the person signed in is an id, and only when the session holds a number or a text; addresses are taken out of messages. There is no setting to send more.
+    - **An error line is reported at once**, not when its handler succeeds as the line itself is: a handler that logs an error usually fails next.
+    - `panic(...)` now carries its place, also shown in the server's line (`at=shop.dst:12`).
+    - **Fixed on the way:** a job named like a local name of the library (`other`) did not compile.
+    - **Tests:** `what_goes_wrong_is_reported` in `tests/observe.rs`, with a stand-in for Sentry. Not tried against sentry.io itself.
+430. **WebP images, and a GIF's first picture (issue #471).** Built on 2026-12-26: `images` reads and writes WebP, with `quality` and transparency, and reads the first picture of a GIF.
+    - **libwebp 1.6.0 is bundled** (`runtime/webp`, its source without the parts for other processors), like SQLite and Mbed TLS: a program that uses `images` takes from it what it needs. Rejected: a WebP encoder of our own, which would be larger files or worse pictures for years.
+    - **My readings:** a GIF is written as PNG when no `kind` is given, since GIF is not written; of an animated WebP the first picture is read too; its EXIF orientation is applied as a JPEG's; WebP is written with loss at `quality`, its transparency without.
+    - **Tests:** `images_webp.dst`; 90,000 damaged files read under the address sanitizer without a fault.
+431. **Accounts: links that work once, new passwords, a second step (issues #474, #475, #476).** Built on 2026-12-26: a module `authentication`.
+    - **Its name:** the issues say `accounts`, a name that many programs already use for a file of their own, which would then stop compiling.
+    - **No table of tokens.** A token is sealed and tied to something of the account that changes when it is used (`OneUse(purpose, secret, current)`): the password's hash, the address. That makes it work once and ends it when the password changes in another way. `current` is part of `OneUse` rather than a step for the program, so that it cannot be forgotten. Rejected: a table of used tokens, which the program would have to declare and clean.
+    - **Ending other sessions** is said by the handler's answer, like signing in: `SignIn(id, end_others = true)`, `SignOut(everywhere = true)`. A `SessionStore` gets a fourth function, `forget_all`, which may be left out. Without a store that has it, asking is a panic: passing over it would leave a thief signed in.
+    - **The second step has no state of its own in the session.** Between the password and the code, the person holds a `OneUse` token of five minutes; nobody is signed in until the code is right.
+    - **Password rules** are the length, a list of 937 common ones and nearness to the person's name or address, not digits and symbols (as NIST SP 800-63B advises).
+    - `check` of an authenticator gives a number to store, so that a code cannot be used twice.
+    - **Also:** `Bytes.to_base32()` and `Bytes.from_base32(text)`, and secrets of `hashing`'s HMAC functions as bytes.
+    - **Not done:** drawing the QR code.
+    - **Tests:** `authentication_module.dst` (the vectors of RFC 4231, RFC 4648 and RFC 6238; expired, used and altered links), `sessions_ended.dst`, `sessions_not_ended.dst`, and the examples of the page, which run.
+432. **A handler with several routes and a parameter with a default (found on the way).** Fixed on 2026-12-26: its default was declared once for each route, and the program did not compile ("`enter#default2` is declared twice").

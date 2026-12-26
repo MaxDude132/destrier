@@ -5497,7 +5497,7 @@ impl Checker {
                             field.span,
                         )
                         .with_label("not found")
-                        .with_help("make bytes with `Bytes.of`, `Bytes.from_hex`, `Bytes.from_base64`, `Bytes.from_list`, `Bytes.from_int`, `Bytes.join` or `text.to_bytes()`"),
+                        .with_help("make bytes with `Bytes.of`, `Bytes.from_hex`, `Bytes.from_base64`, `Bytes.from_base32`, `Bytes.from_list`, `Bytes.from_int`, `Bytes.join` or `text.to_bytes()`"),
                     );
                     self.skip_arguments(arguments);
                     return Type::Error;
@@ -6843,7 +6843,7 @@ impl Checker {
             "hash_run" => (
                 vec![
                     ("algorithm".to_string(), Type::String),
-                    ("secret".to_string(), Type::String),
+                    ("secret".to_string(), Type::Bytes),
                     ("data".to_string(), Type::Bytes),
                 ],
                 Type::String,

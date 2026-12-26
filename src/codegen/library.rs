@@ -473,8 +473,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         })
     }
 
-    /// `Bytes.from_hex(text)`, `Bytes.from_base64(text)` and
-    /// `Bytes.from_list(items)`: the bytes, or none when the argument does
+    /// `Bytes.from_hex(text)`, `Bytes.from_base64(text)`,
+    /// `Bytes.from_base32(text)` and `Bytes.from_list(items)`: the bytes, or none when the argument does
     /// not hold any.
     pub(super) fn bytes_static(
         &mut self,
@@ -745,6 +745,10 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "to_text" => self.bytes_to_text(bytes, span)?,
             "to_hex" => Value {
                 value: self.call_runtime_value("destrier_bytes_to_hex", &[bytes])?,
+                ty: CType::String,
+            },
+            "to_base32" => Value {
+                value: self.call_runtime_value("destrier_bytes_to_base32", &[bytes])?,
                 ty: CType::String,
             },
             "to_base64" | "to_base64url" => {
