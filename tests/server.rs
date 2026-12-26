@@ -717,6 +717,50 @@ fn middleware_runs_for_files() {
     assert!(head.contains("x-saw: 404"), "{head}");
 }
 
+/// Behind a trusted proxy, the log and the handlers see the client the
+/// proxy saw (issue #477), not what a client says of itself.
+#[test]
+fn trusted_proxies_say_who_the_client_is() {
+    let program = |settings: &str| {
+        format!(
+            r#"from server import Server
+from http import Request
+from log import Logger, Output
+
+app = Server(logger = Logger(output = Output.Error, name = "server"){settings})
+
+@app.get("/who")
+fun who(request: Request) -> String {{
+    "{{request.client}} {{request.attributes.get("scheme") ?? ""}}"
+}}
+
+app.serve(port = 0)!
+"#
+        )
+    };
+    let forwarded = "X-Forwarded-For: 6.6.6.6, 203.0.113.9\r\nX-Forwarded-Proto: https\r\n";
+    let ask = |served: &Served| {
+        let mut stream = served.connect();
+        write!(
+            stream,
+            "GET /who HTTP/1.1\r\nHost: test\r\nConnection: close\r\n{forwarded}\r\n"
+        )
+        .unwrap();
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        answer.split("\r\n\r\n").nth(1).unwrap_or("").to_string()
+    };
+    let served = Served::start_program("proxied", &program(", trusted_proxies = 1"), &[]);
+    assert_eq!(ask(&served), "203.0.113.9 https");
+    let (_, printed) = served.stop();
+    assert!(
+        printed.contains(r#""client":"203.0.113.9""#),
+        "the log: {printed}"
+    );
+    let served = Served::start_program("unproxied", &program(""), &[]);
+    assert_eq!(ask(&served), "127.0.0.1 http");
+}
+
 #[test]
 fn a_panic_is_a_500_and_undoes_the_handler() {
     let served = Served::start("panic", false);

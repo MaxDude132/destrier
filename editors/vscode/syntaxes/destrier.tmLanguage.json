@@ -131,6 +131,13 @@
           }
         },
         {
+          "match": "^\\s*(unique)(?=\\s*\\()|\\b(?:add|drop)\\s+(unique)\\b",
+          "captures": {
+            "1": { "name": "storage.modifier.destrier" },
+            "2": { "name": "storage.modifier.destrier" }
+          }
+        },
+        {
           "match": "(?<=>)\\s+(through|back)\\s+([A-Za-z_][A-Za-z0-9_]*)\\b(?:\\s+(back)\\s+([a-z_][A-Za-z0-9_]*)\\b)?",
           "captures": {
             "1": { "name": "keyword.other.destrier" },

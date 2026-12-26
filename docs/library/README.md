@@ -15,6 +15,7 @@ Destrier's standard library comes in two parts.
 - [Random numbers and time](random-and-time.md): the `random` module (seeded generators as values) and the `time` module (instants, durations, dates, time zones, `now` and `sleep`).
 - [JSON](json.md): the `json` module, typed (`parse<User>`, `to_json`) and untyped (the `Json` enum).
 - [HTTP](http.md): the `http` module (`get`, `post`, `put`, `delete`, `send`).
+- [HTML pages](html.md): the `html` module (`read_html`, `decode_html`, `unescape`).
 - [Connections and packets](network.md): the `network` module (TCP connections with or without TLS, listening on a port, UDP packets).
 - [Web servers](server.md): the `server` module (FastAPI-style apps: routes declared with annotations, parameters read and checked from the request, JSON answers, dependencies, middleware, websockets, OpenAPI docs, forms and uploads checked by their bytes, a media folder, sessions and signing in, CORS, rate limits).
 - [Widgets: one interface for every target](ui.md): the `ui` module (one widget set for every target: layout, text, images, buttons and links, structure widgets, `Style` values and a `Theme` with dark mode, Elm style apps with routes and a head; on the web, semantic HTML with a generated stylesheet, rendered ahead; `app.test()` clicking widgets).
@@ -25,7 +26,7 @@ Destrier's standard library comes in two parts.
 - [MIDI files](midi.md): the `midi` module (notes, tempo and instruments written to standard MIDI files, and read back).
 - [The phone's features](device.md): commands of apps and pages for the phone (haptics, the share sheet, secrets kept in the Keychain or encrypted by the Android Keystore, where the phone is, photos from the camera or the photo picker, push notifications), with the `device` module's values; Android, iOS, and pages and the desktop where they can.
 - [The admin](admin.md): the `admin` module (pages at `/admin` that list, search, filter, sort and edit every table of a database; accounts from `dst admin user add`; a class per table to change columns, checks, permissions, actions and views).
-- [Images](images.md): the `images` module (PNG and JPEG images resized for thumbnails: `fit`, `cover`, `resize`, `image_info`; phone photos turned upright).
+- [Images](images.md): the `images` module (PNG, JPEG and WebP images resized for thumbnails: `fit`, `cover`, `resize`, `image_info`; phone photos turned upright).
 - [CSV tables](csv.md): the `csv` module (`parse_rows`, `parse_records`, `to_csv`; in pages too).
 - [Apps that update themselves](updates.md): the `updates` module (`check`, `install` and `restart` in an app made with `dst bundle`, `pack` for the files of its site).
 - [ZIP archives](zip.md): the `zip` module (`zip_bytes`, `unzip`, `crc32`; in pages too).
@@ -37,10 +38,11 @@ Destrier's standard library comes in two parts.
 - [Redis](redis.md): the `redis` module and `redis` blocks (values, counters, lists, sets, hashes and channels kept in a Redis server and shared by every process, written as JSON; channel handlers; writes held until an atomic block succeeds; stores kept in Redis).
 - [Buckets](storage.md): the `storage` module (files in S3-compatible buckets such as AWS S3, Cloudflare R2, Railway buckets and MinIO: put, get, delete and signed URLs; a server keeps its uploads there with `Server(media = bucket)`, or in a `Folder`).
 - [SQL databases](sql.md): the `sql` module and `database` declarations (SQLite, Postgres and Redis: tables as classes of rows, conditions written in Destrier, many-to-many relations, translated columns, raw SQL the compiler reads, transactions, migrations).
+- [Accounts](authentication.md): the `authentication` module (links that work once, to choose a new password or confirm an address; checks of a new password; codes of an authenticator app and recovery codes).
 - [System](system.md): the `system` module (the program's command-line arguments and environment variables).
 - [Command-line options](cli.md): the `cli` module (`parse_arguments<Options>(arguments())`: a class filled from the command line, with its `--help`).
 - [Logging](log.md): the `log` module (named loggers with levels and fields, text on a terminal and JSON lines elsewhere, to standard output, standard error or a file, held by atomic blocks like `print`; the server's line per request).
-- [Metrics and traces](metrics-and-traces.md): the `metrics` module (counters, gauges and histograms in Prometheus's format; the server's requests) and the `trace` module (spans sent to an OpenTelemetry collector).
+- [Metrics and traces](metrics-and-traces.md): the `metrics` module (counters, gauges and histograms in Prometheus's format; the server's requests) and the `trace` module (spans sent to an OpenTelemetry collector); and a server's errors sent to Sentry.
 - [Translations](i18n.md): the `i18n` module (gettext `.po` catalogs, plural rules, choosing a language from `Accept-Language`, dates and month and day names in English, French and Norwegian, and in any language a program brings; with the server's `languages()` middleware, each request's language).
 
 A file of your project with the same name as a library module (`json.dst`, `path.dst`) makes the import an error until one of them is renamed.

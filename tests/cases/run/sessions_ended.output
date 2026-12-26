@@ -1,0 +1,8 @@
+in memory: 200 200 200
+signed out (204): 401 200 200
+signed in alone: 401 200 200
+signed out everywhere (204): 401 401 200
+in a table: 200 200 200
+signed out (204): 401 200 200
+signed in alone: 401 200 200
+signed out everywhere (204): 401 401 200

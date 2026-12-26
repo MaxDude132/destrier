@@ -3,7 +3,7 @@ error: `create_or_update` cannot tell which row to update
    |
 15 |     Order.create_or_update(3)!
    |           ^^^^^^^^^^^^^^^^ `Order` has no unique column
-   = help: the row to update is found by its unique column: mark one, like `email: String unique`
+   = help: the row to update is found by its unique column: mark one, like `email: String unique`, or several together, like `unique (group, email)`
 
 error: `create_or_update` cannot tell which row to update
   --> check/errors/sql_create_or_update.dst:16:12

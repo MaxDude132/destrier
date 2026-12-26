@@ -1,7 +1,8 @@
 //! Compiles the C libraries bundled with the runtime into a static archive
 //! that `dst` carries inside itself and links into the programs that use the
 //! `sql` module: SQLite (`runtime/sqlite`), and Mbed TLS (`runtime/mbedtls`)
-//! with the runtime's TLS part (`runtime/tls.c`) for Postgres. They take long
+//! with the runtime's TLS part (`runtime/tls.c`) for Postgres; and libwebp
+//! (`runtime/webp`) for the `images` module. They take long
 //! to compile, so this happens once, when `dst` is built, not for every
 //! program. mimalloc (`runtime/mimalloc`), the allocator for the runtime's
 //! objects, goes into an archive of its own that every native program links.
@@ -230,7 +231,23 @@ fn android_ndk_tools() -> Option<std::path::PathBuf> {
     tools.is_dir().then_some(tools)
 }
 
-/// Compiles SQLite, Mbed TLS, the runtime's TLS part and Argon2 with
+/// libwebp's source files.
+fn webp_sources() -> Vec<std::path::PathBuf> {
+    let mut sources: Vec<std::path::PathBuf> =
+        ["src/dec", "src/dsp", "src/enc", "src/utils", "sharpyuv"]
+            .iter()
+            .flat_map(|folder| {
+                std::fs::read_dir(std::path::Path::new("runtime/webp").join(folder))
+                    .expect("runtime/webp is part of the repository")
+            })
+            .map(|entry| entry.expect("readable folder").path())
+            .filter(|path| path.extension().is_some_and(|extension| extension == "c"))
+            .collect();
+    sources.sort();
+    sources
+}
+
+/// Compiles SQLite, Mbed TLS, libwebp, the runtime's TLS part and Argon2 with
 /// `compiler` (and `flags`) on every core, into `archive`.
 fn cross_archive(
     archive: &std::path::Path,
@@ -249,6 +266,7 @@ fn cross_archive(
     sources.sort();
     // SQLite first: it takes longest.
     sources.insert(0, "runtime/sqlite/sqlite3.c".into());
+    sources.extend(webp_sources());
     sources.push("runtime/tls.c".into());
     sources.push("runtime/argon2.c".into());
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -267,6 +285,7 @@ fn cross_archive(
                         .args(["-c", "-O2", "-w", "-Iruntime"])
                         .args(flags)
                         .args(["-Iruntime/mbedtls/include", "-Iruntime/mbedtls/library"])
+                        .args(["-Iruntime/webp", "-DWEBP_USE_THREAD"])
                         .args(["-DSQLITE_DQS=0", "-DSQLITE_THREADSAFE=1"])
                         .args([
                             "-DSQLITE_DEFAULT_FOREIGN_KEYS=1",
@@ -359,6 +378,7 @@ fn program_libraries() {
         .compile("destrier_alloc");
     println!("cargo:rerun-if-changed=runtime/sqlite");
     println!("cargo:rerun-if-changed=runtime/mbedtls");
+    println!("cargo:rerun-if-changed=runtime/webp");
     println!("cargo:rerun-if-changed=runtime/tls.c");
     println!("cargo:rerun-if-changed=runtime/argon2.c");
     let mut build = cc::Build::new();
@@ -368,6 +388,8 @@ fn program_libraries() {
         .file("runtime/argon2.c")
         .include("runtime/mbedtls/include")
         .include("runtime/mbedtls/library")
+        .include("runtime/webp")
+        .define("WEBP_USE_THREAD", None)
         .opt_level(2)
         .debug(false)
         // So profilers can walk the stack through SQLite and Mbed TLS (see
@@ -389,5 +411,6 @@ fn program_libraries() {
         .collect();
     sources.sort();
     build.files(sources);
+    build.files(webp_sources());
     build.compile("destrier_bundled");
 }

@@ -63,8 +63,9 @@ class Server {
     // (`Folder("uploads")`, relative to the folder the server runs in) or
     // an S3-compatible bucket (`Bucket.from_environment()`), both from the
     // `storage` module. With a bucket, `/media/<path>` answers files from
-    // it, through the server, and stored paths are the same as with a
-    // folder. `none` keeps no files.
+    // it, through the server or by sending the browser there (the bucket's
+    // `public_url` and `media_links`), and stored paths are the same as with
+    // a folder. `none` keeps no files.
     media: Media? = Folder("media")
     // A page program built with the server and served at `/`:
     // `frontend = "web/app.dst"`, from this file's folder. Its files
@@ -80,6 +81,19 @@ class Server {
     logger: Logger? = Logger(name = "server")
     // How many jobs run at the same time while serving.
     job_workers: Int = 4
+    // How many proxies stand before the server (1 on Railway, Fly.io or
+    // behind nginx). With one or more, `request.client` is the address the
+    // farthest of them was called from (`x-forwarded-for`), and the scheme
+    // the one it was called with (`x-forwarded-proto`): rate limits, `Secure`
+    // cookies, `strict-transport-security` and the log follow. With 0 those
+    // headers count for nothing, since any client can send them.
+    trusted_proxies: Int = 0
+    // Whether the frontend's pages are rendered for the person who asks:
+    // the page's fetches to this server then carry the request's cookies,
+    // so a signed-in person's first page holds what is theirs. Such pages
+    // are answered with `cache-control: private, no-store`. With `false`,
+    // only the language goes along, and everyone gets the signed-out page.
+    personal_pages: Bool = false
 }
 
 // A group of routes declared in a file of its own:
@@ -274,17 +288,21 @@ class SignedIn<T> {
 // `token = true`, the answer's body also holds a bearer token for API
 // clients: `{"access_token": "...", "token_type": "bearer", "expires_in": ...}`.
 // With `redirect`, the browser is sent there (303); otherwise the answer is
-// a 204.
+// a 204. `end_others = true` ends every other session of the same value, as a
+// new password should; the sessions need a `store` for it.
 class SignIn<T> {
     value: T
     token: Bool = false
     redirect: String = ""
+    end_others: Bool = false
 }
 
 // What a sign-out handler answers: the session cookie is cleared (and the
-// stored session forgotten).
+// stored session forgotten). `everywhere = true` ends the person's sessions on
+// other devices too; the sessions need a `store` for it.
 class SignOut {
     redirect: String = ""
+    everywhere: Bool = false
 }
 
 // The token of an `authorization: Bearer <token>` header, as a handler's
@@ -319,12 +337,14 @@ class Basic {
 
 // Where `sessions(...)` keeps sessions when not in the cookie itself: three
 // functions, given a session's id. `save` gets the time it expires, in Unix
-// seconds. `memory_store()` is one; one over a database table is a few
-// lines.
+// seconds. `forget_all`, given a value, forgets every session that `save` got
+// it for: `SignIn(id, end_others = true)` and `SignOut(everywhere = true)`
+// need it. `memory_store()` is one; one over a database table is a few lines.
 class SessionStore {
     load: (String) -> String?
     save: (String, String, Int) -> ()
     forget: (String) -> ()
+    forget_all: ((String) -> ())? = none
 }
 
 // A parameter's default value `depends(current_user)`: the server calls
@@ -343,6 +363,63 @@ class Problem {
     message: String
     // Further problems found with the same body.
     also: List<Problem> = []
+
+    // What kind of problem it is, to say it in another language: "missing",
+    // "whole_number", "number", "too_large" (a file), "not_an_image",
+    // "too_many_pixels", or "invalid" for what a `validate` says and any
+    // other.
+    fun code() -> String {
+        message = self.message
+        if message == "missing" {
+            "missing"
+        } else if message.starts_with("expected a whole number") {
+            "whole_number"
+        } else if message.starts_with("expected a number") {
+            "number"
+        } else if message.starts_with("the file is larger than") {
+            "too_large"
+        } else if message.starts_with("expected an image") {
+            "not_an_image"
+        } else if message.starts_with("the image is larger than") {
+            "too_many_pixels"
+        } else {
+            "invalid"
+        }
+    }
+}
+
+// Why a form does not fit its class, for a handler that shows it again:
+// `form: Form<Signup> ! FormProblems` runs the handler either way, and
+// `match form { Failure(problems) => ..., form => ... }` tells which.
+class FormProblems {
+    problems: List<Problem>
+    // What was typed, by field; not the files.
+    values: Map<String, List<String>>
+
+    // What is wrong with a field, none when it fits. `problem("")` is about
+    // the whole form.
+    fun problem(field: String) -> Problem? {
+        fun about(problem: Problem) -> Bool {
+            problem.field == field
+        }
+        self.problems.find(about)
+    }
+
+    // The same as an English text, "" when the field fits.
+    fun message(field: String) -> String {
+        problem = self.problem(field)
+        problem? { problem.message } else { "" }
+    }
+
+    // What was typed in a field, "" when it was not sent.
+    fun value(field: String) -> String {
+        (self.values.get(field) ?? []).first() ?? ""
+    }
+
+    // (A handler can also pass it on, `form!`: a 422.)
+    fun status() -> Int {
+        422
+    }
 }
 
 // What a websocket's `on_open`, `on_message`, `on_topic` and `on_close` give:
@@ -495,6 +572,10 @@ class App {
             // Files are then answered through the middleware too.
             server_state("layered", "")
         }
+        server_state("proxies", field("{self.settings.trusted_proxies}"))
+        if self.settings.personal_pages {
+            server_state("personal", "")
+        }
         use_for_requests(self.settings.logger)
         problem = server_run(
             host,
@@ -519,7 +600,7 @@ class App {
     // `url` is the path and query, `/users/3?full=true`.
     fun test(request: Request) -> Response {
         split = request.url.index_of("?")
-        path = split ? request.url.slice(0, split) : request.url
+        path = url_unescape(split ? request.url.slice(0, split) : request.url)
         query = split ? request.url.slice(split + 1, request.url.length()) : ""
         // Header names in small letters, as the runtime gives them.
         fun lower(found: Map<String, String>, header: Pair<String, String>) -> Map<String, String> {
@@ -527,10 +608,27 @@ class App {
         }
         empty: Map<String, String> = Map()
         headers = request.headers.entries().fold(empty, lower)
-        client = if request.client.is_empty() { "127.0.0.1" } else { request.client }
+        caller = if request.client.is_empty() { "127.0.0.1" } else { request.client }
+        called = request.attributes.get("scheme") ?? "http"
+        // Who the trusted proxies say it is, as over the network.
+        behind = if self.settings.trusted_proxies > 0 {
+            told = fields(
+                server_state(
+                    "behind",
+                    field("{self.settings.trusted_proxies}") +
+                        field(headers.get("x-forwarded-for") ?? "") +
+                        field(headers.get("x-forwarded-proto") ?? "") +
+                        field(called),
+                ),
+            )
+            Pair(told.first() ?? "", told.last() ?? called)
+        } else {
+            Pair("", called)
+        }
+        client = if behind.first.is_empty() { caller } else { behind.first }
         attributes = request
             .attributes
-            .with("scheme", request.attributes.get("scheme") ?? "http")
+            .with("scheme", behind.second)
             .with("query", query_fields(query_of(query)))
         media_type = headers.get("content-type") ?? ""
         multipart = media_type.lowercase().starts_with("multipart/form-data")
@@ -570,7 +668,7 @@ class App {
                 upload_limit = settings.upload_limit,
                 image_pixels = settings.image_pixels,
                 media = media_folder(settings.media),
-                bucket = media_bucket(settings.media),
+                bucket = media_bucket(settings),
             ),
             given,
         )
@@ -619,10 +717,11 @@ class App {
                 docs_page(self.settings.title),
             )
         }
-        bucket = media_bucket(self.settings.media)
+        bucket = media_bucket(self.settings)
         bucket? {
             if path.starts_with("/media/") && (method == "GET" || method == "HEAD") {
-                return from_bucket(bucket, path.slice(7, path.length()), context.request)
+                kept = cache_rule(self.settings.cache_control, path)
+                return from_bucket(bucket, path.slice(7, path.length()), context.request, kept)
             }
         }
         parts = path.split("/")
@@ -654,7 +753,9 @@ class App {
         chosen = search(0)
         chosen? {
             found = chosen.first
-            server_route(found.path)
+            // With who is signed in, for a report of what goes wrong.
+            signed = context.request.attributes.get("signed_in")
+            server_route(signed? { "{found.path}\n{signed}" } else { found.path })
             values = chosen.second
             answer = found.handle(context.with(parameters = values))
             match answer {
@@ -704,7 +805,7 @@ class App {
                 upload_limit = settings.upload_limit,
                 image_pixels = settings.image_pixels,
                 media = media_folder(settings.media),
-                bucket = media_bucket(settings.media),
+                bucket = media_bucket(settings),
                 call = call,
             )
             self.handle_given(context, request)
@@ -750,7 +851,7 @@ class App {
             return taken.wait
         }
         // While serving, another runner may start for the jobs after it.
-        server_state("job_running", "")
+        server_state("job_running", field("job {taken.name}"))
         fun named(job: Job) -> Bool {
             job.name == taken.name
         }
@@ -766,11 +867,17 @@ class App {
             -1
         }
         if !failure.is_empty() {
-            job_log(if again < 0 {
-                "job {taken.name} failed, run {runs} of {retries + 1}, kept as failed: {failure}"
+            if again < 0 {
+                job_log(
+                    "job {taken.name} failed, run {runs} of {retries + 1}, kept as failed: {failure}",
+                    failed = "job {taken.name}",
+                    why = failure,
+                )
             } else {
-                "job {taken.name} failed, run {runs} of {retries + 1}, runs again later: {failure}"
-            })
+                job_log(
+                    "job {taken.name} failed, run {runs} of {retries + 1}, runs again later: {failure}",
+                )
+            }
         }
         self.store.finish(taken, failure, again)
         -1
@@ -799,9 +906,14 @@ class App {
             }
             next = next_after(scheduled, at)
             if self.store.claim(scheduled.name, due, next) {
+                server_state("schedule_running", field("schedule {scheduled.name}"))
                 failure = scheduled.run()
                 if !failure.is_empty() {
-                    job_log("scheduled {scheduled.name} failed: {failure}")
+                    job_log(
+                        "scheduled {scheduled.name} failed: {failure}",
+                        failed = "schedule {scheduled.name}",
+                        why = failure,
+                    )
                 }
             }
             next
@@ -861,7 +973,7 @@ class App {
             upload_limit = settings.upload_limit,
             image_pixels = settings.image_pixels,
             media = media_folder(settings.media),
-            bucket = media_bucket(settings.media),
+            bucket = media_bucket(settings),
         )
         fun opened(request: Request) -> Response {
             step = socket.handle(event.with(context = inner.with(request = request)))
@@ -1178,8 +1290,10 @@ fun wake_jobs() {
     server_state("job_wake", "")
 }
 
-fun job_log(text: String) {
-    server_state("job_log", field(text))
+// `failed` names what failed for good, and `why`: they are reported too
+// (`SENTRY_DSN`).
+fun job_log(text: String, failed: String = "", why: String = "") {
+    server_state("job_log", field(text) + field(failed) + field(why))
 }
 
 // The time a job queued now with a delay is due.
@@ -1275,6 +1389,30 @@ fun text_response(status: Int, body: String) -> Response {
 
 fun typed_response(status: Int, media_type: String, body: Body) -> Response {
     Response.of(status, reason_for(status), Map("content-type" -> media_type), body)
+}
+
+// A page of widgets, as `ui`'s `PlainPage` is.
+type HtmlPage = {
+    status: Int?
+    headers: Map<String, String>
+    fun html() -> String
+}
+
+// The answer holding a `PlainPage`, for a handler that answers a page or
+// something else (`redirect(...)`): the page's own status, or `status`. A
+// handler that always answers a page returns the `PlainPage`.
+fun page_response(page: HtmlPage, status: Int = 200) -> Response {
+    answer = typed_response(page.status ?? status, "text/html; charset=utf-8", page.html())
+    fun headed(found: Map<String, String>, header: Pair<String, String>) -> Map<String, String> {
+        found.with(header.first.lowercase(), header.second)
+    }
+    answer.with(headers = page.headers.entries().fold(answer.headers, headed))
+}
+
+// Sends the browser to another address: after a form was sent (303, so that
+// loading the page again does not send it twice), or for good with 308.
+fun redirect(to: String, status: Int = 303) -> Response {
+    Response.of(status, reason_for(status), Map("location" -> to), "")
 }
 
 // A streamed answer: each text the generator gives is sent as it comes.
@@ -1546,6 +1684,9 @@ fun sessions(
             return response
         }
         signed? {
+            if response.headers.contains_key("x-destrier-sign-in-alone") {
+                end_sessions(store, signed)
+            }
             new_token = store? {
                 id = random_token()
                 store.save(id, signed, now().unix_seconds() + seconds)
@@ -1558,6 +1699,7 @@ fun sessions(
                 .headers
                 .without("x-destrier-sign-in")
                 .without("x-destrier-sign-in-token")
+                .without("x-destrier-sign-in-alone")
             answered = if wants_token && response.status == 204 {
                 body = "\{\"access_token\":{to_json(new_token)},\"token_type\":\"bearer\",\"expires_in\":{seconds}}"
                 Response.of(200, "OK", headers.with("content-type", "application/json"), body)
@@ -1566,6 +1708,9 @@ fun sessions(
             }
             answered.with_cookie(cookie, new_token, max_age = max_age, secure = https)
         } else {
+            if response.headers.get("x-destrier-sign-out") ?? "" == "everywhere" {
+                value? { end_sessions(store, value) } else { () }
+            }
             store? {
                 token? { store.forget(token) } else { () }
             } else {
@@ -1576,6 +1721,18 @@ fun sessions(
         }
     }
     layer
+}
+
+// Ends every session of `value`.
+private fun end_sessions(store: SessionStore?, value: String) {
+    where = store? { store.forget_all } else { none }
+    where? {
+        where(value)
+    } else {
+        panic(
+            "server: ending someone's other sessions needs `sessions(..., store = ...)` with a store that has `forget_all`",
+        )
+    }
 }
 
 // Sessions kept in the server's memory: lost when it stops, and not shared
@@ -1590,7 +1747,10 @@ fun memory_store() -> SessionStore {
     fun forget(id: String) {
         server_state("store_delete", field(id))
     }
-    SessionStore(load, save, forget)
+    fun forget_all(value: String) {
+        server_state("store_delete_all", field(value))
+    }
+    SessionStore(load, save, forget, forget_all)
 }
 
 // Cross-origin requests (CORS): lets pages of the `origins` sites call the
@@ -1652,44 +1812,159 @@ fun cors(
     layer
 }
 
+// How often something may be done: at most `requests` times `per` duration
+// by each person. On one route:
+// `@app.post("/claim", limit = Limit(10, per = Duration.of_minutes(1)))`,
+// whose requests over it get a 429 before the handler runs. A handler can
+// also count itself, with `take` and `left`.
+class Limit {
+    requests: Int
+    per: Duration
+    // What is counted together: limits of the same name share their counts.
+    // On a route, the route's method and path when left out.
+    name: String = ""
+    // Who a request counts for: who is signed in, else the client's address.
+    key: (Request) -> String = who_asks
+    // The answer of a route over the limit, given the request (a redirect,
+    // a page): a 429 in JSON when left out. `retry-after` is added to it.
+    refused: ((Request) -> Response)? = none
+    // Where the counts are, when several servers share them: adds the
+    // number to the count of a key, which can be forgotten after the
+    // duration, and gives the new count. Without it they are in this
+    // server's memory, and the allowance comes back gradually; with it,
+    // all at once as each period of `per` ends.
+    count: ((String, Int, Duration) -> Int)? = none
+
+    // Counts `amount` more for who sent `request`, and gives how many are
+    // left; fails, counting nothing in the server's memory, when there are
+    // not as many. A handler that fails with it answers a 429.
+    fun take(request: Request, amount: Int = 1) -> Int ! LimitReached {
+        taken = allowance(self, request, amount)
+        if taken.allowed {
+            taken.left
+        } else {
+            fail LimitReached("too many requests: try again later", taken.again)
+        }
+    }
+
+    // How many are left for who sent `request`, without counting.
+    fun left(request: Request) -> Int {
+        allowance(self, request, 0).left
+    }
+}
+
+// Why `Limit.take` counted nothing.
+class LimitReached {
+    message: String
+    // The seconds until there is room for as many again.
+    retry_after: Int
+
+    fun status() -> Int {
+        429
+    }
+
+    fun to_string() -> String {
+        self.message
+    }
+}
+
+// Who a request is from: who is signed in (as `sessions(...)` tells), else
+// the client's address. `Limit`'s key.
+fun who_asks(request: Request) -> String {
+    signed = request.attributes.get("signed_in")
+    signed? { "user {signed}" } else { "client {request.client}" }
+}
+
+// What a limit has for someone.
+private class Allowance {
+    allowed: Bool
+    left: Int
+    // The seconds until it is full, and until what was asked has room.
+    full: Int
+    again: Int
+}
+
+private fun allowance(limit: Limit, request: Request, amount: Int) -> Allowance {
+    window = (limit.per.nanoseconds / 1000000).maximum(1)
+    key = if limit.name.is_empty() {
+        "{limit.requests}/{window}ms {limit.key(request)}"
+    } else {
+        "{limit.name} {limit.requests}/{window}ms {limit.key(request)}"
+    }
+    count = limit.count
+    count? {
+        // Periods of the same length for every server.
+        at = milliseconds(now())
+        period = match at / window {
+            Failure(_) => 0
+            whole => whole
+        }
+        again = ((period + 1) * window - at + 999) / 1000
+        taken = count("limit {key} {period}", amount, limit.per)
+        allowed = taken <= limit.requests
+        return Allowance(allowed, (limit.requests - taken).maximum(0), again, again)
+    }
+    state = fields(
+        server_state(
+            "rate",
+            field(key) + field("{limit.requests}") + field("{window}") + field("{amount}"),
+        ),
+    )
+    fun number(index: Int) -> Int {
+        (state.get(index) ?? "0").to_int() ?? 0
+    }
+    Allowance(state.get(0) ?? "" == "1", number(1), number(2), number(3))
+}
+
+// A route's limit, before its handler runs.
+fun limited(context: Context, limit: Limit, route: String) -> () ! Failed {
+    named = if limit.name.is_empty() { limit.with(name = route) } else { limit }
+    taken = allowance(named, context.request, 1)
+    if !taken.allowed {
+        refused = limit.refused
+        answer = refused? {
+            refused(context.request)
+        } else {
+            problem(429, "Too Many Requests", "too many requests: try again later")
+        }
+        fail Failed(answer.with(headers = answer.headers.with("retry-after", "{taken.again}")))
+    }
+}
+
 // At most `requests` requests `per` duration from each client (by its
-// address, or by what `key` gives: a user, an API key...). The allowance
-// comes back gradually (a token bucket). A request over it gets a 429 with
-// `retry-after`; others say what is left in `ratelimit-*` headers. Counted
-// in the server's memory.
-fun rate_limit(requests: Int, per: Duration, key: (Request) -> String = client_address) -> (
-    Request,
-    (Request) -> Response,
-) -> Response {
-    window = per.nanoseconds / 1000000
+// address, or by what `key` gives: a user, an API key...), for the whole
+// server; `Limit` is for one route. The allowance comes back gradually (a
+// token bucket). A request over it gets a 429 with `retry-after`, or what
+// `refused` answers; others say what is left in `ratelimit-*` headers.
+// Counted in the server's memory, or by `count` (see `Limit`).
+fun rate_limit(
+    requests: Int,
+    per: Duration,
+    key: (Request) -> String = client_address,
+    refused: ((Request) -> Response)? = none,
+    count: ((String, Int, Duration) -> Int)? = none,
+) -> (Request, (Request) -> Response) -> Response {
+    limit = Limit(requests, per, key = key, count = count)
     fun layer(request: Request, next: (Request) -> Response) -> Response {
-        state = fields(
-            server_state(
-                "rate",
-                field("{requests}/{window}ms {key(request)}") +
-                    field("{requests}") +
-                    field("{window}"),
-            ),
-        )
-        allowed = state.get(0) ?? "" == "1"
-        remaining = state.get(1) ?? "0"
-        reset = state.get(2) ?? "0"
+        taken = allowance(limit, request, 1)
         fun counted(response: Response) -> Response {
             response.with(
                 headers = response
                     .headers
                     .with("ratelimit-limit", "{requests}")
-                    .with("ratelimit-remaining", remaining)
-                    .with("ratelimit-reset", reset),
+                    .with("ratelimit-remaining", "{taken.left}")
+                    .with("ratelimit-reset", "{taken.full}"),
             )
         }
-        if allowed {
+        if taken.allowed {
             counted(next(request))
         } else {
-            refused = problem(429, "Too Many Requests", "too many requests: try again later")
-            counted(
-                refused.with(headers = refused.headers.with("retry-after", state.get(3) ?? "1")),
-            )
+            answer = refused? {
+                refused(request)
+            } else {
+                problem(429, "Too Many Requests", "too many requests: try again later")
+            }
+            counted(answer.with(headers = answer.headers.with("retry-after", "{taken.again}")))
         }
     }
     layer
@@ -1854,11 +2129,7 @@ fun form_json(context: Context, kinds: String) -> String {
     request = context.request
     multipart = request.attributes.get("form")
     // Texts and files, by name.
-    texts = multipart? {
-        part_texts(fields(multipart), "text")
-    } else {
-        pairs_of(fields(server_state("form", field_bytes(request.body))))
-    }
+    texts = form_texts(request)
     no_files: Map<String, List<String>> = Map()
     files = multipart? { part_texts(fields(multipart), "file") } else { no_files }
     fun entry(kind_of: String) -> String {
@@ -1880,7 +2151,8 @@ fun form_json(context: Context, kinds: String) -> String {
         written = if kind == "string" {
             first? { to_json(first) } else { "" }
         } else if kind == "number" {
-            first? { number_json(first) } else { "" }
+            // (An input left empty is sent as "": no number.)
+            first? { if first.trim().is_empty() { "" } else { number_json(first) } } else { "" }
         } else if kind == "bool" {
             first? { if bool_of(first) ?? false { "true" } else { "false" } } else { "false" }
         } else if kind == "strings" {
@@ -1903,6 +2175,33 @@ fun form_json(context: Context, kinds: String) -> String {
         if written.is_empty() { "" } else { "{to_json(name)}:{written}" }
     }
     "\{{kinds.split(",").map(entry).filter(not_empty).join(",")}}"
+}
+
+// A form's texts, by the name of their input.
+private fun form_texts(request: Request) -> Map<String, List<String>> {
+    multipart = request.attributes.get("form")
+    multipart? {
+        part_texts(fields(multipart), "text")
+    } else {
+        pairs_of(fields(server_state("form", field_bytes(request.body))))
+    }
+}
+
+// A form for a handler that takes `Form<T> ! FormProblems`.
+fun form_outcome<T>(context: Context, value: T ! Problem) -> T ! FormProblems {
+    match value {
+        Failure(_) => {
+            fun worded(problem: Problem) -> Problem {
+                if problem.message.ends_with(", found null or nothing") {
+                    problem.with(message = "missing")
+                } else {
+                    problem
+                }
+            }
+            fail FormProblems(problems_of(value).map(worded), form_texts(context.request))
+        }
+        fitting => fitting
+    }
 }
 
 private fun number_json(text: String) -> String {
@@ -2105,15 +2404,42 @@ private fun media_folder(media: Media?) -> String {
     media? { media.local_folder() } else { "" }
 }
 
-// The bucket of a server's `media` setting.
-private fun media_bucket(media: Media?) -> Bucket? {
-    media? { media.as_bucket() } else { none }
+// The bucket of a server's `media` setting, whose files are stored with
+// what the server says of how long browsers keep `/media`.
+private fun media_bucket(settings: Server) -> Bucket? {
+    media = settings.media ?? return none
+    bucket = media.as_bucket() ?? return none
+    rule = cache_rule(settings.cache_control, "/media")
+    if bucket.cache_control.is_empty() {
+        bucket.with(cache_control = rule ?? "")
+    } else {
+        bucket
+    }
 }
 
-// `/media/<path>` answered from the server's bucket: the file with its type
+// What a server's `cache_control` says of a path: the longest of its paths
+// that fits (as `web_cache_rule` in runtime/server.c).
+private fun cache_rule(rules: Map<String, String>, path: String) -> String? {
+    fun bare(prefix: String) -> String {
+        if prefix.ends_with("/") { bare(prefix.slice(0, prefix.length() - 1)) } else { prefix }
+    }
+    fun fits(rule: Pair<String, String>) -> Bool {
+        prefix = bare(rule.first)
+        path == prefix || path.starts_with("{prefix}/")
+    }
+    fun size(rule: Pair<String, String>) -> Int {
+        bare(rule.first).length()
+    }
+    rule = rules.entries().filter(fits).sorted_by(size).last() ?? return none
+    rule.second
+}
+
+// `/media/<path>` answered from the server's bucket: a redirect to the
+// bucket's public address when it has one, or to a signed link when the
+// bucket is set to give them; else the file itself with its type
 // and tag, 304 when the client's `If-None-Match` is still its tag, 404 when
 // there is none, 502 when the bucket cannot be read.
-private fun from_bucket(bucket: Bucket, path: String, request: Request) -> Response {
+private fun from_bucket(bucket: Bucket, path: String, request: Request, kept: String?) -> Response {
     // The runtime has decoded the path's %XX escapes.
     key = path
     fun outside(part: String) -> Bool {
@@ -2122,6 +2448,25 @@ private fun from_bucket(bucket: Bucket, path: String, request: Request) -> Respo
     if key.split("/").any(outside) {
         return problem(404, "Not Found", "no file at /media/{path}")
     }
+    fun sent_to(address: String, cache: String) -> Response {
+        headers = Map("location" -> address, "cache-control" -> cache)
+        Response.of(302, "Found", headers, "")
+    }
+    public = bucket.public_address(key)
+    public? {
+        return sent_to(public, kept ?? "no-cache")
+    }
+    links = bucket.media_links
+    links? {
+        // (A link is signed for GET alone.)
+        if request.method.uppercase() == "GET" {
+            // Kept for half as long as the link lasts, so that a file already
+            // seen keeps its address, and so its place in the browser's cache.
+            half = links.whole_seconds() / 2
+            return sent_to(bucket.signed_url(key, links), "private, max-age={half}")
+        }
+    }
+    cache = kept ?? "no-cache"
     etag = request.headers.get("if-none-match") ?? ""
     match bucket.get_if_changed(key, etag) {
         Failure(error) => {
@@ -2135,6 +2480,7 @@ private fun from_bucket(bucket: Bucket, path: String, request: Request) -> Respo
             headers = Map(
                 "content-type" -> found.content_type,
                 "x-content-type-options" -> "nosniff",
+                "cache-control" -> cache,
             )
             Response(
                 200,
@@ -2143,7 +2489,8 @@ private fun from_bucket(bucket: Bucket, path: String, request: Request) -> Respo
                 found.body,
             )
         } else {
-            Response.of(304, "Not Modified", Map("etag" -> etag), "")
+            headers = Map("etag" -> etag, "cache-control" -> cache)
+            Response.of(304, "Not Modified", headers, "")
         }
     }
 }
@@ -2256,20 +2603,19 @@ fun read_optional_basic(context: Context) -> Basic? {
 }
 
 // The answers of `SignIn` and `SignOut`, for the session middleware.
-fun sign_in_response(redirect: String, token: Bool, value: String) -> Response {
+fun sign_in_response(redirect: String, token: Bool, end_others: Bool, value: String) -> Response {
     base = sign_answer(redirect)
     flag = if token { "1" } else { "" }
+    headers = base.headers.with("x-destrier-sign-in", value).with("x-destrier-sign-in-token", flag)
     base.with(
-        headers = base
-            .headers
-            .with("x-destrier-sign-in", value)
-            .with("x-destrier-sign-in-token", flag),
+        headers = if end_others { headers.with("x-destrier-sign-in-alone", "1") } else { headers },
     )
 }
 
 fun sign_out_response(sign_out: SignOut) -> Response {
     base = sign_answer(sign_out.redirect)
-    base.with(headers = base.headers.with("x-destrier-sign-out", "1"))
+    said = if sign_out.everywhere { "everywhere" } else { "1" }
+    base.with(headers = base.headers.with("x-destrier-sign-out", said))
 }
 
 private fun sign_answer(redirect: String) -> Response {
@@ -2441,9 +2787,16 @@ private fun values_from(
 }
 
 private fun query_of(text: String) -> Map<String, List<String>> {
+    fun decoded(part: String) -> String {
+        url_unescape(part.replace("+", " "))
+    }
     fun split(part: String) -> List<String> {
         equal = part.index_of("=")
-        equal? { [part.slice(0, equal), part.slice(equal + 1, part.length())] } else { [part, ""] }
+        equal? {
+            [decoded(part.slice(0, equal)), decoded(part.slice(equal + 1, part.length()))]
+        } else {
+            [decoded(part), ""]
+        }
     }
     fun flat(total: List<String>, more: List<String>) -> List<String> {
         total.append_all(more)

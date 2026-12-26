@@ -544,6 +544,103 @@ fn relations(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
     assert_eq!(succeeds(work, &["run", "app.dst"], ""), "1\n");
 }
 
+/// Columns unique together: made with their table, dropped when a column
+/// of theirs goes, following a renamed one, and added to a table that has
+/// rows.
+fn unique_together(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
+    clear();
+    let declare = |table: &str, script: &str| {
+        write(
+            work,
+            "app.dst",
+            &program(
+                &format!(
+                    "from sql import LOCATION_FUNCTION, SqlError\n\n\
+                     database Shop on LOCATION {{\n    table Team {{\n        name: String\n    }}\n    \
+                     table Member {{\n{table}    }}\n}}\n\n\
+                     fun told(made: Member ! SqlError) {{\n    match made {{\n        \
+                     Failure(_) => print(\"refused\")\n        _ => print(\"made\")\n    }}\n}}\n\n{script}"
+                ),
+                function,
+                location,
+            ),
+        );
+    };
+    let columns = "        team: Team on delete cascade\n        email: String\n";
+    declare(
+        &format!("{columns}        unique (team, email)\n"),
+        "team = Team.create(\"red\")!\ntold(Member.create(team.id, \"a\"))\n\
+         told(Member.create(team.id, \"a\"))\ntold(Member.create(team.id, \"b\"))\n",
+    );
+    succeeds(work, &["migrations", "make", "app.dst"], "");
+    let text = read(work, "migrations/Shop/0001_initial.dst");
+    assert!(text.contains("        unique (team, email)\n"), "{text}");
+    migrated(work);
+    assert_eq!(
+        succeeds(work, &["run", "app.dst"], ""),
+        "made\nrefused\nmade\n"
+    );
+
+    // A column renamed keeps it.
+    declare(
+        "        team: Team on delete cascade\n        address: String\n        unique (team, address)\n",
+        "team = Team.get(Team.name == \"red\")!\ntold(Member.create(team.id, \"a\"))\n",
+    );
+    succeeds(work, &["migrations", "make", "app.dst"], "y\n");
+    let text = read(work, "migrations/Shop/0002_rename_member_address.dst");
+    assert!(!text.contains("unique"), "{text}");
+    migrated(work);
+    assert_eq!(succeeds(work, &["run", "app.dst"], ""), "refused\n");
+
+    // Dropped.
+    let columns = "        team: Team on delete cascade\n        address: String\n";
+    declare(
+        columns,
+        "team = Team.get(Team.name == \"red\")!\ntold(Member.create(team.id, \"a\"))\n\
+         print(Member.filter(Member.address == \"a\").delete()!)\ntold(Member.create(team.id, \"a\"))\n",
+    );
+    succeeds(work, &["migrations", "make", "app.dst"], "");
+    let text = read(work, "migrations/Shop/0003_unique_member.dst");
+    assert!(
+        text.contains("drop unique Member (team, address)"),
+        "{text}"
+    );
+    migrated(work);
+    assert!(succeeds(work, &["run", "app.dst"], "").starts_with("made\n"));
+
+    // Added with a new column, once the rows have a value for it.
+    declare(
+        &format!("{columns}        year: Int\n        unique (team, address, year)\n"),
+        "team = Team.get(Team.name == \"red\")!\ntold(Member.create(team.id, \"a\", 2025))\n\
+         told(Member.create(team.id, \"a\", 2026))\n",
+    );
+    succeeds(work, &["migrations", "make", "app.dst"], "");
+    let file = "migrations/Shop/0005_add_member_year_and_more_backfill.dst";
+    write(work, file, &read(work, file).replace("TODO_year", "2025"));
+    let text = read(
+        work,
+        "migrations/Shop/0006_add_member_year_and_more_contract.dst",
+    );
+    assert!(
+        text.contains("add unique Member (team, address, year)"),
+        "{text}"
+    );
+    migrated(work);
+    assert_eq!(succeeds(work, &["run", "app.dst"], ""), "refused\nmade\n");
+
+    // A column in it cannot be dropped by hand before it is.
+    write(
+        work,
+        "migrations/Shop/0007_year.dst",
+        "migration Shop {\n    destructive drop Member.year\n}\n",
+    );
+    let errors = fails(work, &["check", "app.dst"]);
+    assert!(
+        errors.contains("drop that first: `drop unique Member (team, address, year)`"),
+        "{errors}"
+    );
+}
+
 /// Tables declared in files of their own, listed by a database in a file
 /// of its own: migrations are made from and kept beside that file.
 fn table_files(work: &Path, function: &str, location: &str, clear: &dyn Fn()) {
@@ -800,6 +897,10 @@ fn sqlite() {
     relations(&related, "sqlite", "sqlite(\"shop.db\")", &|| {
         let _ = std::fs::remove_file(related.join("shop.db"));
     });
+    let together = self::work("sqlite-unique");
+    unique_together(&together, "sqlite", "sqlite(\"shop.db\")", &|| {
+        let _ = std::fs::remove_file(together.join("shop.db"));
+    });
     let files = self::work("sqlite-table-files");
     table_files(&files, "sqlite", "sqlite(\"shop.db\")", &|| {
         let _ = std::fs::remove_file(files.join("shop.db"));
@@ -815,6 +916,7 @@ fn sqlite() {
         dated,
         translations,
         related,
+        together,
         files,
     ] {
         let _ = std::fs::remove_dir_all(&work);
@@ -852,6 +954,8 @@ fn postgres() {
     translated(&translations, "postgres", &location, &clear);
     let related = self::work("postgres-relations");
     relations(&related, "postgres", &location, &clear);
+    let together = self::work("postgres-unique");
+    unique_together(&together, "postgres", &location, &clear);
     let files = self::work("postgres-table-files");
     table_files(&files, "postgres", &location, &clear);
     clear();
@@ -863,6 +967,7 @@ fn postgres() {
         dated,
         translations,
         related,
+        together,
         files,
     ] {
         let _ = std::fs::remove_dir_all(&work);
@@ -947,6 +1052,8 @@ fn redis() {
     translated(&translations, "connect", &location, &clear);
     let related = work("redis-relations");
     relations(&related, "connect", &location, &clear);
+    let together = work("redis-unique");
+    unique_together(&together, "connect", &location, &clear);
     let files = work("redis-table-files");
     table_files(&files, "connect", &location, &clear);
     clear();
@@ -957,6 +1064,7 @@ fn redis() {
         dated,
         translations,
         related,
+        together,
         files,
     ] {
         let _ = std::fs::remove_dir_all(&work);

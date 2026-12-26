@@ -181,9 +181,64 @@ fun update(part: String, message: String) -> Step<String, String> {
 App("Verse", view, update)
 ```
 
+Each input also takes a `name`, for a page a server answers without a program: inside a `form`, the inputs with a name are filled in and sent to the server (see [Pages of widgets](server.md#pages-of-widgets)). In an app, use `on_change`.
+
 A date field's calendar, on the desktop, has the month's and the days' names in the app's language (its head's `language`), and starts the week on the day it starts there. Its arrows turn the month; with the focus, the arrow keys go to the next day or week, Backspace clears the field and Enter opens the calendar.
 
 On the desktop the inputs are drawn by Destrier and work as text boxes do elsewhere: a click puts the caret, Tab and Shift+Tab move the focus from input to input (and to buttons and links, which Enter and Space then press), Escape lets go of it. In a text field the arrows, Home and End move the caret (with Shift they select), Backspace and Delete erase, letters come as the keyboard layout makes them (accents and capitals included), and Ctrl+A, Ctrl+C, Ctrl+X and Ctrl+V (Command on a Mac) select all, copy, cut and paste with the system clipboard. The arrows also move a focused slider or choice.
+
+### A list put in order by hand
+
+`reorderable_list(items, view, on_move)` shows a list whose items the person puts in order. Each row has a handle beside what `view` gives for its item, so the rest of the row still scrolls and clicks. `on_move` gets the place the item had and the one it has now, from 0, and `reordered(items, from, to)` gives the items in their new order:
+
+```destrier
+from ui import App, Ui, Step, reorderable_list, reordered, text
+
+class State {
+    gifts: List<String>
+}
+
+enum Msg {
+    Moved { from: Int, to: Int }
+}
+
+fun same(gift: String) -> String {
+    gift
+}
+
+fun row(gift: String) -> Ui<Msg> {
+    text(gift)
+}
+
+fun view(state: State) -> Ui<Msg> {
+    reorderable_list(state.gifts, row, Msg.Moved, label = same, key = same)
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Moved { from, to } => Step(State(reordered(state.gifts, from, to)))
+    }
+}
+
+app = App(State(["Lamp", "Book", "Vase"]), view, update)
+print(app.test().move_item("Lamp", 2).state.gifts)
+```
+
+```text
+["Book", "Vase", "Lamp"]
+```
+
+The handle is dragged with the mouse or a finger, the other rows make room, and what scrolls the list scrolls when the item is held near its top or bottom; Escape puts the item back. With the focus on a handle, the arrow keys move the item by one place, Home and End to the start and the end, and the focus follows it.
+
+| Setting | What it does |
+| --- | --- |
+| `label` | What an item is, for screen readers ("Move Lamp, 2 of 5", said again after each move with the keys) and for `move_item` in tests |
+| `handle_label` | Those words in another language, from the item's label, its place from 1 and how many there are |
+| `key` | A name of its own for each item, its row's `id`: the focus and what else the page keeps of a row's widgets follow the item |
+| `enabled` | `false` keeps the order as it is |
+| `gap`, `style`, `id`, `hidden` | As for a `column` |
+
+The new order is the program's to keep: `on_move` is where to save it.
 
 ## Collections and overlays
 
@@ -847,7 +902,7 @@ Images from URLs are read the same way: whole URLs as they are, paths of the sit
 
 ## Tests
 
-`app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `type_into(target, text)`, `submit(target)`, `check(target)`, `choose(target, option)` and `slide(target, value)` fill in the input whose `id` or label is `target`. `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline), `html()` (the web build's HTML) and `head_html()` (the head it writes) show the result; `click_drawing(x, y)` clicks the first drawing at a point of its scene, and `pointer(pointer)`, `pointer_out()`, `key_down(key)`, `key_up(key)` and `frame(seconds)` send a drawing its events, the first that takes them or the one whose `id` is `drawing`. `press(press)` sends `on_key`, and `fullscreen_changed(on)`, `pointer_lock_changed(on)` and `prefer(preferences)` what the person changed.
+`app.test()` gives the app without a screen. `click(target)` clicks the first widget sending a message whose `id` or text is `target` (a button turned off sends nothing), `send(message)` sends a message, `open(url)` goes to a URL; `type_into(target, text)`, `submit(target)`, `check(target)`, `choose(target, option)` and `slide(target, value)` fill in the input whose `id` or label is `target`, and `move_item(item, to)` moves the item of a `reorderable_list` whose `label` is `item`. `state`, `run` (the commands the last update gave), `view()`, `ui_text()` (the tree as an outline), `html()` (the web build's HTML) and `head_html()` (the head it writes) show the result; `click_drawing(x, y)` clicks the first drawing at a point of its scene, and `pointer(pointer)`, `pointer_out()`, `key_down(key)`, `key_up(key)` and `frame(seconds)` send a drawing its events, the first that takes them or the one whose `id` is `drawing`. `press(press)` sends `on_key`, and `fullscreen_changed(on)`, `pointer_lock_changed(on)` and `prefer(preferences)` what the person changed.
 
 A test has a storage of its own: `app.test(storage = Map("notes" -> "Buy milk"))` answers `load` from it, those of the app's `run` too, `save` and `remove` change it, and `storage` shows it. With `storage_full = true`, `save` fails (see [When there is no room](graphics.md#when-there-is-no-room)). `run` lists these commands like the others.
 

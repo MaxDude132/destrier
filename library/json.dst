@@ -446,6 +446,19 @@ private fun field_of(fields: List<Pair<String, Json>>, key: String) -> Json {
     value_of(fields, key, 0) ?? Json.Null
 }
 
+// A field with a default, given in the JSON (an empty list stands for one
+// left out).
+private fun given_field<T>(read: T ! JsonError) -> List<T> ! JsonError {
+    [read!]
+}
+
+private fun or_default<T>(read: List<T>, default: T) -> T {
+    for value in read {
+        return value
+    }
+    default
+}
+
 // Whether the object has the key: a field left out takes its default.
 private fun has_field(fields: List<Pair<String, Json>>, key: String) -> Bool {
     value_of(fields, key, 0) ? true : false

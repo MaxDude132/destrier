@@ -30,7 +30,8 @@ const STYLES: &str = include_str!("../library/admin.css");
 const NAME: &str = "admin";
 
 /// The library modules (their full names start with one of these).
-const LIBRARY: [&str; 32] = [
+const LIBRARY: [&str; 34] = [
+    "authentication",
     "admin",
     "bignum",
     "browser",
@@ -39,6 +40,7 @@ const LIBRARY: [&str; 32] = [
     "device",
     "files",
     "hashing",
+    "html",
     "http",
     "i18n",
     "images",

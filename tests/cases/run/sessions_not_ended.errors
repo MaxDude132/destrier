@@ -1,0 +1,1 @@
+panic: server: ending someone's other sessions needs `sessions(..., store = ...)` with a store that has `forget_all`

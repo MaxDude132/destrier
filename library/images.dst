@@ -6,8 +6,9 @@
 //     small = fit(read_bytes("photo.jpg")!, 800, 600)!      // inside 800 x 600
 //     square = cover(read_bytes("photo.jpg")!, 200, 200)!   // exactly 200 x 200
 //
-// PNG and JPEG images are read and written; a JPEG's orientation (from a
-// phone's camera) is applied, so what comes out is upright. Shrinking
+// PNG, JPEG and WebP images are read and written, and the first picture of a
+// GIF is read; a photo's orientation (from a phone's camera) is applied, so
+// what comes out is upright. Shrinking
 // averages the pixels each new one covers, so small pictures stay smooth.
 
 // Why an image could not be read or written.
@@ -23,7 +24,8 @@ class ImageError {
     }
 }
 
-// An image's size in pixels, upright, and its kind ("png" or "jpeg").
+// An image's size in pixels, upright, and its kind ("png", "jpeg", "webp"
+// or "gif").
 class ImageInfo {
     width: Int
     height: Int
@@ -42,8 +44,9 @@ fun image_info(image: Bytes) -> ImageInfo ! ImageError {
 }
 
 // `image` made to fit inside `width` x `height`, its proportions kept; never
-// larger than it is. `kind` is "png" or "jpeg" (empty: the image's own);
-// `quality`, from 1 to 100, is a JPEG's.
+// larger than it is. `kind` is "png", "jpeg" or "webp" (empty: the image's
+// own, and "png" for a GIF); `quality`, from 1 to 100, is a JPEG's or a
+// WebP's.
 fun fit(
     image: Bytes,
     width: Int,

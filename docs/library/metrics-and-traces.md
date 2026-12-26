@@ -4,7 +4,7 @@
 
 `from trace import span, current_trace`
 
-Two ways to see what a program does once it runs somewhere else. **Metrics** are numbers it keeps about itself, which Prometheus (or Grafana, Datadog and the others that read its format) fetches from time to time. **Traces** tell what one request made happen and how long each part took, across services. [Logs](log.md) are the third.
+Two ways to see what a program does once it runs somewhere else. **Metrics** are numbers it keeps about itself, which Prometheus (or Grafana, Datadog and the others that read its format) fetches from time to time. **Traces** tell what one request made happen and how long each part took, across services. [Logs](log.md) are the third. What goes wrong in a server can also be [sent to Sentry](#errors-sent-to-sentry), which groups it and sends an alert.
 
 ## Metrics
 
@@ -107,3 +107,28 @@ OTEL_SERVICE_NAME=shop
 - **Spans are sent every second** as JSON over HTTP, from a thread of their own, and those that wait when the program ends are sent then. When the collector does not answer, the program says so once on standard error and goes on.
 - **Log lines** written in a trace have its id, `trace_id`. `current_trace()` gives it to the program (`none` when nothing is recorded), to show on an error page.
 - **In a script**, `span` and the requests and statements are recorded once it imports `trace`; servers always can.
+
+## Errors sent to Sentry
+
+A server tells [Sentry](https://sentry.io) what goes wrong when the `SENTRY_DSN` environment variable holds the address (the DSN) that Sentry gives for a project. There is nothing to import or to call. Services that read the same reports, such as GlitchTip and Bugsink, work too.
+
+```text
+SENTRY_DSN=https://<key>@<server>/<project>
+SENTRY_ENVIRONMENT=staging
+SENTRY_RELEASE=shop@1.4.0
+```
+
+`SENTRY_ENVIRONMENT` is `production` when it is not set. `SENTRY_RELEASE` may be left out.
+
+These are reported:
+
+- a handler that panics, with the file, the line and the function of the `panic`;
+- any other answer of 500 or more;
+- a [job](server.md#background-jobs) that failed its last run, a schedule that failed, and either one panicking;
+- a line logged at the `error` level by a [`Logger`](log.md) of the program, with its fields. It is reported even when the handler then fails and its lines are not written.
+
+A report names the route as it is declared (`GET /orders/{id}`), the method and the status, or the job. When someone is signed in through [`sessions`](server.md#sessions), it has their id, if the session holds a number or a text. When [traces](#traces) are on, it names the trace.
+
+**Personal data stays out.** Bodies, headers, cookies, query strings, a job's arguments and the client's address are not sent. In messages, mail addresses become `[email]` and IP addresses `[address]`. A field of a logged line is left out when its name speaks of a password, a secret, a token, a cookie, an authorization, a mail, a client, a phone or an address. The rest of a message is sent as it is written, so do not write a person's name in a panic.
+
+Reports are sent by a thread of their own: a slow or absent Sentry never delays an answer. At most 100 wait, and more are dropped. When Sentry answers that there are too many, none is sent for a minute. When the server stops, those that wait are sent, for two seconds at most.

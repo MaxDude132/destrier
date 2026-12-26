@@ -29,7 +29,7 @@ Two hashes of one password differ, because each has its own salt. Hashing takes 
 
 ## Random tokens
 
-`random_token(bytes = 32)` gives that many random bytes from the system, in base64url: for API keys, password reset links and session ids.
+`random_token(bytes = 32)` gives that many random bytes from the system, in base64url: for API keys and session ids. (For links sent by mail, the [authentication](authentication.md) module has tokens that work once.)
 
 ```destrier
 from security import random_token

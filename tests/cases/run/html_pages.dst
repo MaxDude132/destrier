@@ -1,0 +1,112 @@
+// The `html` module (issue #487): a shop's page read for its title, its
+// `meta` tags and its data, and pages that are not valid HTML.
+from html import Element, decode_html, read_html, unescape
+from json import parse
+
+shop = "<!DOCTYPE html>
+<!-- a > comment <title>Not this</title> -->
+<html lang=fr><head>
+<META Charset='utf-8'>
+<title>
+  Th&eacute;i&egrave;re &amp; tasses &#8211; Chez&nbsp;Léa
+</title>
+<meta content=\"Une théière &quot;ancienne&quot;\" property='og:title'>
+<meta name=description content='Porcelaine, d&#x27;occasion'>
+<meta property=\"og:image\" content=\"https://img.example/a.jpg?w=1&copy=2&amp;h=3\">
+<meta property=\"og:image\" content=\"https://img.example/b.jpg\">
+<meta property=\"og:empty\" content=\"\">
+<script>if (a < b && c > d) document.write(\"<title>Nor this</title>\")</script>
+<script type=\"application/ld+json\">\{\"name\": \"Théière <1950>\", \"price\": \"42.50\"}</script>
+<style>p > a \{ color: red }</style>
+</head>
+<body class=page>
+<h1>Une   théière</h1><p>En <b>porcelaine</b>,
+de 1950<p>Très <i>belle<ul><li>Un<li>Deux <a href=/x>lien</a></ul>
+<img src=a.jpg alt='>'><br/>3 < 4 & 5 &gt; 4
+</body></html>"
+
+class Product {
+    name: String
+    price: String
+}
+
+page = read_html(shop)
+print(page.title())
+print(page.meta("og:title") ?? "none")
+print(page.meta("Description") ?? "none")
+print(page.meta("og:image") ?? "none")
+print(page.meta("og:empty") ?? "none")
+fun content(tag: Element) -> String? {
+    tag.attribute("content")
+}
+print("{page.find_all("meta", having = "property", of = "og:image").map(content).present()}")
+data = page.find("script", having = "type", of = "application/ld+json")
+print(data? { data.text() } else { "no data" })
+match parse<Product>(data? { data.text() } else { "" }) {
+    Failure(_) => print("not a product")
+    product => print("{product.name}: {product.price}")
+}
+body = page.find("body") ?? panic("no body")
+print(body.text())
+fun words(element: Element) -> String {
+    element.text()
+}
+print("{body.find_all("p").map(words)} {body.find_all("li").map(words)}")
+
+// A tree as an outline.
+fun outline(element: Element) -> String {
+    if element.tag.is_empty() && element.children.is_empty() {
+        return "'{element.words}'"
+    }
+    "{element.tag}({element.children.map(outline).join(" ")})"
+}
+fun show(text: String) {
+    print("{text}\n    {outline(read_html(text))}")
+}
+for text in [
+    "",
+    "plain",
+    "a<b",
+    "<",
+    "</",
+    "</p>",
+    "<p",
+    "<p class=\"never closed",
+    "<!-- never closed <p>",
+    "<!doctype",
+    "<b><i>x</b>y</i>z",
+    "<table><tr><td>1<td>2<tr><td>3</table>4",
+    "<table><tr><td></table></td></table>x",
+    "<dl><dt>a<dd>b<dt>c</dl>",
+    "<select><option>a<option selected>b</select>",
+    "<div/>in</div>out",
+    "<svg><path d='x'/><title>t</title></svg>",
+    "<textarea><b>&lt;</textarea>",
+    "<script>never closed <p>",
+    "<title>a</titles>b</title>",
+    "<a b=1 B=2 / c = '3' d>x</a>",
+    "< p>&;&#;&#x;&#0;&#xD800;&#99999999999;&#150;&bogus;&amp&notit;&NotEqualTilde;",
+] {
+    show(text)
+}
+link = read_html("<a b=1 B=2 / c = '3' d>x</a>").find("a")
+print(link? { "{link.attributes.entries()}" } else { "" })
+
+// So deep, and so long, that something must give.
+deep = read_html("<div>".repeat(5000) + "bottom" + "</div>".repeat(5000) + "after")
+print("{deep.find_all("div").length()} {deep.text()}")
+long = read_html("<p>one</p>".repeat(1000), max_size = 25)
+print("{long.find_all("p").length()}")
+
+print(unescape("&lt;b&gt; caf&eacute; &euro;5 &#x1F600; R&D &amp;amp;"))
+
+// Encodings.
+print(decode_html(Bytes.of(60, 112, 62, 233, 128, 146)))
+print(decode_html(Bytes.of(164, 32, 233), "text/html; charset=\"ISO-8859-15\""))
+print(decode_html(Bytes.of(0xff, 0xfe, 0x3d, 0xd8, 0x00, 0xde, 0xe9, 0)))
+print(decode_html(Bytes.of(0xef, 0xbb, 0xbf, 0xc3, 0xa9), "text/html; charset=latin1"))
+print(decode_html(Bytes.of(65, 233, 66, 0xc3, 0xa9), "text/html;charset=utf-8"))
+said = Bytes.join(["<meta charset=windows-1252>".to_bytes(), Bytes.of(0xc3, 0xa9)])
+print(decode_html(said))
+print(decode_html("déjà".to_bytes(), "text/html; charset=koi8-r"))
+print("[{decode_html("".to_bytes())}]")

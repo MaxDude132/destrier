@@ -1296,6 +1296,26 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         format!("{name}:{line}:{column}: {}", file.slice(span))
     }
 
+    /// Where a `panic` is written, and the function it is in:
+    /// `shop.dst:12 total`.
+    fn panic_place(&self, span: Span) -> Option<String> {
+        let source = self.source?;
+        let file = source.file(span.start);
+        let (line, _) = file.line_column(span.start);
+        let name = file.name.strip_prefix("./").unwrap_or(&file.name);
+        let function = self.enclosing_name().unwrap_or_default();
+        // Without the part of it that runs a statement (`total.line14`).
+        let function = function
+            .split(".<")
+            .next()
+            .and_then(|name| name.split(".line").next())
+            .unwrap_or("");
+        Some(format!(
+            "{} {function}",
+            name.replace(' ', "_") + &format!(":{line}")
+        ))
+    }
+
     pub(super) fn text_of(&mut self, value: Value<'ctx>, span: Span) -> Result<Value<'ctx>> {
         let text = match value.ty.clone() {
             CType::String => return Ok(value),
@@ -1606,7 +1626,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "url_escape" | "url_unescape" => vec!["text".into()],
             "hash_run" => vec!["algorithm".into(), "secret".into(), "data".into()],
             "image_run" => vec!["request".into(), "image".into()],
-            "zip_run" => vec!["request".into(), "data".into()],
+            "zip_run" | "html_run" => vec!["request".into(), "data".into()],
             "server_state" | "security_run" | "mail_run" | "metrics_run" | "log_run"
             | "socket_run" => {
                 vec!["operation".into(), "arguments".into()]
@@ -2025,7 +2045,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     ty: CType::List(Rc::new(CType::Int)),
                 }
             }
-            "image_run" | "zip_run" => {
+            "image_run" | "zip_run" | "html_run" => {
                 let [request, data] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
                 let answer = self.call_runtime_value(
                     &format!("destrier_{name}"),
@@ -2046,7 +2066,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     &[algorithm.value, secret.value, data.value],
                 )?;
                 self.release(algorithm.value, &CType::String)?;
-                self.release(secret.value, &CType::String)?;
+                self.release(secret.value, &CType::Bytes)?;
                 self.release(data.value, &CType::Bytes)?;
                 Value {
                     value: digest,
@@ -3352,7 +3372,14 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             _ => {
                 let message = values.into_iter().next().expect("one argument");
-                self.call_runtime("destrier_panic", &[message.value])?;
+                let place = match self.panic_place(span) {
+                    Some(place) => self
+                        .builder
+                        .build_global_string_ptr(&place, "place")?
+                        .as_pointer_value(),
+                    None => self.null(),
+                };
+                self.call_runtime("destrier_panic", &[message.value, place.into()])?;
                 self.builder.build_unreachable()?;
                 self.start_dead_block();
                 self.never()

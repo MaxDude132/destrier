@@ -6,7 +6,7 @@ use crate::sql::indexes::Key;
 use crate::sql::migrate::{Change, Link, schema_table, sql_column};
 use crate::sql::query::{Distance, Total, Value};
 use crate::sql::schema::{Schema, Table, quote};
-use crate::syntax::{MigrationStep, OnDelete, StepKind};
+use crate::syntax::{MigrationStep, OnDelete, StepKind, UniqueKey};
 
 pub struct Postgres;
 
@@ -230,18 +230,27 @@ fn function_body(statements: &str) -> String {
 }
 
 /// A `DO` block that drops the constraint of `kind` (`u` unique, `f`
-/// foreign key) on exactly the column `column` of `table`, whatever it is
-/// named.
-fn drop_constraint(table: &str, column: &str, kind: char) -> String {
+/// foreign key) on exactly `columns` of `table`, in that order, whatever it
+/// is named.
+fn drop_constraint(table: &str, columns: &[&str], kind: char) -> String {
     let text = |value: &str| format!("'{}'", value.replace('\'', "''"));
     let relation = text(&quote(table));
+    let numbers: Vec<String> = columns
+        .iter()
+        .map(|column| {
+            format!(
+                "(SELECT attnum FROM pg_attribute WHERE attrelid = {relation}::regclass AND attname = {})",
+                text(column)
+            )
+        })
+        .collect();
     format!(
         "DO $destrier$ DECLARE found text; BEGIN SELECT conname INTO found FROM pg_constraint \
-         WHERE conrelid = {relation}::regclass AND contype = '{kind}' AND conkey = ARRAY[(SELECT \
-         attnum FROM pg_attribute WHERE attrelid = {relation}::regclass AND attname = {})]::smallint[]; \
+         WHERE conrelid = {relation}::regclass AND contype = '{kind}' AND conkey = \
+         ARRAY[{}]::smallint[]; \
          IF found IS NOT NULL THEN EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I', {}, found); \
          END IF; END $destrier$",
-        text(column),
+        numbers.join(", "),
         text(table)
     )
 }
@@ -330,6 +339,19 @@ fn translation_step(
         (None, None) => {}
     }
     (first, then)
+}
+
+/// The columns of a table's `unique (a, b)`, in the order they were made.
+fn key_of<'a>(table: &'a Table, key: &UniqueKey) -> Option<&'a Vec<String>> {
+    let wanted: Vec<&str> = key
+        .columns
+        .iter()
+        .filter_map(|name| sql_column(table, &name.name))
+        .map(|column| column.name.as_str())
+        .collect();
+    table.unique_together.iter().find(|columns| {
+        columns.len() == wanted.len() && columns.iter().all(|name| wanted.contains(&name.as_str()))
+    })
 }
 
 /// What one step does to the table it names, on Postgres.
@@ -422,7 +444,7 @@ fn table_step(before: &Schema, after: &Schema, step: &MigrationStep) -> Vec<Stri
                     });
                 }
                 if old.unique && !new.unique {
-                    statements.push(drop_constraint(&new_table.sql, &new.name, 'u'));
+                    statements.push(drop_constraint(&new_table.sql, &[&new.name], 'u'));
                 }
                 if !old.unique && new.unique {
                     statements.push(format!("{alter} ADD UNIQUE ({target})"));
@@ -432,13 +454,33 @@ fn table_step(before: &Schema, after: &Schema, step: &MigrationStep) -> Vec<Stri
                 if old_action != new_action
                     && let Some(reference) = &new.reference
                 {
-                    statements.push(drop_constraint(&new_table.sql, &new.name, 'f'));
+                    statements.push(drop_constraint(&new_table.sql, &[&new.name], 'f'));
                     statements.push(format!(
                         "{alter} ADD FOREIGN KEY ({target}) REFERENCES {} (\"id\") ON DELETE {}",
                         quote(&after.tables[reference.table].sql),
                         on_delete_sql(reference.on_delete)
                     ));
                 }
+            }
+        }
+        StepKind::AddUnique { table, key } => {
+            if let Some((_, found)) = schema_table(after, &table.name)
+                && let Some(columns) = key_of(found, key)
+            {
+                let names: Vec<String> = columns.iter().map(|name| quote(name)).collect();
+                statements.push(format!(
+                    "ALTER TABLE {} ADD UNIQUE ({})",
+                    quote(&found.sql),
+                    names.join(", ")
+                ));
+            }
+        }
+        StepKind::DropUnique { table, key } => {
+            if let Some((_, found)) = schema_table(before, &table.name)
+                && let Some(columns) = key_of(found, key)
+            {
+                let names: Vec<&str> = columns.iter().map(String::as_str).collect();
+                statements.push(drop_constraint(&found.sql, &names, 'u'));
             }
         }
         StepKind::MoveColumn { .. }

@@ -126,6 +126,8 @@ fn signature(stamp: &str, scope: &str, canonical: &str) -> String {
 #[derive(Default)]
 struct Store {
     objects: HashMap<String, (String, Vec<u8>)>,
+    /// The `cache-control` each was stored with.
+    kept: HashMap<String, String>,
     /// One line per request: method, path, and whether it was signed well.
     log: Vec<String>,
 }
@@ -198,6 +200,7 @@ fn answer_bucket(stream: TcpStream, store: &Mutex<Store>) {
             match method.as_str() {
                 "PUT" => {
                     let kind = header("content-type");
+                    store.kept.insert(key.clone(), header("cache-control"));
                     store.objects.insert(key, (kind, body));
                     ("200 OK", String::new(), Vec::new())
                 }
@@ -516,7 +519,10 @@ print(Bucket.from_environment(prefix = "NOT_SET_") ? "found" : "none")
 const SERVER: &str = r#"from server import Server, Form, Image
 from storage import Bucket, Folder
 
-app = Server(media = Bucket.from_environment(prefix = "TEST_") ?? Folder("media"))
+app = Server(
+    media = Bucket.from_environment(prefix = "TEST_") ?? Folder("media"),
+    cache_control = Map("/media" -> "public, max-age=86400"),
+)
 
 class Post {
     photo: Image
@@ -649,6 +655,7 @@ fn uploads_go_to_the_bucket_and_are_served_from_it() {
         let (kind, bytes) = &store.objects[&stored];
         assert_eq!(kind, "image/png");
         assert_eq!(bytes, &picture);
+        assert_eq!(store.kept[&stored], "public, max-age=86400");
     }
     assert!(!served.work.join("media").exists());
 
@@ -657,6 +664,10 @@ fn uploads_go_to_the_bucket_and_are_served_from_it() {
     assert_eq!(status, 200, "{head}");
     assert_eq!(bytes, picture);
     assert!(head.contains("content-type: image/png"), "{head}");
+    assert!(
+        head.contains("cache-control: public, max-age=86400"),
+        "{head}"
+    );
     assert!(head.contains("x-content-type-options: nosniff"), "{head}");
     let etag = head
         .lines()

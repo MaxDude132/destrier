@@ -1,0 +1,71 @@
+// Functions that go down a tree of a class holding itself: the effects of
+// what each level holds, and values found in them, were followed one level
+// further each time, and the compiler never finished. Reading such a class
+// from JSON took twice the time with each level.
+from json import parse
+
+class Node {
+    name: String
+    run: () -> ()
+    children: List<Node> = []
+}
+
+fun go(node: Node) {
+    node.run()
+    for child in node.children {
+        go(child)
+    }
+}
+
+fun first_in(nodes: List<Node>, wanted: String) -> Node? {
+    for node in nodes {
+        if node.name == wanted {
+            return node
+        }
+        inside = first_in(node.children, wanted)
+        inside? {
+            return inside
+        }
+    }
+    none
+}
+
+fun hello() {
+    print("hello")
+}
+
+fun bye() {
+    print("bye")
+}
+
+tree = Node("a", hello, [Node("b", bye, [Node("c", hello), Node("d", bye)]), Node("e", hello)])
+go(tree)
+found = first_in([tree], "d")
+found? {
+    found.run()
+}
+print(first_in([tree], "f") ? "found" : "not found")
+
+class Folder {
+    name: String = "folder"
+    folders: List<Folder> = []
+    // (With a map, the runtime does not read the class by itself.)
+    labels: Map<String, String> = Map()
+}
+
+fun depth(folder: Folder) -> Int {
+    fun deeper(found: Int, inside: Folder) -> Int {
+        here = depth(inside)
+        if here > found { here } else { found }
+    }
+    folder.folders.fold(0, deeper) + 1
+}
+
+match parse<Folder>("\{\"folders\":[".repeat(60) + "\{}" + "]}".repeat(60)) {
+    Failure(error) => print(error.message)
+    read => print("{depth(read)} {read.name} {read.folders.length()}")
+}
+match parse<Folder>("\{\"folders\": [\{\"name\": 1, \"labels\": \{\"a\": 2}}], \"name\": \"x\"}") {
+    Failure(error) => print("{error}")
+    read => print(read.name)
+}

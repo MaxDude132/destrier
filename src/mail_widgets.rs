@@ -33,13 +33,14 @@ const PICTURE: &str = "use an `image`";
 
 /// The functions of `ui` (and the variants they make) an email cannot show,
 /// with what to write instead.
-const REFUSED: [(&str, &str); 29] = [
+const REFUSED: [(&str, &str); 31] = [
     ("button", LINK),
     ("text_field", PAGE),
     ("text_area", PAGE),
     ("checkbox", PAGE),
     ("choice", PAGE),
     ("slider", PAGE),
+    ("reorderable_list", PAGE),
     ("switch", PAGE),
     ("select", PAGE),
     ("date_field", PAGE),
@@ -58,6 +59,7 @@ const REFUSED: [(&str, &str); 29] = [
     ("Ui.Check", PAGE),
     ("Ui.Choice", PAGE),
     ("Ui.Slider", PAGE),
+    ("Ui.Grip", PAGE),
     ("Ui.Day", PAGE),
     ("Ui.Layer", PLACE),
     ("Ui.Drawn", PICTURE),

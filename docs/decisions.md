@@ -279,5 +279,15 @@ Every design decision, newest areas last, with the date it was made and a link t
 | A grid with a height shares it by the `grow` of its widgets, a row taking the largest | 2026-12-25 | [item 407](spec-questions.md#item-407) |
 | Painted frames (`Frame`), pictures cut to fill their box (`Fit.Cover`), `max_window_height` | 2026-12-25 | [item 408](spec-questions.md#item-408) |
 | `under` holds styles for the width of the widget's own place | 2026-12-25 | [item 412](spec-questions.md#item-412) |
+| Client addresses from a number of trusted proxies, none by default | 2026-12-25 | [item 419](spec-questions.md#item-419) |
+| `limit = Limit(...)` on a route; counts kept elsewhere by a function | 2026-12-25 | [item 420](spec-questions.md#item-420) |
+| `Form<T> ! FormProblems` gives a handler the form that does not fit | 2026-12-25 | [item 421](spec-questions.md#item-421) |
+| Pages rendered with the visitor's cookies only with `personal_pages = true` | 2026-12-25 | [item 422](spec-questions.md#item-422) |
+| Handlers answer `ui` widgets as plain HTML (`PlainPage`), with no template language | 2026-12-25 | [item 424](spec-questions.md#item-424) |
+| `html` reads a page into a tree and never fails | 2026-12-26 | [item 426](spec-questions.md#item-426) |
+| `unique (a, b)` has no condition: rows with `none` are never equal | 2026-12-26 | [item 428](spec-questions.md#item-428) |
+| Errors go to Sentry by `SENTRY_DSN`, without personal data and without a setting to add it | 2026-12-26 | [item 429](spec-questions.md#item-429) |
+| WebP comes from libwebp, bundled like SQLite | 2026-12-26 | [item 430](spec-questions.md#item-430) |
+| Links that work once are tied to what they change, with no table of tokens | 2026-12-26 | [item 431](spec-questions.md#item-431) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

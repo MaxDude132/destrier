@@ -1,0 +1,22 @@
+sprite: 64 x 40 webp
+photo: 40 x 64 webp
+animation: 64 x 40 webp
+gif: 64 x 40 gif
+its own kind: 20 x 13 webp
+webp: 16 x 16 webp, again 8 x 8 webp
+png: 16 x 16 png, again 8 x 8 webp
+jpeg: 16 x 16 jpeg, again 8 x 8 webp
+its own kind: 13 x 20 webp
+webp: 16 x 16 webp, again 8 x 8 webp
+png: 16 x 16 png, again 8 x 8 webp
+jpeg: 16 x 16 jpeg, again 8 x 8 webp
+its own kind: 20 x 13 webp
+webp: 16 x 16 webp, again 8 x 8 webp
+png: 16 x 16 png, again 8 x 8 webp
+jpeg: 16 x 16 jpeg, again 8 x 8 webp
+its own kind: 20 x 13 png
+webp: 16 x 16 webp, again 8 x 8 webp
+png: 16 x 16 png, again 8 x 8 webp
+jpeg: 16 x 16 jpeg, again 8 x 8 webp
+cut short: error: the image's data is damaged
+gif out: error: images are written as "png", "jpeg" or "webp"

@@ -361,6 +361,25 @@ fn apply(state: &mut Database, step: &MigrationStep) -> Result<(), Diagnostic> {
             let Some(index) = column_position(found, &column.name) else {
                 return Err(no_column(table, column));
             };
+            if let Some(key) = found
+                .unique
+                .iter()
+                .find(|key| key.columns.iter().any(|name| name.name == column.name))
+            {
+                return Err(Diagnostic::error(
+                    format!(
+                        "`{}.{}` is unique together with other columns",
+                        table.name, column.name
+                    ),
+                    column.span,
+                )
+                .with_label("dropped here")
+                .with_help(format!(
+                    "drop that first: `drop unique {} {}`",
+                    table.name,
+                    key.text()
+                )));
+            }
             found.columns.remove(index);
         }
         StepKind::RenameColumn { table, from, to } => {
@@ -376,6 +395,11 @@ fn apply(state: &mut Database, step: &MigrationStep) -> Result<(), Diagnostic> {
                 .with_label("taken"));
             }
             found.columns[index].field.name.name = to.name.clone();
+            for name in found.unique.iter_mut().flat_map(|key| &mut key.columns) {
+                if name.name == from.name {
+                    name.name = to.name.clone();
+                }
+            }
         }
         StepKind::MoveColumn {
             table,
@@ -447,6 +471,25 @@ fn apply(state: &mut Database, step: &MigrationStep) -> Result<(), Diagnostic> {
                 ));
             }
             found.columns[index] = column.clone();
+        }
+        // (Its columns are looked at with the schema it gives.)
+        StepKind::AddUnique { table, key } => {
+            table_mut(state, table)?.unique.push(key.clone());
+        }
+        StepKind::DropUnique { table, key } => {
+            let found = table_mut(state, table)?;
+            let Some(index) = found.unique.iter().position(|kept| kept.same(key)) else {
+                return Err(Diagnostic::error(
+                    format!(
+                        "table `{}` has no `unique {}` at this point",
+                        table.name,
+                        key.text()
+                    ),
+                    key.span,
+                )
+                .with_label("not unique together"));
+            };
+            found.unique.remove(index);
         }
         StepKind::CreateView(view) => {
             if state

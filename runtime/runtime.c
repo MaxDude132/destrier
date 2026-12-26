@@ -628,8 +628,42 @@ _Noreturn void destrier_panic_text(const char *message) {
     raise_panic(copy_text(message));
 }
 
-_Noreturn void destrier_panic(String *message) {
-    destrier_panic_text(message->bytes);
+// Where the last panics were written (`shop.dst:12 total`), by their
+// message, which goes from thread to thread as it is.
+typedef struct PanicPlace {
+    const char *message;
+    const char *place;
+} PanicPlace;
+#define PANIC_PLACES 32
+static PanicPlace panic_places[PANIC_PLACES];
+static size_t panic_place_next;
+static pthread_mutex_t panic_place_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// The place of a panic, or NULL; forgotten once asked.
+__attribute__((unused)) static const char *panic_place(const char *message) {
+    const char *found = NULL;
+    pthread_mutex_lock(&panic_place_lock);
+    for (size_t index = 0; index < PANIC_PLACES; index++) {
+        if (message != NULL && panic_places[index].message == message) {
+            found = panic_places[index].place;
+            panic_places[index] = (PanicPlace){0};
+        }
+    }
+    pthread_mutex_unlock(&panic_place_lock);
+    return found;
+}
+
+// `panic(message)`, written at `place` (NULL when not known).
+_Noreturn void destrier_panic(String *message, const char *place) {
+    char *copy = copy_text(message->bytes);
+    // Forgets another one whose message was here.
+    panic_place(copy);
+    if (boundary != NULL && place != NULL) {
+        pthread_mutex_lock(&panic_place_lock);
+        panic_places[panic_place_next++ % PANIC_PLACES] = (PanicPlace){copy, place};
+        pthread_mutex_unlock(&panic_place_lock);
+    }
+    raise_panic(copy);
 }
 
 // ----- Limits on work ----------------------------------------------------------
@@ -4280,6 +4314,11 @@ static size_t log_server_field_count = 0;
 
 #define LOG_FIELD_ROOM 512
 
+#ifdef DESTRIER_OBSERVE
+static void report_logged(const char *logger, const char *message, const LogField *fields,
+                          size_t count);
+#endif
+
 // What the `log` module calls. "write": output, path, format, level,
 // logger's name, message, then names and values in turns. "server": the
 // same before the message (none for `logger = none`), the server's
@@ -4327,6 +4366,11 @@ String *destrier_log_run(String *operation, String *arguments) {
             return destrier_string_new("", 0);
         }
         log_line(output, fields[1], fields[2], level, fields[4], fields[5], named, pairs);
+#ifdef DESTRIER_OBSERVE
+        if (level == LOG_ERROR) {
+            report_logged(fields[4], fields[5], named, pairs);
+        }
+#endif
         free(named);
     }
     for (size_t index = 0; index < count; index++) {
@@ -6322,6 +6366,76 @@ String *destrier_bytes_from_base64(String *text) {
     } else if (count == 3) {
         buffer[written++] = (char)(group >> 10);
         buffer[written++] = (char)(group >> 2);
+    }
+    String *bytes = destrier_string_new(buffer, written);
+    free(buffer);
+    return bytes;
+}
+
+// Base32 (RFC 4648), padded.
+String *destrier_bytes_to_base32(String *bytes) {
+    const unsigned char *data = (const unsigned char *)bytes->bytes;
+    char *buffer = allocate_bytes((size_t)(bytes->length + 4) / 5 * 8 + 1);
+    int64_t written = 0;
+    uint32_t group = 0;
+    int bits = 0;
+    for (int64_t at = 0; at < bytes->length; at++) {
+        group = (group << 8 | data[at]) & 0xFFFF;
+        bits += 8;
+        while (bits >= 5) {
+            bits -= 5;
+            buffer[written++] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[group >> bits & 31];
+        }
+    }
+    if (bits > 0) {
+        buffer[written++] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"[group << (5 - bits) & 31];
+    }
+    while (written % 8 != 0) {
+        buffer[written++] = '=';
+    }
+    String *text = destrier_string_new(buffer, written);
+    free(buffer);
+    return text;
+}
+
+// Base32 in either case, padded or not, as bytes, or NULL. White space and
+// dashes are skipped, since keys are often shown in groups.
+String *destrier_bytes_from_base32(String *text) {
+    char *buffer = allocate_bytes((size_t)text->length / 8 * 5 + 6);
+    int64_t written = 0;
+    uint32_t group = 0;
+    int bits = 0;
+    int count = 0;
+    bool ended = false;
+    for (int64_t at = 0; at < text->length; at++) {
+        char digit = text->bytes[at];
+        if (digit == ' ' || digit == '-' || digit == '\r' || digit == '\n') {
+            continue;
+        }
+        if (digit == '=') {
+            ended = true;
+            continue;
+        }
+        int value = digit >= 'A' && digit <= 'Z'   ? digit - 'A'
+                    : digit >= 'a' && digit <= 'z' ? digit - 'a'
+                    : digit >= '2' && digit <= '7' ? digit - '2' + 26
+                                                   : -1;
+        if (value < 0 || ended) {
+            free(buffer);
+            return NULL;
+        }
+        group = (group << 5 | (uint32_t)value) & 0xFFFF;
+        bits += 5;
+        count = (count + 1) % 8;
+        if (bits >= 8) {
+            bits -= 8;
+            buffer[written++] = (char)(group >> bits);
+        }
+    }
+    // No number of bytes takes 1, 3 or 6 digits more than a whole group.
+    if (count == 1 || count == 3 || count == 6) {
+        free(buffer);
+        return NULL;
     }
     String *bytes = destrier_string_new(buffer, written);
     free(buffer);
@@ -8956,6 +9070,11 @@ List *destrier_json_decode(String *text, const JsonPlan *plan, const TypeInfo *i
 
 // ----- Library: HTTP ---------------------------------------------------------
 
+#ifndef DESTRIER_WINDOWS
+#include <netinet/in.h>
+#include <sys/socket.h>
+#endif
+
 // Requests go through libcurl, loaded when the first request is made, so
 // that building a program needs neither its headers nor linking with it.
 
@@ -8995,6 +9114,12 @@ enum {
     CURL_POSTFIELDSIZE_LARGE = 30120,
     CURL_NOBODY = 44,
     CURL_FOLLOWLOCATION = 52,
+    CURL_MAXREDIRS = 68,
+    CURL_FRESH_CONNECT = 74,
+    CURL_PROXY = 10004,
+    CURL_OPENSOCKETFUNCTION = 20163,
+    CURL_PROTOCOLS = 181,
+    CURL_REDIR_PROTOCOLS = 182,
     CURL_NOSIGNAL = 99,
     CURL_TIMEOUT_MS = 155,
     CURL_SSL_VERIFYPEER = 64,
@@ -9003,6 +9128,7 @@ enum {
     CURL_RESPONSE_CODE = 0x200002,
     CURL_GLOBAL_ALL = 3,
 };
+#define CURL_HTTP_AND_HTTPS 3L
 
 #ifdef DESTRIER_HTTP_NATIVE
 static void native_curl(CurlCalls *calls);
@@ -9070,9 +9196,113 @@ static void buffer_add(Buffer *buffer, const char *bytes, size_t length) {
     buffer->bytes[buffer->length] = '\0';
 }
 
+// What the request made on this thread may do, and why it was stopped (see
+// `http_setup`).
+static _Thread_local struct {
+    // The largest body taken, in bytes (-1: any).
+    long long body_limit;
+    bool too_large;
+    // An address that is not public was refused.
+    bool refused;
+} http_rules = {.body_limit = -1};
+
 static size_t http_body(char *bytes, size_t size, size_t count, void *data) {
-    buffer_add(data, bytes, size * count);
+    Buffer *buffer = data;
+    if (http_rules.body_limit >= 0 &&
+        (unsigned long long)buffer->length + size * count >
+            (unsigned long long)http_rules.body_limit) {
+        http_rules.too_large = true;
+        return 0;
+    }
+    buffer_add(buffer, bytes, size * count);
     return size * count;
+}
+
+// Whether an IPv4 address (in the network's order) is one of the public
+// internet's: not this machine's, a private network's, a cloud's metadata
+// service (link-local), nor one kept for documentation, tests or groups.
+static bool http_public_v4(const unsigned char *at) {
+    unsigned a = at[0], b = at[1], c = at[2];
+    return !(a == 0 || a == 10 || a == 127 || a >= 224 || (a == 100 && b >= 64 && b < 128) ||
+             (a == 169 && b == 254) || (a == 172 && b >= 16 && b < 32) ||
+             (a == 192 && b == 0 && (c == 0 || c == 2)) || (a == 192 && b == 88 && c == 99) ||
+             (a == 192 && b == 168) || (a == 198 && (b == 18 || b == 19)) ||
+             (a == 198 && b == 51 && c == 100) || (a == 203 && b == 0 && c == 113));
+}
+
+// The same for any address a connection is about to be made to.
+static bool http_public_address(const struct sockaddr *address) {
+    if (address->sa_family == AF_INET) {
+        struct sockaddr_in v4;
+        memcpy(&v4, address, sizeof v4);
+        return http_public_v4((const unsigned char *)&v4.sin_addr);
+    }
+    if (address->sa_family != AF_INET6) {
+        return false;
+    }
+    struct sockaddr_in6 v6;
+    memcpy(&v6, address, sizeof v6);
+    const unsigned char *at = (const unsigned char *)&v6.sin6_addr;
+    // A public IPv4 address as a network with only IPv6 writes it (NAT64).
+    static const unsigned char translated[12] = {0x00, 0x64, 0xff, 0x9b};
+    if (memcmp(at, translated, sizeof translated) == 0) {
+        return http_public_v4(at + 12);
+    }
+    // Only 2000::/3 is given out. In it, 2001::/23 (tunnels among others),
+    // 2001:db8::/32 and 3fff::/20 (documentation) and 2002::/16 (IPv4 in
+    // IPv6) are not public. IPv4-mapped addresses are outside.
+    return (at[0] & 0xe0) == 0x20 && !(at[0] == 0x20 && at[1] == 0x01 && at[2] < 2) &&
+           !(at[0] == 0x20 && at[1] == 0x01 && at[2] == 0x0d && at[3] == 0xb8) &&
+           !(at[0] == 0x20 && at[1] == 0x02) &&
+           !(at[0] == 0x3f && at[1] == 0xff && at[2] < 0x10);
+}
+
+// libcurl's `struct curl_sockaddr`: where it connects next.
+typedef struct {
+    int family;
+    int kind;
+    int protocol;
+    unsigned length;
+    struct sockaddr address;
+} CurlAddress;
+
+#ifdef DESTRIER_WINDOWS
+typedef uintptr_t CurlSocket;
+#else
+typedef int CurlSocket;
+#endif
+
+// Opens the socket of a request that may only reach public addresses: the
+// one connected to is checked, whatever the name said a moment before, and
+// so is each redirect's.
+static CurlSocket http_open_public(void *data, int purpose, CurlAddress *place) {
+    (void)data;
+    (void)purpose;
+    if (!http_public_address(&place->address)) {
+        http_rules.refused = true;
+        return (CurlSocket)-1;
+    }
+#ifdef DESTRIER_WEB
+    // (A page's requests are the browser's.)
+    return (CurlSocket)-1;
+#else
+    int made = socket(place->family, place->kind, place->protocol);
+#ifndef DESTRIER_WINDOWS
+    if (made >= 0) {
+        fcntl(made, F_SETFD, FD_CLOEXEC);
+    }
+#endif
+    return (CurlSocket)made;
+#endif
+}
+
+// Says in `problem` when a rule of the request stopped it.
+static void http_rule_told(char problem[256]) {
+    if (http_rules.too_large) {
+        snprintf(problem, 256, "the body is larger than %lld bytes", http_rules.body_limit);
+    } else if (http_rules.refused) {
+        snprintf(problem, 256, "the address is not a public one");
+    }
 }
 
 #if defined(DESTRIER_HTTP_NATIVE) || defined(DESTRIER_HTTP_OWN)
@@ -9120,6 +9350,18 @@ static bool page_serving = false;
 
 static const char *page_forwarded_headers(void) {
     return page_serving ? page_headers_now : getenv("DESTRIER_PAGE_HEADERS");
+}
+
+// Whether `url` is at the page's own server, `base` (a scheme, a host and a
+// port): `http://127.0.0.1:80801/` is not at `http://127.0.0.1:8080`, nor is
+// `http://127.0.0.1:8080@example.com/`. What the request carried goes only
+// there.
+static bool page_own_url(const char *base, const char *url) {
+    if (base == NULL || base[0] == '\0') {
+        return false;
+    }
+    size_t length = strlen(base);
+    return strncmp(url, base, length) == 0 && strchr("/?#", url[length]) != NULL;
 }
 
 // A page rendering request after request keeps its connections to its own
@@ -9190,8 +9432,7 @@ String *destrier_http(String *method, String *url, String *headers, String *body
                     int64_t timeout_word, String **error) {
 #ifdef DESTRIER_HTTP_OWN
     const char *base = page_serving ? getenv("DESTRIER_PAGE_BASE") : NULL;
-    if (base != NULL && base[0] != '\0' && strncmp(url->bytes, base, strlen(base)) == 0 &&
-        own_server_reads(method, url)) {
+    if (page_own_url(base, url->bytes) && own_server_reads(method, url)) {
         String *answer = own_server_read(method, url, headers, body, timeout_word, error);
         if (answer != NULL || *error != NULL) {
             return answer;
@@ -9204,7 +9445,7 @@ String *destrier_http(String *method, String *url, String *headers, String *body
         return NULL;
     }
     const char *own = page_serving ? getenv("DESTRIER_PAGE_BASE") : NULL;
-    bool kept = own != NULL && own[0] != '\0' && strncmp(url->bytes, own, strlen(own)) == 0;
+    bool kept = page_own_url(own, url->bytes);
     Curl *handle = NULL;
     if (kept) {
         pthread_mutex_lock(&page_handles_lock);
@@ -9342,9 +9583,27 @@ static CurlList *http_setup(const CurlCalls *calls, Curl *handle, String *method
                             String *body, char *problem) {
     CurlList *list = NULL;
     const char *line = headers->bytes;
+    bool public_only = false;
+    long redirects = -1;
+    http_rules.body_limit = -1;
+    http_rules.too_large = false;
+    http_rules.refused = false;
     while (*line != '\0') {
         const char *end = strchr(line, '\n');
         size_t length = end == NULL ? strlen(line) : (size_t)(end - line);
+        if (line[0] == ':') {
+            // A rule of the request (`rules_text` in http.dst): the first of
+            // each kind counts.
+            if (strncmp(line, ":public", 7) == 0) {
+                public_only = true;
+            } else if (strncmp(line, ":redirects ", 11) == 0 && redirects < 0) {
+                redirects = strtol(line + 11, NULL, 10);
+            } else if (strncmp(line, ":body ", 6) == 0 && http_rules.body_limit < 0) {
+                http_rules.body_limit = strtoll(line + 6, NULL, 10);
+            }
+            line += length + (end == NULL ? 0 : 1);
+            continue;
+        }
         char *copy = allocate_bytes(length + 1);
         memcpy(copy, line, length);
         copy[length] = '\0';
@@ -9352,13 +9611,14 @@ static CurlList *http_setup(const CurlCalls *calls, Curl *handle, String *method
         free(copy);
         line += length + (end == NULL ? 0 : 1);
     }
-    // A page rendered for a request passes on the request's language
-    // (DESTRIER_PAGE_HEADERS, `name: value` lines) to its own server, unless
-    // the fetch names that header itself.
+    // A page rendered for a request passes on the request's language, and
+    // its cookies when the server renders personal pages
+    // (DESTRIER_PAGE_HEADERS, `name: value` lines), to its own server alone,
+    // unless the fetch names that header itself. A redirect to another
+    // server leaves the cookies out.
     const char *page_base = getenv("DESTRIER_PAGE_BASE");
     const char *forwarded = page_forwarded_headers();
-    if (page_base != NULL && forwarded != NULL &&
-        strncmp(url->bytes, page_base, strlen(page_base)) == 0) {
+    if (forwarded != NULL && page_own_url(page_base, url->bytes)) {
         for (const char *at = forwarded; *at != '\0';) {
             const char *end = strchr(at, '\n');
             size_t length = end == NULL ? strlen(at) : (size_t)(end - at);
@@ -9390,7 +9650,17 @@ static CurlList *http_setup(const CurlCalls *calls, Curl *handle, String *method
     }
     calls->easy_setopt(handle, CURL_URL, url->bytes);
     calls->easy_setopt(handle, CURL_NOSIGNAL, 1L);
-    calls->easy_setopt(handle, CURL_FOLLOWLOCATION, 1L);
+    calls->easy_setopt(handle, CURL_FOLLOWLOCATION, redirects == 0 ? 0L : 1L);
+    calls->easy_setopt(handle, CURL_MAXREDIRS, redirects > 0 ? redirects : 30L);
+    if (public_only) {
+        calls->easy_setopt(handle, CURL_OPENSOCKETFUNCTION, http_open_public);
+        // Straight to the address (a proxy would look the name up itself),
+        // over a connection opened under these rules, by HTTP alone.
+        calls->easy_setopt(handle, CURL_PROXY, "");
+        calls->easy_setopt(handle, CURL_FRESH_CONNECT, 1L);
+        calls->easy_setopt(handle, CURL_PROTOCOLS, CURL_HTTP_AND_HTTPS);
+        calls->easy_setopt(handle, CURL_REDIR_PROTOCOLS, CURL_HTTP_AND_HTTPS);
+    }
     calls->easy_setopt(handle, CURL_ACCEPT_ENCODING, "");
     calls->easy_setopt(handle, CURL_ERRORBUFFER, problem);
     calls->easy_setopt(handle, CURL_HTTPHEADER, list);
@@ -9399,7 +9669,7 @@ static CurlList *http_setup(const CurlCalls *calls, Curl *handle, String *method
     // where its certificate names another host: that server is trusted.
     const char *own = getenv("DESTRIER_PAGE_BASE");
     if (own != NULL && strncmp(own, "https://127.0.0.1:", 18) == 0 &&
-        strncmp(url->bytes, own, strlen(own)) == 0) {
+        page_own_url(own, url->bytes)) {
         calls->easy_setopt(handle, CURL_SSL_VERIFYPEER, 0L);
         calls->easy_setopt(handle, CURL_SSL_VERIFYHOST, 0L);
     }
@@ -9431,6 +9701,7 @@ static String *http_exchange_plain(const CurlCalls *calls, Curl *handle, String 
     calls->easy_getinfo(handle, CURL_RESPONSE_CODE, &status);
     calls->slist_free_all(list);
     if (code != 0) {
+        http_rule_told(problem);
         *error = string_from_c(problem[0] != '\0' ? problem : calls->easy_strerror(code));
         free(received.bytes);
         free(head.bytes);
@@ -12680,6 +12951,9 @@ static void *http_stream_thread(void *argument) {
             shared->status = status;
         }
         pthread_mutex_unlock(&shared->lock);
+        if (code != 0) {
+            http_rule_told(problem);
+        }
         if (code != 0 && problem[0] == '\0') {
             snprintf(problem, sizeof problem, "%s", curl.easy_strerror(code));
         }

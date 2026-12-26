@@ -573,6 +573,88 @@ Page(State(), view, update).start()
     assert!(none.contains("<p>guest  false 0 0</p>"), "{none}");
 }
 
+/// The items of a `reorderable_list` move with the keys in a page: the focus
+/// follows the item, and its new place is said (issue #482).
+#[test]
+fn a_list_is_put_in_order_in_a_page() {
+    if !tools() {
+        return;
+    }
+    let work = work("reorder");
+    std::fs::write(
+        work.join("gifts.dst"),
+        r#"from ui import App, Step, Ui, column, reorderable_list, reordered, text
+
+class State {
+    gifts: List<String>
+}
+
+enum Msg {
+    Moved { from: Int, to: Int }
+}
+
+fun update(state: State, message: Msg) -> Step<State, Msg> {
+    match message {
+        Msg.Moved { from, to } => Step(State(reordered(state.gifts, from, to)))
+    }
+}
+
+fun same(gift: String) -> String {
+    gift
+}
+
+fun row(gift: String) -> Ui<Msg> {
+    text(gift)
+}
+
+fun view(state: State) -> Ui<Msg> {
+    column {
+        text("order: {state.gifts.join(" ")}")
+        reorderable_list(state.gifts, row, Msg.Moved, label = same, key = same)
+    }
+}
+
+App(State(["Lamp", "Book", "Vase"]), view, update).start()
+"#,
+    )
+    .unwrap();
+    let built = dst(&work, &["build", "--target", "web", "gifts.dst"]);
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let ran = Command::new("node")
+        .arg(root().join("tests/browser/page.mjs"))
+        .arg(work.join("gifts-web"))
+        .arg("gifts")
+        .arg(r#"[{"grip": [0, "ArrowDown"]}, {"grip": [2, "Home"]}, {"grip": [2, "ArrowDown"]}]"#)
+        .output()
+        .expect("node runs");
+    let page = String::from_utf8_lossy(&ran.stdout);
+    let told: Vec<&str> = page
+        .lines()
+        .flat_map(|line| match line.split_once("order: ") {
+            Some((_, rest)) => rest.split('<').next(),
+            None => line.starts_with("said: ").then_some(line),
+        })
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "Lamp Book Vase",
+            "said: Move Lamp, 2 of 3; focus: Move Lamp, 2 of 3",
+            "Book Lamp Vase",
+            "said: Move Vase, 1 of 3; focus: Move Vase, 1 of 3",
+            "Vase Book Lamp",
+            "said: nothing; focus: Move Lamp, 3 of 3",
+            "Vase Book Lamp",
+        ],
+        "{page}\n{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+}
+
 /// A browser writes a slider's value its own way, `3` where the page has
 /// `3.0`: that is not a change someone made (issue #451).
 #[test]
@@ -2406,6 +2488,131 @@ app.serve(port = 0)!
     assert!(body.contains("<p>Bonjour</p>"), "{body}");
     let (_, body) = get_html_with(port, "/", "");
     assert!(body.contains("<p>Hello</p>"), "{body}");
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// `Server(personal_pages = true)`: a page's first HTML holds what is the
+/// signed-in person's (issue #481), and nothing of it stays for the next
+/// one, in a cache or on the way to another server.
+#[test]
+fn personal_pages_are_rendered_for_the_person_who_asks() {
+    if !tools() {
+        return;
+    }
+    let work = work("personal-pages");
+    std::fs::create_dir_all(work.join("web")).unwrap();
+    // Another server, which writes down what it was asked.
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let other_port = other.local_addr().unwrap().port();
+    let (heard, hears) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for stream in other.incoming().flatten() {
+            let mut head = String::new();
+            for line in BufReader::new(&stream).lines().map_while(Result::ok) {
+                if line.is_empty() {
+                    break;
+                }
+                head += &line.to_lowercase();
+                head.push('\n');
+            }
+            let answer = "HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\naway";
+            let _ = (&stream).write_all(answer.as_bytes());
+            let _ = heard.send(head);
+        }
+    });
+    std::fs::write(
+        work.join("web/app.dst"),
+        r#"from browser import Page, Html, Step, Fetched, p, div, fetch
+
+enum Msg {
+    Lists { reply: Fetched }
+    Away { reply: Fetched }
+}
+
+class Shown {
+    lists: String = "..."
+    away: String = "..."
+}
+
+fun view(shown: Shown) -> Html<Msg> {
+    div {
+        p { shown.lists }
+        p { shown.away }
+    }
+}
+
+fun update(shown: Shown, message: Msg) -> Step<Shown, Msg> {
+    match message {
+        Msg.Lists { reply } => Step(shown.with(lists = reply.body))
+        Msg.Away { reply } => Step(shown.with(away = reply.body))
+    }
+}
+
+Page(
+    Shown(),
+    view,
+    update,
+    run = [fetch("/api/lists", Msg.Lists), fetch("/api/away", Msg.Away)],
+).start()
+"#,
+    )
+    .unwrap();
+    let program = r#"from server import Server, Cookie
+from http import Response
+
+app = Server(frontend = "web/app.dst", personal_pages = true)
+
+@app.get("/api/lists")
+fun lists(session: Cookie<String?>) -> String {
+    "lists of {session ?? "nobody"}"
+}
+
+@app.get("/api/away")
+fun away() -> Response {
+    Response.of(302, "Found", Map("location" -> "http://127.0.0.1:OTHER/"), "")
+}
+
+app.serve(port = 0)!
+"#
+    .replace("OTHER", &other_port.to_string());
+    std::fs::write(work.join("site.dst"), &program).unwrap();
+    // The same server without the setting renders for nobody.
+    std::fs::write(
+        work.join("plain.dst"),
+        program.replace(", personal_pages = true", ""),
+    )
+    .unwrap();
+    for file in ["site.dst", "plain.dst"] {
+        let built = dst(&work, &["build", file]);
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+    }
+    let (mut child, port) = start_server(&work, "site");
+    for (cookie, who) in [
+        ("cookie: theme=dark; session=ann\r\n", "ann"),
+        ("cookie: session=bob\r\n", "bob"),
+        ("", "nobody"),
+    ] {
+        let (head, body) = get_html_with(port, "/", cookie);
+        assert!(body.contains(&format!("<p>lists of {who}</p>")), "{body}");
+        assert!(body.contains("<p>away</p>"), "{body}");
+        for other in ["ann", "bob", "nobody"] {
+            assert!(other == who || !body.contains(other), "{body}");
+        }
+        assert!(head.contains("cache-control: private, no-store"), "{head}");
+        let asked = hears.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(!asked.contains("cookie"), "{asked}");
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    let (mut child, port) = start_server(&work, "plain");
+    let (head, body) = get_html_with(port, "/", "cookie: session=ann\r\n");
+    assert!(body.contains("<p>lists of nobody</p>"), "{body}");
+    assert!(head.contains("cache-control: no-cache"), "{head}");
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -5442,6 +5649,84 @@ App(none_yet, draw, update, width = 20, height = 20, on_gamepad = Msg.Pad).start
     );
 }
 
+/// `[web] share_target`: the manifest tells the browser where the page takes
+/// what other apps share.
+#[test]
+fn an_installed_page_takes_what_is_shared() {
+    if !tools() {
+        return;
+    }
+    let work = work("share-target");
+    let page = "\
+from ui import App, Ui, Step, text
+
+enum Msg {
+    Never
+}
+
+fun view(state: Int) -> Ui<Msg> {
+    text(\"{state}\")
+}
+
+fun update(state: Int, message: Msg) -> Step<Int, Msg> {
+    Step(state)
+}
+
+app = App(1, view, update)
+
+@app.route(\"/lists/{list}/new\")
+fun new_gift(state: Int, list: Int, url: String?) -> Ui<Msg> {
+    text(\"{list} {url ?? \"\"}\")
+}
+
+app.start()
+";
+    std::fs::write(work.join("page.dst"), page).unwrap();
+    let build = |settings: &str| {
+        std::fs::write(
+            work.join("destrier.toml"),
+            format!("[package]\nname = \"gifts\"\n\n[web]\n{settings}\n"),
+        )
+        .unwrap();
+        let built = dst(
+            &work,
+            &["build", "--target", "web", "page.dst", "-o", "site"],
+        );
+        (
+            built.status.success(),
+            String::from_utf8_lossy(&built.stderr).into_owned(),
+        )
+    };
+    let (_, errors) = build("offline = true\nshare_target = \"/new\"");
+    assert!(
+        errors.contains(
+            "`share_target` in `[web]` is `/new`, which is no route of the page: \
+             it has `/lists/{list}/new`"
+        ),
+        "{errors}"
+    );
+    let (_, errors) = build("offline = true\nshare_target = \"new\"");
+    assert!(
+        errors.contains("`share_target` in `[web]` is the path of a route, such as \"/new\""),
+        "{errors}"
+    );
+    let (_, errors) = build("share_target = \"/lists/1/new\"");
+    assert!(errors.contains("needs `offline = true`"), "{errors}");
+    let (done, errors) = build("offline = true\nshare_target = \"/lists/1/new\"");
+    assert!(done, "{errors}");
+    let manifest = std::fs::read_to_string(work.join("site/manifest.webmanifest")).unwrap();
+    let manifest: serde_json::Value = serde_json::from_str(&manifest).unwrap();
+    assert_eq!(
+        manifest["share_target"],
+        serde_json::json!({
+            "action": "./lists/1/new",
+            "method": "GET",
+            "params": {"title": "title", "text": "text", "url": "url"},
+        })
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 /// `[web] offline = true`: the page's worker keeps its files and answers
 /// without a network; it shows the notifications of the server's `push`
 /// module in every page.
@@ -5549,7 +5834,7 @@ App(1, view, update).start()
     assert!(!work.join("site/manifest.webmanifest").exists());
     let refused = worker("[web]\nofline = true\n");
     assert!(
-        refused.contains("`[web]` has no `ofline`: it takes `offline`, `name`, `icon` and `color`"),
+        refused.contains("`[web]` has no `ofline`: it takes `offline`, `name`, `icon`, `color` and `share_target`"),
         "{refused}"
     );
     let _ = std::fs::remove_dir_all(&work);

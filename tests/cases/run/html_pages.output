@@ -1,0 +1,66 @@
+Théière & tasses – Chez Léa
+Une théière "ancienne"
+Porcelaine, d'occasion
+https://img.example/a.jpg?w=1&copy=2&h=3
+none
+["https://img.example/a.jpg?w=1&copy=2&h=3", "https://img.example/b.jpg"]
+{"name": "Théière <1950>", "price": "42.50"}
+Théière <1950>: 42.50
+Une théière En porcelaine, de 1950 Très belle Un Deux lien 3 < 4 & 5 > 4
+["En porcelaine, de 1950", "Très belle"] ["Un", "Deux lien"]
+
+    ''
+plain
+    ('plain')
+a<b
+    ('a' b())
+<
+    ('<')
+</
+    ''
+</p>
+    ''
+<p
+    (p())
+<p class="never closed
+    (p())
+<!-- never closed <p>
+    ''
+<!doctype
+    ''
+<b><i>x</b>y</i>z
+    (b(i('x')) 'y' 'z')
+<table><tr><td>1<td>2<tr><td>3</table>4
+    (table(tr(td('1') td('2')) tr(td('3'))) '4')
+<table><tr><td></table></td></table>x
+    (table(tr(td())) 'x')
+<dl><dt>a<dd>b<dt>c</dl>
+    (dl(dt('a') dd('b') dt('c')))
+<select><option>a<option selected>b</select>
+    (select(option('a') option('b')))
+<div/>in</div>out
+    (div('in') 'out')
+<svg><path d='x'/><title>t</title></svg>
+    (svg(path() title('t')))
+<textarea><b>&lt;</textarea>
+    (textarea('<b><'))
+<script>never closed <p>
+    (script('never closed <p>'))
+<title>a</titles>b</title>
+    (title('a</titles>b'))
+<a b=1 B=2 / c = '3' d>x</a>
+    (a('x'))
+< p>&;&#;&#x;&#0;&#xD800;&#99999999999;&#150;&bogus;&amp&notit;&NotEqualTilde;
+    ('< p>&;&#;&#x;���–&bogus;&¬it;≂̸')
+["b" -> "1", "c" -> "3", "d" -> ""]
+5000 bottom after
+3
+<b> café €5 😀 R&D &amp;
+<p>递
+€ é
+😀é
+é
+A�Bé
+<meta charset=windows-1252>Ã©
+déjà
+[]

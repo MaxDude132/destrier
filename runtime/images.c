@@ -1,12 +1,13 @@
-// The `images` module: PNG and JPEG images read, resized and written again,
-// for thumbnails of uploads. Included at the end of runtime.c when the
+// The `images` module: PNG, JPEG, WebP and GIF images read, resized and
+// written again (a GIF as another kind), for thumbnails of uploads. Included at the end of runtime.c when the
 // program calls `image_run`.
 //
 // stb_image decodes (graphics.c already has it when the program draws too),
-// stb_image_write encodes. Resizing is separable: an area average when an
+// stb_image_write encodes; libwebp (runtime/webp, in the bundled libraries)
+// does both for WebP. Resizing is separable: an area average when an
 // axis gets smaller (each new pixel is the mean of what it covers), linear
 // interpolation when it gets larger, on premultiplied alpha so transparent
-// edges don't darken. A JPEG's EXIF orientation is applied first, so a
+// edges don't darken. The EXIF orientation of a JPEG or a WebP is applied first, so a
 // phone's photo comes out upright.
 
 #ifndef DESTRIER_GRAPHICS
@@ -14,6 +15,7 @@
 #define STB_IMAGE_STATIC
 #define STBI_ONLY_PNG
 #define STBI_ONLY_JPEG
+#define STBI_ONLY_GIF
 #define STBI_NO_STDIO
 #define STBI_NO_THREAD_LOCALS
 #define STBI_NO_SIMD
@@ -81,6 +83,108 @@ static const char *image_kind_of(const unsigned char *bytes, size_t length) {
     return "";
 }
 
+// What is used of libwebp, as its webp/decode.h and webp/encode.h have it.
+int WebPGetInfo(const uint8_t *data, size_t size, int *width, int *height);
+uint8_t *WebPDecodeRGBAInto(const uint8_t *data, size_t size, uint8_t *out, size_t out_size,
+                            int stride);
+size_t WebPEncodeRGBA(const uint8_t *rgba, int width, int height, int stride, float quality,
+                      uint8_t **out);
+void WebPFree(void *pointer);
+
+static uint32_t image_little(const unsigned char *bytes, int count) {
+    uint32_t value = 0;
+    for (int index = 0; index < count; index++) {
+        value |= (uint32_t)bytes[index] << (8 * index);
+    }
+    return value;
+}
+
+// The first part named `name` of a WebP file (its content, and how long it is
+// in `size`); NULL without one.
+static const unsigned char *image_webp_part(const unsigned char *bytes, size_t length,
+                                            const char *name, size_t *size) {
+    size_t at = 12;
+    while (at + 8 <= length) {
+        size_t long_as = image_little(bytes + at + 4, 4);
+        if (long_as > length - at - 8) {
+            return NULL;
+        }
+        if (memcmp(bytes + at, name, 4) == 0) {
+            *size = long_as;
+            return bytes + at + 8;
+        }
+        at += 8 + long_as + (long_as & 1);
+    }
+    return NULL;
+}
+
+// A WebP image's pixels (RGBA, to be freed), `width` x `height` as its header
+// says. Of an animation, its first picture, where it goes on the canvas.
+static unsigned char *image_webp_pixels(const unsigned char *bytes, size_t length, int width,
+                                        int height) {
+    size_t stride = (size_t)width * 4;
+    unsigned char *pixels = calloc((size_t)height, stride);
+    if (pixels == NULL) {
+        return NULL;
+    }
+    size_t size = 0;
+    const unsigned char *frame = image_webp_part(bytes, length, "ANMF", &size);
+    unsigned char *at = pixels;
+    if (frame != NULL) {
+        int found_width = 0;
+        int found_height = 0;
+        if (size < 16 || !WebPGetInfo(frame + 16, size - 16, &found_width, &found_height)) {
+            free(pixels);
+            return NULL;
+        }
+        size_t x = (size_t)image_little(frame, 3) * 2;
+        size_t y = (size_t)image_little(frame + 3, 3) * 2;
+        if (x + (size_t)found_width > (size_t)width || y + (size_t)found_height > (size_t)height) {
+            free(pixels);
+            return NULL;
+        }
+        at += y * stride + x * 4;
+        bytes = frame + 16;
+        length = size - 16;
+    }
+    if (WebPDecodeRGBAInto(bytes, length, at, (size_t)height * stride - (size_t)(at - pixels),
+                           (int)stride) == NULL) {
+        free(pixels);
+        return NULL;
+    }
+    return pixels;
+}
+
+// The orientation (1 to 8) that EXIF data (a TIFF file's start) of `room`
+// bytes gives; 1 when it gives none.
+static int image_exif_orientation(const unsigned char *tiff, size_t room) {
+    if (room < 8) {
+        return 1;
+    }
+    bool little = tiff[0] == 'I';
+#define IMAGE_U16(p) (little ? (unsigned)((p)[0] | ((p)[1] << 8)) : (unsigned)(((p)[0] << 8) | (p)[1]))
+#define IMAGE_U32(p) (little ? ((size_t)(p)[0] | ((size_t)(p)[1] << 8) | ((size_t)(p)[2] << 16) | ((size_t)(p)[3] << 24)) \
+                             : (((size_t)(p)[0] << 24) | ((size_t)(p)[1] << 16) | ((size_t)(p)[2] << 8) | (size_t)(p)[3]))
+    size_t first = IMAGE_U32(tiff + 4);
+    if (first + 2 > room) {
+        return 1;
+    }
+    unsigned count = IMAGE_U16(tiff + first);
+    for (unsigned entry = 0; entry < count; entry++) {
+        size_t place = first + 2 + (size_t)entry * 12;
+        if (place + 12 > room) {
+            break;
+        }
+        if (IMAGE_U16(tiff + place) == 0x0112) {
+            unsigned value = IMAGE_U16(tiff + place + 8);
+            return value >= 1 && value <= 8 ? (int)value : 1;
+        }
+    }
+#undef IMAGE_U16
+#undef IMAGE_U32
+    return 1;
+}
+
 // A JPEG's EXIF orientation (1 to 8; 1 when it has none).
 static int image_orientation(const unsigned char *bytes, size_t length) {
     size_t at = 2;
@@ -92,34 +196,25 @@ static int image_orientation(const unsigned char *bytes, size_t length) {
         }
         if (marker == 0xE1 && at + 2 + size <= length && size >= 16 &&
             memcmp(bytes + at + 4, "Exif\0\0", 6) == 0) {
-            const unsigned char *tiff = bytes + at + 10;
-            size_t room = size - 8;
-            bool little = tiff[0] == 'I';
-#define IMAGE_U16(p) (little ? (unsigned)((p)[0] | ((p)[1] << 8)) : (unsigned)(((p)[0] << 8) | (p)[1]))
-#define IMAGE_U32(p) (little ? ((size_t)(p)[0] | ((size_t)(p)[1] << 8) | ((size_t)(p)[2] << 16) | ((size_t)(p)[3] << 24)) \
-                             : (((size_t)(p)[0] << 24) | ((size_t)(p)[1] << 16) | ((size_t)(p)[2] << 8) | (size_t)(p)[3]))
-            size_t first = IMAGE_U32(tiff + 4);
-            if (first + 2 > room) {
-                return 1;
-            }
-            unsigned count = IMAGE_U16(tiff + first);
-            for (unsigned entry = 0; entry < count; entry++) {
-                size_t place = first + 2 + (size_t)entry * 12;
-                if (place + 12 > room) {
-                    break;
-                }
-                if (IMAGE_U16(tiff + place) == 0x0112) {
-                    unsigned value = IMAGE_U16(tiff + place + 8);
-                    return value >= 1 && value <= 8 ? (int)value : 1;
-                }
-            }
-#undef IMAGE_U16
-#undef IMAGE_U32
-            return 1;
+            return image_exif_orientation(bytes + at + 10, size - 8);
         }
         at += 2 + size;
     }
     return 1;
+}
+
+// A WebP's EXIF orientation. (Some programs write the EXIF part as a JPEG has
+// it, with "Exif" in front.)
+static int image_webp_orientation(const unsigned char *bytes, size_t length) {
+    size_t size = 0;
+    const unsigned char *exif = image_webp_part(bytes, length, "EXIF", &size);
+    if (exif == NULL) {
+        return 1;
+    }
+    if (size > 6 && memcmp(exif, "Exif\0\0", 6) == 0) {
+        return image_exif_orientation(exif + 6, size - 6);
+    }
+    return image_exif_orientation(exif, size);
 }
 
 // `pixels` (RGBA, `*width` x `*height`) turned upright for EXIF
@@ -287,23 +382,29 @@ String *destrier_image_run(String *request, String *data) {
     size_t length = (size_t)data->length;
     const char *kind = image_kind_of(bytes, length);
     if (kind[0] == '\0') {
-        return image_failure("not a PNG or JPEG image");
+        return image_failure("not a PNG, JPEG, WebP or GIF image");
     }
-    if (strcmp(kind, "png") != 0 && strcmp(kind, "jpeg") != 0) {
+    bool webp = strcmp(kind, "webp") == 0;
+    if (strcmp(kind, "avif") == 0) {
         char message[96];
-        snprintf(message, sizeof message, "%s images cannot be read here: only PNG and JPEG", kind);
+        snprintf(message, sizeof message,
+                 "%s images cannot be read here: only PNG, JPEG, WebP and GIF", kind);
         return image_failure(message);
     }
     int width = 0;
     int height = 0;
     int channels = 0;
-    if (length > INT_MAX || !stbi_info_from_memory(bytes, (int)length, &width, &height, &channels)) {
+    if (length > INT_MAX ||
+        !(webp ? WebPGetInfo(bytes, length, &width, &height)
+               : stbi_info_from_memory(bytes, (int)length, &width, &height, &channels))) {
         return image_failure("the image's data is damaged");
     }
     if (width <= 0 || height <= 0 || (long long)width * (long long)height > IMAGES_MAX_PIXELS) {
         return image_failure("the image is too large to read (more than 8192 x 8192 pixels)");
     }
-    int orientation = strcmp(kind, "jpeg") == 0 ? image_orientation(bytes, length) : 1;
+    int orientation = webp                         ? image_webp_orientation(bytes, length)
+                      : strcmp(kind, "jpeg") == 0 ? image_orientation(bytes, length)
+                                                  : 1;
     if (strncmp(request->bytes, "info", 4) == 0) {
         char text[64];
         bool swap = orientation >= 5;
@@ -330,14 +431,19 @@ String *destrier_image_run(String *request, String *data) {
     if (quality < 1 || quality > 100) {
         return image_failure("the quality must be from 1 to 100");
     }
-    const char *out_kind = wanted_kind[0] != '\0' ? wanted_kind : kind;
+    // A GIF is not written: its picture becomes a PNG.
+    const char *own_kind = strcmp(kind, "gif") == 0 ? "png" : kind;
+    const char *out_kind = wanted_kind[0] != '\0' ? wanted_kind : own_kind;
     if (strcmp(out_kind, "jpg") == 0) {
         out_kind = "jpeg";
     }
-    if (strcmp(out_kind, "png") != 0 && strcmp(out_kind, "jpeg") != 0) {
-        return image_failure("images are written as \"png\" or \"jpeg\"");
+    if (strcmp(out_kind, "png") != 0 && strcmp(out_kind, "jpeg") != 0 &&
+        strcmp(out_kind, "webp") != 0) {
+        return image_failure("images are written as \"png\", \"jpeg\" or \"webp\"");
     }
-    unsigned char *pixels = stbi_load_from_memory(bytes, (int)length, &width, &height, &channels, 4);
+    unsigned char *pixels =
+        webp ? image_webp_pixels(bytes, length, width, height)
+             : stbi_load_from_memory(bytes, (int)length, &width, &height, &channels, 4);
     if (pixels == NULL) {
         return image_failure("the image's data is damaged");
     }
@@ -390,6 +496,21 @@ String *destrier_image_run(String *request, String *data) {
     int written;
     if (strcmp(out_kind, "png") == 0) {
         written = stbi_write_png_to_func(image_out_write, &out, to_w, to_h, 4, resized, to_w * 4);
+    } else if (strcmp(out_kind, "webp") == 0) {
+        if (to_w > 16383 || to_h > 16383) {
+            free(resized);
+            return image_failure("a WebP image is at most 16383 pixels wide and high");
+        }
+        uint8_t *encoded = NULL;
+        size_t size = WebPEncodeRGBA(resized, to_w, to_h, to_w * 4, (float)quality, &encoded);
+        free(resized);
+        if (size == 0) {
+            WebPFree(encoded);
+            return image_failure("the image could not be written");
+        }
+        String *answer = image_answer("o", encoded, size);
+        WebPFree(encoded);
+        return answer;
     } else {
         // JPEG has no transparency: transparent parts become white.
         for (size_t i = 0; i < (size_t)to_w * (size_t)to_h; i++) {

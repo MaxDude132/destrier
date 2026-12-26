@@ -1,0 +1,405 @@
+// What accounts need besides `sessions` and hashed passwords: links sent by
+// mail that work once (to choose a new password, to confirm an address),
+// checks of a new password, and the second step of a sign-in (codes of an
+// authenticator app, recovery codes).
+//
+//     from authentication import OneUse
+//
+//     fun password_of(id: Int) -> String? { ... }   // its hash
+//
+//     resets = OneUse("password reset", secret, password_of)
+//     token = resets.token(user.id)          // for the link in the mail
+//     id = resets.check(token)!.account      // on the page it opens
+//
+// Nothing here keeps anything: the users, their mails and their pages are the
+// app's.
+
+from hashing import sha256, hmac_sha1
+from json import parse, to_json
+from security import seal, unseal, same_text, random_token
+from time import Duration, Instant, now
+
+// ----- Tokens that work once --------------------------------------------------------
+
+// Why a token was refused, to show to who opened the link.
+enum LinkError {
+    // Not one of these tokens: cut short, changed, made for something else.
+    Wrong
+    // It was good, until its time was over.
+    Expired
+    // It was used, or what it was for has changed since.
+    Used
+
+    fun status() -> Int {
+        match self {
+            _ => 400
+        }
+    }
+
+    fun to_string() -> String {
+        match self {
+            LinkError.Wrong => "this link is not valid"
+            LinkError.Expired => "this link has expired"
+            LinkError.Used => "this link was already used"
+        }
+    }
+}
+
+// Tokens for one purpose, for links sent by mail. Each works once, until it
+// expires, and nothing about it is stored: it is tied to something of the
+// account that changes when it is used, which `current` gives (the password's
+// hash to reset a password, the address to change one), none for an account
+// that is no more. So a token stops working as soon as that changes, for
+// whatever reason, and with it all others made before.
+//
+// `secret` has at least 32 characters. A token of one `purpose` is refused by
+// others, so an app can use one secret for all.
+class OneUse {
+    purpose: String
+    secret: String
+    current: (Int) -> String?
+    expires_in: Duration = Duration.of_hours(1)
+
+    // A token for `account`, its id, with a `value` it is about (a new address) that
+    // `check` gives back. Letters, digits, `-` and `_`, so it can be put in a
+    // link as it is.
+    fun token(account: Int, value: String = "") -> String {
+        until = now().unix_seconds() + self.expires_in.nanoseconds / 1000000000
+        held = Held(self.purpose, account, value, stamp(self.current(account) ?? ""), until)
+        seal(to_json(held), self.secret)
+    }
+
+    // What `token` was made for, when it still works.
+    fun check(token: String) -> Granted ! LinkError {
+        text = match unseal(token, self.secret) {
+            Failure(_) => fail LinkError.Wrong
+            text => text
+        }
+        held = match parse<Held>(text) {
+            Failure(_) => fail LinkError.Wrong
+            held => held
+        }
+        if held.purpose != self.purpose {
+            fail LinkError.Wrong
+        }
+        if held.until <= now().unix_seconds() {
+            fail LinkError.Expired
+        }
+        found = self.current(held.account) ?? fail LinkError.Used
+        if !same_text(stamp(found), held.stamp) {
+            fail LinkError.Used
+        }
+        Granted(held.account, held.value)
+    }
+}
+
+// What a token of `OneUse` gives leave for.
+class Granted {
+    account: Int
+    value: String
+}
+
+private class Held {
+    purpose: String
+    account: Int
+    value: String
+    stamp: String
+    until: Int
+}
+
+private fun stamp(current: String) -> String {
+    sha256(current).slice(0, 32)
+}
+
+// ----- Addresses --------------------------------------------------------------------
+
+// An email address as an account should keep it: without the spaces around it
+// and in lowercase, so that `Ann@Example.com` and `ann@example.com` are one in
+// a `unique` column. None for a text that cannot be an address.
+fun email_address(text: String) -> String? {
+    address = text.trim().lowercase()
+    parts = address.split("@")
+    name = parts.get(0) ?? ""
+    host = parts.get(1) ?? ""
+    fun odd(character: String) -> Bool {
+        character <= " " || character == "\"" || "<>()[],;:\\".contains(character)
+    }
+    sound = parts.length() == 2 &&
+        !name.is_empty() &&
+        host.contains(".") &&
+        !host.split(".").contains("") &&
+        address.length() <= 254 &&
+        !address.characters().any(odd)
+    if sound { address } else { none }
+}
+
+// ----- New passwords ----------------------------------------------------------------
+
+// What is wrong with a password someone chose.
+enum PasswordProblem {
+    TooShort { least: Int }
+    TooLong { most: Int }
+    // Among the first ones tried by who guesses passwords.
+    Common
+    // Little more than the person's name or address.
+    Personal
+
+    fun to_string() -> String {
+        match self {
+            PasswordProblem.TooShort { least } => "a password needs at least {least} characters"
+            PasswordProblem.TooLong { most } => "a password has at most {most} characters"
+            PasswordProblem.Common => "this password is too common"
+            PasswordProblem.Personal => "this password is too close to your name or address"
+        }
+    }
+}
+
+// What is wrong with `password`, none when it can be taken. `about` is what
+// others know of the person (their name, their address). There are no rules on
+// digits and symbols: they make passwords harder to remember, not to guess.
+fun password_problem(
+    password: String,
+    about: List<String> = [],
+    least: Int = 8,
+    most: Int = 256,
+) -> PasswordProblem? {
+    if password.length() < least {
+        return PasswordProblem.TooShort(least)
+    }
+    if password.length() > most {
+        return PasswordProblem.TooLong(most)
+    }
+    lower = password.lowercase()
+    word = without_end(lower)
+    if is_common(lower) || lower.length() - word.length() <= 5 && is_common(word) {
+        return PasswordProblem.Common
+    }
+    fun near(known: String) -> Bool {
+        // Of an address, its name counts and its host too.
+        fun holds(part: String) -> Bool {
+            part.length() >= 4 && lower.contains(part) && lower.length() - part.length() < 6
+        }
+        whole = known.trim().lowercase()
+        holds(whole) || whole.replace("@", " ").split(" ").any(holds)
+    }
+    if about.any(near) { PasswordProblem.Personal } else { none }
+}
+
+// `text` without the digits and symbols at its end ("sunshine2024!").
+private fun without_end(text: String) -> String {
+    if text.is_empty() {
+        return text
+    }
+    last = text.slice(text.length() - 1, text.length())
+    if last >= "a" && last <= "z" || last > "~" {
+        text
+    } else {
+        without_end(text.slice(0, text.length() - 1))
+    }
+}
+
+private fun is_common(password: String) -> Bool {
+    !password.is_empty() && !password.contains(" ") && (" " + common()).contains(" {password} ")
+}
+
+// ----- Codes of an authenticator app ------------------------------------------------
+
+// The key an authenticator app and the server share, kept with the user (it
+// cannot be hashed: `security.seal` it if the database may be read by others).
+// `Authenticator.of(text)` reads one another program stored, in Base32.
+class Authenticator {
+    key: Bytes
+
+    // The key in Base32, for typing it into the app by hand and for storing.
+    fun to_string() -> String {
+        self.key.to_base32().replace("=", "")
+    }
+
+    // The `otpauth://` address that hands the key to the app: as a link on a
+    // phone, or in a QR code. `issuer` is the site, `account` the person's
+    // address there.
+    fun address(issuer: String, account: String) -> String {
+        site = url_escape(issuer)
+        "otpauth://totp/{site}:{url_escape(account)}?secret={self}&issuer={site}&algorithm=SHA1&digits=6&period=30"
+    }
+
+    // The code the app shows at `at`.
+    fun code(at: Instant = now()) -> String {
+        self.code_of(at.unix_seconds() / 30)
+    }
+
+    // Checks a code someone typed. Gives a number to store with the user as
+    // `last`, and none when the code is wrong. A code that was used, or an
+    // older one, is refused: its number is not above `last` (0 at first). A
+    // clock may be off by a step of 30 seconds either way.
+    fun check(code: String, last: Int, at: Instant = now()) -> Int? {
+        typed = code.replace(" ", "").replace("-", "")
+        step = at.unix_seconds() / 30
+        fun fits(one: Int) -> Bool {
+            one > last && same_text(self.code_of(one), typed)
+        }
+        [step, step - 1, step + 1].filter(fits).get(0)
+    }
+
+    private fun code_of(step: Int) -> String {
+        counter = Bytes.from_int(step, 8) ?? "".to_bytes()
+        digest = Bytes.from_hex(hmac_sha1(counter, self.key)) ?? "".to_bytes()
+        // RFC 4226: four bytes, from the place the last digit gives.
+        start = (digest.get(19) ?? 0) % 16
+        number = digest.slice(start, start + 4).to_int() % 2147483648 % 1000000
+        "{1000000 + number}".slice(1, 7)
+    }
+}
+
+// A new key for an authenticator app: 20 random bytes.
+fun new_authenticator() -> Authenticator {
+    Authenticator(random_bytes(20))
+}
+
+// The authenticator whose key is `text`, in Base32 as `to_string` gives it and
+// as other programs store it; none when it is not Base32.
+fun authenticator(text: String) -> Authenticator? {
+    key = Bytes.from_base32(text) ?? return none
+    if key.length() == 0 { none } else { Authenticator(key) }
+}
+
+// ----- Recovery codes ---------------------------------------------------------------
+
+// New recovery codes, for signing in without the authenticator app, to show
+// once: "k7fw-2mq9-xd4h-pt3r". Store `code_hash` of each.
+fun recovery_codes(count: Int = 10) -> List<String> {
+    fun code(_: Int) -> String {
+        // Without 0, 1, l and o, which are taken for one another.
+        letters = "abcdefghijkmnpqrstuvwxyz23456789"
+        fun letter(byte: Int) -> String {
+            letters.slice(byte % 32, byte % 32 + 1)
+        }
+        text = random_bytes(16).to_list().map(letter).join("")
+        fun part(index: Int) -> String {
+            text.slice(index * 4, index * 4 + 4)
+        }
+        (0..4).map(part).to_list().join("-")
+    }
+    (0..count).map(code).to_list()
+}
+
+// What to store of a recovery code. (Not `hash_password`, made slow for what
+// people choose: nobody guesses 80 random bits.)
+fun code_hash(code: String) -> String {
+    sha256(code.lowercase().replace("-", "").replace(" ", ""))
+}
+
+// Uses up `code`, given the hashes stored: gives those left, to store in
+// their place, and none when it is not one of them.
+fun use_recovery_code(code: String, hashes: List<String>) -> List<String>? {
+    given = code_hash(code)
+    fun other(hash: String) -> Bool {
+        !same_text(hash, given)
+    }
+    left = hashes.filter(other)
+    if left.length() == hashes.length() { none } else { left }
+}
+
+private fun random_bytes(count: Int) -> Bytes {
+    Bytes.from_base64(random_token(count)) ?? panic("authentication: no random bytes")
+}
+
+// The most common passwords of eight characters and more, from the lists of
+// leaked ones in SecLists (MIT license), without the crude ones.
+private fun common() -> String {
+    "password passw0rd 12345678 baseball football jennifer superman trustno1 michelle sunshine " +
+        "123456789 starwars computer corvette princess iloveyou maverick samantha steelers whatever " +
+        "internet mercedes bigdaddy midnight 11111111 marlboro victoria startrek liverpoo danielle " +
+        "redskins mountain 88888888 nicholas metallic qwertyui dolphins cocacola rush2112 jonathan " +
+        "scorpion asdfasdf godzilla williams lifehack platinum garfield 69696969 jordan23 airborne " +
+        "elephant explorer christin december benjamin brooklyn redwings michigan 87654321 guinness " +
+        "einstein alexande lasvegas slipknot kimberly 1q2w3e4r carolina colorado creative darkness " +
+        "asdfghjk poohbear nintendo november password1 lacrosse paradise maryjane spitfire anderson " +
+        "cherokee drowssap marshall 1qaz2wsx caroline franklin snickers courtney westside patricia " +
+        "semperfi freeuser champion softball security wildcats veronica abcd1234 wolverin remember " +
+        "pearljam peekaboo budlight electric stargate brittany swimming scotland swordfis blink182 " +
+        "passport aaaaaaaa rolltide bulldogs liverpool chevelle mitchell spiderma patriots cardinal " +
+        "kawasaki ncc1701d airplane scarface elizabet wolfpack lawrence american stingray simpsons " +
+        "srinivas panthers loverboy tarheels wolfgang testtest michael1 pakistan infinity letmein1 " +
+        "hercules billybob pavilion changeme darkside zeppelin darkstar charlie1 wrangler qwerty12 " +
+        "bobafett business sterling babydoll cheyenne longhorn presario mustang1 21122112 q1w2e3r4 " +
+        "12341234 devildog bluebird metallica access14 enterpri blizzard asdf1234 harrison thailand " +
+        "1234567890 cadillac hellfire lonewolf 12121212 fireball precious engineer basketba " +
+        "valentin morpheus goldberg wrinkle1 consumer serenity 99999999 chocolat christia birthday " +
+        "1234qwer 98765432 77777777 highland seminole airforce hamilton buckeyes abcdefgh goldfish " +
+        "deftones icecream pleasure juventus ncc1701e 51505150 cavalier aardvark babylon5 savannah " +
+        "yankees1 fredfred concrete shamrock atlantis predator marathon montreal kathleen jessica1 " +
+        "diamonds stallion letmein2 sundance renegade hollywoo hello123 sweetpea campbell christop " +
+        "rockstar geronimo chandler lovelove greenday 987654321 trombone 55555555 mongoose tottenha " +
+        "clifford infantry skywalke raistlin vanhalen sherlock dietcoke ultimate superfly freedom1 " +
+        "drpepper musicman warcraft microsoft morrison isabelle thuglife stonecol logitech florence " +
+        "1passwor bluemoon 22222222 stardust margaret 66666666 66668888 charlott waterloo 11223344 " +
+        "standard alexandr hannibal frontier welcome1 japanese kristina showtime squirrel mustangs " +
+        "septembe leonardo vacation passwor1 columbia napoleon motorola william1 matthew1 robinson " +
+        "penguins 8j4ye3uz californ qwertyuiop portland asdfghjkl overlord stranger socrates " +
+        "spiderman 13131313 national intrepid megadeth chargers discover isabella grateful mushroom " +
+        "cristina hongkong basketball kingkong penelope thompson anything playtime lightnin " +
+        "slapshot titleist werewolf fernando blackcat tacobell kittycat thunder1 thankyou scoobydo " +
+        "coltrane lonestar heather1 beefcake zzzzzzzz personal anthony1 lowrider punkrock dodgeram " +
+        "dingdong qqqqqqqq johnjohn crusader syracuse meridian turkey50 keyboard blackman richmond " +
+        "sandiego cooldude mariners caliente fletcher porsche9 kangaroo springer goodtime chelsea1 " +
+        "freckles nebraska webmaster blueeyes director monopoly blackjac southern peterpan a1b2c3d4 " +
+        "sentinel richard1 1234abcd guardian candyman mandingo munchkin billyboy rootbeer frederic " +
+        "giovanni scarlett achilles warriors plymouth sithlord backdoor chevrole lorraine cosworth " +
+        "eternity verbatim chocolate deadhead pineappl rosemary porkchop blackdog alexander " +
+        "valhalla santiago portugal 1qazxsw2 sebastia hurrican 1x2zkg8w atlantic hyperion 44444444 " +
+        "skittles hastings sailboat immortal maryland columbus swordfish ncc1701a spartans dilligaf " +
+        "pinkfloy catalina formula1 colombia lancelot angelica starship starbuck catherin kentucky " +
+        "33333333 12344321 sapphire raiders1 excalibu imperial phillips golfball front242 macdaddy " +
+        "qwer1234 cowboys1 dannyboy martinez aquarius pppppppp clarence beatrice phillies research " +
+        "gggggggg doughboy lollipop qazwsxed crazybab brothers rightnow greatone gateway1 wildfire " +
+        "jackson1 phoenix1 technics gesperrt brucelee woofwoof theodore richards punisher username " +
+        "elizabeth lifetime diamond1 abnormal davidson starfish michaela caligula railroad bradford " +
+        "military bearbear patrick1 christine labrador justdoit meatball saturday defender microsof " +
+        "mechanic robotech universe newpass6 hellyeah zaq12wsx spectrum jjjjjjjj oklahoma mmmmmmmm " +
+        "blueblue wolverine keystone bbbbbbbb handsome tttttttt ssssssss somethin melissa1 marcius2 " +
+        "godsmack rangers1 kingston yosemite tommyboy marianne happyday manchest unbelievable " +
+        "aberdeen nathalie supersta bcfields hardrock children commando sinclair jeanette meathead " +
+        "gandalf1 magnolia kenworth redalert webmaste gretchen celebrity ragnarok trinidad kingfish " +
+        "blackhaw thursday meatloaf streaming pertinant pool6123 animated gordon24 homepage " +
+        "whocares jamesbon amsterda february luckydog brandon1 experience software thirteen " +
+        "rasputin greenbay pa55word sneakers test1234 roadkill madeline christian brighton emmanuel " +
+        "bigmoney canadian crawford intruder andyod22 barcelon chainsaw chickens downtown magicman " +
+        "clevelan designer budweise experienced pitchers passwords jeremiah alliance halflife " +
+        "saratoga positive sunnyday starfire pictuers testing1 tiberius lisalisa golfgolf flounder " +
+        "majestic trailers mikemike whitesox angelina goodluck charlton treasure absolutely " +
+        "beerbeer testerer fordf150 pa55w0rd kamikaze japanees callaway panasoni 18436572 sullivan " +
+        "terrapin traveler moneyman shopping apollo13 goldwing doghouse truelove underdog wrestlin " +
+        "sherwood johannes balloons happy123 flamingo paintbal llllllll twilight christie bullseye " +
+        "peterson thanatos albatros getsdown nwo4life dddddddd enterprise misfit99 solution " +
+        "meredith barefoot scandinavian original shannon1 techniques chemical salvador manchester " +
+        "buckshot thegreat goldstar triangle kristine snowboar roadking rockford chicago1 ferrari1 " +
+        "godfathe gargoyle gangster newcastl mortgage snoopdog property broadway earthlink westwood " +
+        "blackbir pianoman tomorrow roadrunn attitude seahawks tunafish cinnamon northern 23232323 " +
+        "zerocool limewire francois chrisbln netscape hhhhhhhh tazmania pharmacy arsenal1 anaconda " +
+        "australi gotohell bulldog1 monalisa whiteout james007 southpar lionking megatron hawaiian " +
+        "gymnastic panther1 wp2003wp passwort friendly oooooooo bullfrog jasmine1 sergeant babyblue " +
+        "pass1234 poseidon confused hollywood juliette hayabusa hawkeyes geoffrey chuckles hounddog " +
+        "philippe thunderb marino13 handyman cerberus magician preacher chrysler contains hedgehog " +
+        "hoosiers dutchess wareagle sunflowe senators terminal laurence maradona america1 chicken1 " +
+        "r2d2c3po myxworld missouri wishbone infiniti wonderboy stanford titanium charlene fishing1 " +
+        "fullmoon absolute seinfeld pingpong matthews recovery babyface gladiato paranoid packers1 " +
+        "longjohn clarinet mortimer vladimir together avalanch 55bgates cccccccc paradigm operator " +
+        "valencia creature borussia browning heritage millions starcraf spaceman chester1 rrrrrrrr " +
+        "sandwich magazine yeahbaby 11235813 bangbang charles1 ffffffff doberman overkill claymore " +
+        "brewster electron eastside minimoni wildbill wildcard yyyyyyyy sweetnes skywalker alphabet " +
+        "babybaby graphics florida1 flexible ursitesux christma wwwwwwww just4fun rebecca1 adrienne " +
+        "19691969 silverad rhiannon 10101010 ashleigh qwerasdf presiden newyork1 brigitte buddyboy " +
+        "heineken millwall sinister smashing teddybea ticklish lipstick reynolds applepie digital1 " +
+        "dinosaur icehouse bluefish strength medicine hahahaha casanova fountain dolphin1 porsche1 " +
+        "vampires kkkkkkkk illinois 21212121 stonecold jiggaman federico scorpio1 rt6ytere madison1 " +
+        "coolness christina coldbeer brittney washingt stephanie shepherd tiffany1 mephisto " +
+        "dragonba nygiants password2 corleone kittykat vikings1 splinter pipeline meowmeow chestnut " +
+        "quant4307s eastwood moonligh illusion jayhawks stefanie jefferso michael2 fastball " +
+        "scrabble dirtbike customer nemrac58 bobdylan hopeless kcj9wx5n killbill volkswag windmill " +
+        "iloveyou1 starligh soulmate mcdonald rochelle oblivion valkyrie concorde costello delaware " +
+        "nocturne herewego earnhard eeeeeeee reddevil reckless radiohea coolcool classics choochoo " +
+        "wireless bigblock summer99 platypus telephon 12qwaszx fishhead paramedi lonesome katherin " +
+        "moonbeam monster1 monkeybo windsurf 31415926 sebastian smoothie snowflak playstat roadster " +
+        "hardware captain1 undertak uuuuuuuu criminal 1a2b3c4d thedoors annabell catwoman faithful "
+}

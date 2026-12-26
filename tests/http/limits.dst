@@ -1,0 +1,84 @@
+// What a request may do (issue #470): reach public addresses only, follow so
+// many redirects, take so large a body. The test gives the server's port,
+// and whether 93.184.215.14 stands for a public server.
+from http import Client, Request, send, stream
+
+fun show(name: String, request: Request) {
+    match send(request) {
+        Failure(error) => print("{name}: failed: {error.message}")
+        answer => {
+            written = answer.text()
+            print("{name}: {answer.status} {written ! written : "?"}")
+        }
+    }
+}
+
+port = read_line() ?? ""
+base = "http://127.0.0.1:{port}"
+
+// Addresses that are not public, however they are written.
+for host in [
+    "127.0.0.1",
+    "localhost",
+    "2130706433",
+    "127.1",
+    "10.0.0.1",
+    "172.16.0.1",
+    "192.168.1.1",
+    "169.254.169.254",
+    "100.64.0.1",
+    "0.0.0.0",
+    "[::1]",
+    "[::]",
+    "[::ffff:127.0.0.1]",
+    "[::ffff:93.184.215.14]",
+    "[fd00::1]",
+    "[fe80::1]",
+    "[64:ff9b::7f00:1]",
+    "[2002:7f00:1::]",
+] {
+    show(host, Request.get("http://{host}:{port}/hello").with(public_only = true))
+}
+match send(Request.get("file:///etc/passwd").with(public_only = true)) {
+    Failure(_) => print("a file: failed")
+    _ => print("a file: answered")
+}
+
+// A client's open connection to such a place is not used either.
+client = Client.open()
+request = Request.get("{base}/hello")
+match client.send(request) {
+    Failure(error) => print("client: failed: {error.message}")
+    _ => print("client: answered")
+}
+match client.send(request.with(public_only = true)) {
+    Failure(error) => print("client: failed: {error.message}")
+    _ => print("client: answered")
+}
+client.close()
+
+match stream(request.with(public_only = true)) {
+    Failure(error) => print("stream: failed: {error.message}")
+    _ => print("stream: answered")
+}
+
+public = Request.get("http://93.184.215.14:{port}/hello").with(public_only = true)
+if read_line() ?? "" == "public" {
+    show("public", public)
+    show("public, moved", public.with(url = "http://93.184.215.14:{port}/moved"))
+    show("moved inside", public.with(url = "http://93.184.215.14:{port}/inside/{port}"))
+}
+
+// Redirects.
+show("followed", Request.get("{base}/moved"))
+match send(Request.get("{base}/moved").with(redirects = 0)) {
+    Failure(error) => print("not followed: failed: {error.message}")
+    answer => print("not followed: {answer.status} {answer.header("location") ?? ""}")
+}
+show("moved for ever", Request.get("{base}/again").with(redirects = 2))
+
+// The body's size.
+show("small enough", Request.get("{base}/hello").with(body_limit = 21))
+show("too large", Request.get("{base}/hello").with(body_limit = 20))
+show("empty", Request.delete("{base}/hello").with(body_limit = 0))
+show("no limit", Request.get("{base}/hello"))

@@ -42,6 +42,9 @@ pub enum Source {
     /// `Form<T>`: the body, as an HTML form, read into this class. Its
     /// fields' kinds, for the reading: `name:number,tags:strings,...`.
     Form(String),
+    /// `Form<T> ! FormProblems`: the same, a form that does not fit being
+    /// the handler's to answer.
+    FormOutcome(String),
     /// `SignedIn<T>`: who the session says is signed in.
     SignedIn { optional: bool },
     /// `Bearer`: the token of an `authorization: Bearer ...` header.
@@ -86,6 +89,9 @@ pub struct Placed {
     pub dependency_errors: Vec<TypeExpression>,
     /// Shown in the API docs (`docs = false` leaves it out).
     pub docs: bool,
+    /// How often it may be asked (`limit = Limit(...)`), a value of any
+    /// expression.
+    pub limit: Option<Expression>,
 }
 
 /// The routes, middleware and sockets of one server.
@@ -241,6 +247,7 @@ pub fn generate(
     diagnostics.append(&mut rewriter.diagnostics);
     let mut job_calls = JobCalls {
         jobs: collected.jobs.iter().map(|job| job.name.clone()).collect(),
+        hidden: Vec::new(),
         diagnostics: Vec::new(),
     };
     for item in &mut program.items {
@@ -284,6 +291,38 @@ fn short_name(name: &str) -> &str {
 /// Whether a type is one of the server module's markers (`Header<T>`...),
 /// and which.
 /// `Header<String>?` is read as `Header<String?>`.
+/// The class a form is read into: the type of a `Form<T>` parameter, or
+/// what the type of a `Form<T> ! FormProblems` one succeeds with.
+pub fn form_class(type_expression: &TypeExpression) -> &TypeExpression {
+    match &type_expression.kind {
+        TypeKind::Fallible { success, .. } => success,
+        _ => type_expression,
+    }
+}
+
+/// `Form<T> ! FormProblems`, as `marker` gives `Form<T>`.
+fn form_outcome(type_expression: &TypeExpression) -> Option<(&'static str, TypeExpression)> {
+    let TypeKind::Fallible { success, error } = &type_expression.kind else {
+        return None;
+    };
+    let ("form", inner) = marker(success)? else {
+        return None;
+    };
+    if type_text(error) != "server.FormProblems" {
+        return None;
+    }
+    Some((
+        "form",
+        TypeExpression {
+            kind: TypeKind::Fallible {
+                success: Box::new(inner),
+                error: error.clone(),
+            },
+            span: type_expression.span,
+        },
+    ))
+}
+
 fn marker(type_expression: &TypeExpression) -> Option<(&'static str, TypeExpression)> {
     if let TypeKind::Optional(inner) = &type_expression.kind {
         let (location, value) = marker(inner)?;
@@ -379,7 +418,9 @@ fn strip_markers(program: &mut Program) {
                     ..
                 } = parameter
                 {
-                    if let Some((_, inner)) = marker(type_expression) {
+                    if let Some((_, inner)) =
+                        form_outcome(type_expression).or(marker(type_expression))
+                    {
                         *type_expression = inner;
                     }
                     if default
@@ -727,6 +768,7 @@ impl Generator {
         let mut summary = None;
         let mut tags = Vec::new();
         let mut docs = true;
+        let mut limit = None;
         for argument in route.arguments.iter().skip(1) {
             let Some(name) = &argument.name else {
                 self.error(
@@ -747,10 +789,11 @@ impl Generator {
                 }
                 ("tags", ExpressionKind::List(_)) => tags = string_list(&argument.value),
                 ("docs", ExpressionKind::Bool(value)) => docs = *value,
+                ("limit", _) => limit = Some(argument.value.clone()),
                 (other, _) => self.error(
                     Diagnostic::error(format!("`{other}` is not an option of a route, written as a literal"), argument.value.span)
                         .with_label("not understood")
-                        .with_help("a route takes `status = 201`, `atomic = false`, `media_type = \"text/csv\"`, `summary = \"...\"`, `tags = [\"...\"]` and `docs = false`"),
+                        .with_help("a route takes `status = 201`, `atomic = false`, `media_type = \"text/csv\"`, `summary = \"...\"`, `tags = [\"...\"]`, `docs = false` and `limit = Limit(...)`"),
                 ),
             }
         }
@@ -788,6 +831,7 @@ impl Generator {
             dependency_inputs,
             dependency_errors,
             docs,
+            limit,
         })
     }
 
@@ -834,6 +878,7 @@ impl Generator {
                     Source::Value { .. }
                     | Source::Body
                     | Source::Form(_)
+                    | Source::FormOutcome(_)
                     | Source::SignedIn { .. }
                     | Source::Bearer { .. }
                     | Source::Basic { .. }
@@ -875,8 +920,9 @@ impl Generator {
             else {
                 continue;
             };
-            let (location, inner) = match marker(type_expression) {
-                Some((location, inner)) => (Some(location), inner),
+            let outcome = form_outcome(type_expression);
+            let (location, inner) = match outcome.as_ref().or(marker(type_expression).as_ref()) {
+                Some((location, inner)) => (Some(*location), inner.clone()),
                 None => (None, type_expression.clone()),
             };
             if let Some(function) = default.as_ref().and_then(dependency) {
@@ -918,7 +964,8 @@ impl Generator {
                     );
                     continue;
                 }
-                match self.form_kinds(&inner, type_expression.span) {
+                match self.form_kinds(form_class(&inner), type_expression.span) {
+                    Some(kinds) if outcome.is_some() => Source::FormOutcome(kinds),
                     Some(kinds) => Source::Form(kinds),
                     None => continue,
                 }
@@ -1084,25 +1131,34 @@ impl Generator {
                     passed.push(binding);
                     continue;
                 }
-                Source::Form(kinds) => {
+                Source::Form(kinds) | Source::FormOutcome(kinds) => {
                     let parse = self.name("json.parse");
                     let problem = self.server("body_problem");
                     let form = self.server("form_json");
                     let checked = self.server("form_checked");
                     let problems = self.server("form_problems");
-                    let ty = self.type_text(&input.type_expression);
+                    let form_type = form_class(&input.type_expression);
+                    let ty = self.type_text(form_type);
                     let kinds = escape(kinds);
                     // The files' problems (size, kind) come first.
                     let read = format!(
                         "{checked}({problem}({parse}<{ty}>({form}(context, \"{kinds}\"))), {problems}(context, \"{kinds}\"))"
                     );
-                    let class = type_text(&input.type_expression);
-                    if self.has_method(&class, "validate") {
+                    let class = type_text(form_type);
+                    let read = if self.has_method(&class, "validate") {
                         let validator = self.validator(&class);
                         format!("{}({read}, {validator})", self.server("validated"))
                     } else {
                         read
+                    };
+                    if matches!(input.source, Source::FormOutcome(_)) {
+                        // What does not fit is given to the handler.
+                        let outcome = self.server("form_outcome");
+                        writeln!(out, "    {binding} = {outcome}(context, {read})").unwrap();
+                        passed.push(binding);
+                        continue;
                     }
+                    read
                 }
                 Source::Dependency(function) => {
                     let reader = self.dependency_reader(function);
@@ -1212,16 +1268,27 @@ impl Generator {
         default: &Expression,
     ) -> String {
         let full = format!("{owner}#default{}", index + 1);
+        self.value_function(full, inputs[index].type_expression.clone(), default)
+    }
+
+    /// A function of no parameters named `full`, giving a value written as
+    /// syntax.
+    fn value_function(&mut self, full: String, ty: TypeExpression, value: &Expression) -> String {
         let placeholder = self.name(&full);
-        let span = default.span;
+        // A handler with several routes, or a dependency of several
+        // handlers, has one for all.
+        if self.defaults.iter().any(|made| made.name.name == full) {
+            return placeholder;
+        }
+        let span = value.span;
         let parameters = Vec::new();
         self.defaults.push(Function {
             name: Identifier { name: full, span },
             type_parameters: Vec::new(),
             parameters,
-            return_type: Some(inputs[index].type_expression.clone()),
+            return_type: Some(ty),
             body: Block {
-                statements: vec![Statement::Expression(default.clone())],
+                statements: vec![Statement::Expression(value.clone())],
                 span,
             },
             span,
@@ -1361,6 +1428,13 @@ impl Generator {
                 places.join(", ")
             );
         }
+        // A form's problems passed on: the list a `Form<T>` answers with.
+        if type_text(error) == "server.FormProblems" {
+            return format!(
+                "Failure(error) => fail {}(error.problems)",
+                self.server("invalid")
+            );
+        }
         let to_json = self.name("json.to_json");
         let failure = self.server("failure");
         let other = format!("{failure}(error.status(), {to_json}(error))");
@@ -1428,6 +1502,25 @@ impl Generator {
             "fun {name}(context: {context}) -> ({response} ! {failed}) {{"
         )
         .unwrap();
+        if let Some(limit) = &placed.limit {
+            // Before anything of the request is read: tries that do not fit
+            // count too.
+            let span = limit.span;
+            let of_type = TypeExpression {
+                kind: TypeKind::Named {
+                    name: Identifier {
+                        name: "server.Limit".to_string(),
+                        span,
+                    },
+                    arguments: Vec::new(),
+                },
+                span,
+            };
+            let helper = self.value_function(format!("{name}#limit"), of_type, limit);
+            let limited = self.server("limited");
+            let route = escape(&format!("{} {}", placed.route.method, placed.path));
+            writeln!(out, "    {limited}(context, {helper}(), \"{route}\")!").unwrap();
+        }
         let passed = self.read_inputs(&placed.route.handler, &placed.inputs, &mut out);
         let (success, error) = split_fallible(placed.route.return_type.as_ref());
         let handler = self.name(&placed.route.handler);
@@ -1507,11 +1600,23 @@ impl Generator {
                 format!("{}({status})", self.server("empty_response"))
             }
             "http.Response" => value.to_string(),
+            "ui.PlainPage" => {
+                format!("{}({value}, {status})", self.server("page_response"))
+            }
+            // Widgets alone: a page with nothing set.
+            view if view.starts_with("ui.Ui<") => {
+                let page = self.name("ui.plain_page");
+                format!(
+                    "{}({status}, \"text/html; charset=utf-8\", {page}({value}))",
+                    self.server("typed_response")
+                )
+            }
             "server.SignOut" => format!("{}({value})", self.server("sign_out_response")),
             sign_in if sign_in.starts_with("server.SignIn<") => {
                 let to_json = self.name("json.to_json");
                 format!(
-                    "{}({value}.redirect, {value}.token, {to_json}({value}.value))",
+                    "{}({value}.redirect, {value}.token, {value}.end_others, \
+                     {to_json}({value}.value))",
                     self.server("sign_in_response")
                 )
             }
@@ -1664,7 +1769,7 @@ impl Generator {
                 for input in &inputs {
                     if matches!(
                         input.source,
-                        Source::Body | Source::Request | Source::Form(_)
+                        Source::Body | Source::Request | Source::Form(_) | Source::FormOutcome(_)
                     ) {
                         self.error(
                             Diagnostic::error(
@@ -2511,6 +2616,7 @@ fn job_table(name: &str, columns: &[(&str, &str, bool)], span: Span) -> Table {
                 index: None,
             })
             .collect(),
+        unique: Vec::new(),
         span,
     }
 }
@@ -2520,12 +2626,43 @@ fn job_table(name: &str, columns: &[(&str, &str, bool)], span: Span) -> Table {
 /// that named arguments and defaults work as in a call of the function).
 struct JobCalls {
     jobs: HashSet<String>,
+    /// The parameters and bindings in scope: a name of theirs is no job.
+    hidden: Vec<String>,
     diagnostics: Vec<Diagnostic>,
 }
 
 impl super::visit::Visitor for JobCalls {
+    fn function(&mut self, function: &mut Function) {
+        let outside = self.hidden.len();
+        for parameter in &function.parameters {
+            if let Parameter::Named { name, .. } = parameter {
+                self.hidden.push(name.name.clone());
+            }
+        }
+        super::visit::walk_function(self, function);
+        self.hidden.truncate(outside);
+    }
+
+    fn block(&mut self, block: &mut Block) {
+        let outside = self.hidden.len();
+        super::visit::walk_block(self, block);
+        self.hidden.truncate(outside);
+    }
+
+    fn statement(&mut self, statement: &mut Statement) {
+        super::visit::walk_statement(self, statement);
+        if let Statement::Binding { name, .. } = statement {
+            self.hidden.push(name.name.clone());
+        }
+    }
+
     fn expression(&mut self, expression: &mut Expression) {
+        let outside = self.hidden.len();
+        if let ExpressionKind::For { variable, .. } = &expression.kind {
+            self.hidden.push(variable.name.clone());
+        }
         super::visit::walk_expression(self, expression);
+        self.hidden.truncate(outside);
         let ExpressionKind::Call { callee, arguments } = &mut expression.kind else {
             return;
         };
@@ -2535,7 +2672,7 @@ impl super::visit::Visitor for JobCalls {
         let ExpressionKind::Name(job) = &object.kind else {
             return;
         };
-        if !self.jobs.contains(job) {
+        if !self.jobs.contains(job) || self.hidden.contains(job) {
             return;
         }
         let span = callee.span;

@@ -1,0 +1,99 @@
+// `SignIn(id, end_others = true)` and `SignOut(everywhere = true)` end a
+// person's sessions kept in a store, and no one else's.
+from server import Server, SessionStore, SignIn, SignOut, SignedIn, memory_store, sessions
+from http import Request, Response
+from sql import sqlite
+
+database Site on sqlite(":memory:") {
+    table Session {
+        token: String unique
+        value: String
+        expires: Int
+    }
+}
+
+fun load(token: String) -> String? {
+    match Session.filter(Session.token == token).first() {
+        Failure(_) => none
+        found => found? { found.value } else { none }
+    }
+}
+
+fun save(token: String, value: String, expires: Int) {
+    match Session.create(token, value, expires) {
+        Failure(_) => panic("cannot save the session")
+        _ => ()
+    }
+}
+
+fun forget(token: String) {
+    match Session.filter(Session.token == token).delete() {
+        Failure(_) => panic("cannot forget the session")
+        _ => ()
+    }
+}
+
+fun forget_all(value: String) {
+    match Session.filter(Session.value == value).delete() {
+        Failure(_) => panic("cannot forget the sessions")
+        _ => ()
+    }
+}
+
+fun secret() -> String {
+    "a secret of thirty-two characters!"
+}
+
+in_memory = Server(middleware = [sessions(secret(), store = memory_store())])
+in_table = Server(
+    middleware = [sessions(secret(), store = SessionStore(load, save, forget, forget_all))],
+)
+
+@in_memory.post("/in")
+@in_table.post("/in")
+fun enter(who: Int, alone: Bool = false) -> SignIn<Int> {
+    SignIn(who, end_others = alone)
+}
+
+@in_memory.post("/out")
+@in_table.post("/out")
+fun leave(everywhere: Bool = false) -> SignOut {
+    SignOut(everywhere = everywhere)
+}
+
+@in_memory.get("/me")
+@in_table.get("/me")
+fun me(who: SignedIn<Int>) -> String {
+    "{who}"
+}
+
+fun cookie_of(response: Response) -> String {
+    header = response.headers.get("set-cookie") ?? "none"
+    header.slice(0, header.index_of(";") ?? 0)
+}
+
+fun tried(name: String, ask: (Request) -> Response) {
+    fun enter(query: String) -> String {
+        cookie_of(ask(Request.post("/in?{query}", "")))
+    }
+    fun statuses(cookies: List<String>) -> String {
+        fun status(cookie: String) -> String {
+            "{ask(Request.get("/me").with_header("cookie", cookie)).status}"
+        }
+        cookies.map(status).join(" ")
+    }
+    phone = enter("who=1")
+    laptop = enter("who=1")
+    other = enter("who=11")
+    print("{name}: {statuses([phone, laptop, other])}")
+    one = ask(Request.post("/out", "").with_header("cookie", phone))
+    print("signed out ({one.status}): {statuses([phone, laptop, other])}")
+    tablet = enter("who=1&alone=true")
+    print("signed in alone: {statuses([laptop, tablet, other])}")
+    again = enter("who=1")
+    all = ask(Request.post("/out?everywhere=true", "").with_header("cookie", again))
+    print("signed out everywhere ({all.status}): {statuses([tablet, again, other])}")
+}
+
+tried("in memory", in_memory.test)
+tried("in a table", in_table.test)

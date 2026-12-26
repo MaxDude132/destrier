@@ -16,7 +16,7 @@ print(md5("ada@example.org"))
 5bfcf2d8e394674550332640d72db509
 ```
 
-`hmac_sha256(data, secret)`, `hmac_sha512` and `hmac_sha1` sign a text or bytes with a secret, as webhooks do to prove who sent them (GitHub's `X-Hub-Signature-256`, Stripe, Slack). Compare a signature you receive with `security.same_text`, which takes as long whatever the texts hold, never with `==`. [`security.sign`](security.md) gives the same HMAC-SHA256 in base64url.
+`hmac_sha256(data, secret)`, `hmac_sha512` and `hmac_sha1` sign a text or bytes with a secret (a text or bytes too), as webhooks do to prove who sent them (GitHub's `X-Hub-Signature-256`, Stripe, Slack). Compare a signature you receive with `security.same_text`, which takes as long whatever the texts hold, never with `==`. [`security.sign`](security.md) gives the same HMAC-SHA256 in base64url.
 
 ```destrier
 from hashing import hmac_sha256

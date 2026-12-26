@@ -1,0 +1,15 @@
+error: `create_or_update` cannot tell which row to update
+  --> check/errors/sql_unique_together_update.dst:18:7
+   |
+18 | Offer.create_or_update("a", "b")!
+   |       ^^^^^^^^^^^^^^^^ what is unique in `Offer` may be none
+   = help: rows without a value never match: find the row with `filter`, then `save` or `create` it
+
+error: `create_or_update` cannot tell which row to update
+  --> check/errors/sql_unique_together_update.dst:19:6
+   |
+19 | Pair.create_or_update("a", 1, 2)!
+   |      ^^^^^^^^^^^^^^^^ `Pair` has several unique columns
+   = help: the row to update is found by its unique column, and here two rows could match: find it with `filter`, then `save` or `create` it
+
+2 errors found in check/errors/sql_unique_together_update.dst

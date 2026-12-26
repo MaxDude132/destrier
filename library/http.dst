@@ -97,6 +97,20 @@ class Request {
     // On a server: what the server and its middleware attach to a request
     // for the handlers ("scheme", "signed_in"...). Never sent.
     attributes: Map<String, String> = Map()
+    // For an address that comes from a visitor: connects to addresses of the
+    // public internet only, so that nobody is led to this machine
+    // (`http://localhost`), its private network or a cloud's metadata. The
+    // address connected to is checked, IPv4 or IPv6, and each redirect's.
+    // The request goes straight there, through no proxy.
+    public_only: Bool = false
+    // The most redirects followed, one more being a failure. With 0 none
+    // is, and the answer is the redirect itself: its `location` header says
+    // where to.
+    redirects: Int = 30
+    // The largest body taken by `send`, in bytes: a larger one is a failure
+    // once that much has come, and the rest is not read. (With `stream`,
+    // stop reading.)
+    body_limit: Int? = none
 
     fun get(url: String) -> Request {
         Request("GET", url, Map(), "".to_bytes(), Duration.of_seconds(30))
@@ -232,7 +246,7 @@ fun delete(
 fun send(request: Request) -> Response ! HttpError {
     url = request.url
     method = request.method.uppercase()
-    headers = header_text(request.headers)
+    headers = rules_text(request) + header_text(request.headers)
     waited = milliseconds(request.timeout)
     if method == "GET" || method == "HEAD" {
         finish(url, http_read(method, url, headers, request.body, waited))
@@ -304,7 +318,7 @@ fun stream(request: Request) -> Streamed ! HttpError {
     pieces = http_stream(
         request.method.uppercase(),
         url,
-        header_text(request.headers),
+        rules_text(request) + header_text(request.headers),
         request.body,
         milliseconds(request.timeout),
     )
@@ -428,7 +442,8 @@ class Client {
     fun send(request: Request) -> Response ! HttpError {
         url = self.full_url(request.url)
         method = request.method.uppercase()
-        headers = header_text(request.headers.entries().fold(self.headers, with_entry))
+        headers = rules_text(request) +
+            header_text(request.headers.entries().fold(self.headers, with_entry))
         waited = milliseconds(request.timeout)
         if method == "GET" || method == "HEAD" {
             finish(url, client_read(self.number, method, url, headers, request.body, waited))
@@ -469,6 +484,17 @@ private fun with_entry(
 }
 
 // Headers as the runtime takes them: one `Name: value` line each.
+// What a request may do, before its headers: lines a header's name cannot
+// start as, which the runtime reads (`http_setup` in runtime.c).
+private fun rules_text(request: Request) -> String {
+    limit = request.body_limit
+    [
+        if request.public_only { ":public\n" },
+        if request.redirects != 30 { ":redirects {request.redirects.maximum(0)}\n" },
+        limit? { ":body {limit.maximum(0)}\n" },
+    ].join("")
+}
+
 private fun header_text(headers: Map<String, String>) -> String {
     headers.entries().map(header_line).join("\n")
 }

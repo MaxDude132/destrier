@@ -8,6 +8,7 @@
 //! name = "Tasks"        # else [bundle]'s, else the page's title
 //! icon = "icon.png"     # else [bundle]'s
 //! color = "#2d6cdf"     # of the window around the installed page
+//! share_target = "/new" # the route that gets what other apps share
 //! ```
 //!
 //! Every built page has a `service-worker.js` (`runtime/service-worker.js`
@@ -31,6 +32,42 @@ pub struct Offline {
     /// The icon's bytes, a PNG.
     pub icon: Option<Vec<u8>>,
     pub color: Option<String>,
+    /// The path of the page that takes what other apps share, `/new`.
+    pub share_target: Option<String>,
+}
+
+impl Offline {
+    /// Checks that `share_target` is one of the page's `routes`, if it has
+    /// any (else the page looks at its URL by itself).
+    pub fn check(&self, routes: &[String]) -> Result<(), String> {
+        fn parts(path: &str) -> Vec<&str> {
+            path.split('/').filter(|part| !part.is_empty()).collect()
+        }
+        let Some(target) = self.share_target.as_deref() else {
+            return Ok(());
+        };
+        let wanted = parts(target);
+        let fits = |route: &String| {
+            let route = parts(route);
+            let rest = route.last().is_some_and(|last| last.ends_with("...}"));
+            (route.len() == wanted.len() || rest && route.len() <= wanted.len())
+                && route
+                    .iter()
+                    .zip(&wanted)
+                    .all(|(part, given)| part.starts_with('{') || part == given)
+        };
+        if routes.is_empty() || routes.iter().any(fits) {
+            return Ok(());
+        }
+        Err(format!(
+            "error: `share_target` in `[web]` is `{target}`, which is no route of the page: it has {}\n",
+            routes
+                .iter()
+                .map(|route| format!("`{route}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+    }
 }
 
 /// Reads `[web]` of the `destrier.toml` beside the page or above it: none
@@ -58,10 +95,10 @@ pub fn read(page: &Path) -> Result<Option<Offline>, String> {
         .ok_or_else(|| format!("error: {shown}: `web` must be a section: `[web]`\n"))?;
     if let Some((key, _)) = web
         .iter()
-        .find(|(key, _)| !["offline", "name", "icon", "color"].contains(key))
+        .find(|(key, _)| !["offline", "name", "icon", "color", "share_target"].contains(key))
     {
         return Err(format!(
-            "error: {shown}: `[web]` has no `{key}`: it takes `offline`, `name`, `icon` and `color`\n"
+            "error: {shown}: `[web]` has no `{key}`: it takes `offline`, `name`, `icon`, `color` and `share_target`\n"
         ));
     }
     let offline = match web.get("offline") {
@@ -71,6 +108,11 @@ pub fn read(page: &Path) -> Result<Option<Offline>, String> {
             .ok_or_else(|| format!("error: {shown}: `offline` in `[web]` is true or false\n"))?,
     };
     if !offline {
+        if web.contains_key("share_target") {
+            return Err(format!(
+                "error: {shown}: `share_target` in `[web]` needs `offline = true`: only an installed page is shared to\n"
+            ));
+        }
         return Ok(None);
     }
     let bundle = document
@@ -106,10 +148,24 @@ pub fn read(page: &Path) -> Result<Option<Offline>, String> {
         }
         None => None,
     };
+    let share_target = match web.get("share_target") {
+        None => None,
+        Some(item) => Some(
+            item.as_str()
+                .filter(|path| path.starts_with('/') && !path.contains(['?', '#', '{']))
+                .ok_or_else(|| {
+                    format!(
+                        "error: {shown}: `share_target` in `[web]` is the path of a route, such as \"/new\"\n"
+                    )
+                })?
+                .to_string(),
+        ),
+    };
     Ok(Some(Offline {
         name: text_of("name")?,
         icon,
         color: text_of("color")?,
+        share_target,
     }))
 }
 
@@ -153,6 +209,14 @@ pub fn files(
         if let Some(color) = &offline.color {
             manifest["theme_color"] = json!(color);
             manifest["background_color"] = json!(color);
+        }
+        // The browser opens this path with what was shared in its query.
+        if let Some(target) = &offline.share_target {
+            manifest["share_target"] = json!({
+                "action": format!(".{target}"),
+                "method": "GET",
+                "params": {"title": "title", "text": "text", "url": "url"},
+            });
         }
         if let Some(bytes) = &offline.icon {
             icon = ICON_FILE;

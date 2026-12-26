@@ -1853,7 +1853,7 @@ impl Generator<'_> {
                 columns: inserted.iter().map(|column| column.name.clone()).collect(),
                 rows: Rows::Values((1..=inserted.len()).map(Value::Numbered).collect()),
                 conflict: Some(Conflict::Update {
-                    key: vec![key.name.clone()],
+                    key,
                     set: inserted
                         .iter()
                         .map(|column| (column.name.clone(), Value::Excluded(column.name.clone())))
@@ -5527,7 +5527,17 @@ impl Rewriter<'_, '_> {
             )
         } else if info.only_key().is_some() {
             return false;
-        } else if info.columns.iter().any(|column| column.unique) {
+        } else if info.columns.iter().filter(|column| column.unique).count()
+            + info.unique_together.len()
+            == 1
+        {
+            (
+                format!("what is unique in `{}` may be none", info.short),
+                "rows without a value never match: find the row with `filter`, then `save` or `create` it".to_string(),
+            )
+        } else if info.columns.iter().any(|column| column.unique)
+            || !info.unique_together.is_empty()
+        {
             (
                 format!("`{}` has several unique columns", info.short),
                 "the row to update is found by its unique column, and here two rows could match: find it with `filter`, then `save` or `create` it".to_string(),
@@ -5535,7 +5545,7 @@ impl Rewriter<'_, '_> {
         } else {
             (
                 format!("`{}` has no unique column", info.short),
-                "the row to update is found by its unique column: mark one, like `email: String unique`".to_string(),
+                "the row to update is found by its unique column: mark one, like `email: String unique`, or several together, like `unique (group, email)`".to_string(),
             )
         };
         self.errors.push(

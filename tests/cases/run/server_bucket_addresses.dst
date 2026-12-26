@@ -1,0 +1,57 @@
+// `/media/<path>` of a server whose files are in a bucket sends browsers to
+// the bucket's own address when it has one (issue #486), without reading
+// anything from it.
+from http import Request, Response
+from server import Server
+from storage import Bucket, Folder, Media, media_url
+from time import Duration
+
+fun bucket() -> Bucket {
+    Bucket(
+        "https://s3.example.com",
+        "photos",
+        "id",
+        "secret",
+        folder = "site",
+        public_url = "https://photos.example.com/",
+    )
+}
+
+fun kept() -> Map<String, String> {
+    Map("/" -> "no-store", "/media/" -> "public, max-age=86400", "/media/old" -> "no-cache")
+}
+
+public = Server(media = bucket(), cache_control = kept())
+plain = Server(media = bucket())
+signed = Server(
+    media = bucket().with(public_url = "", media_links = Duration.of_minutes(10)),
+    cache_control = kept(),
+)
+
+fun asked(path: String, method: String = "GET") -> Request {
+    Request(method, path, Map(), "".to_bytes())
+}
+
+fun say(answer: Response) {
+    print("{answer.status} {answer.headers.entries()}")
+}
+say(public.test(asked("/media/a/b c.png")))
+say(public.test(asked("/media/a/b c.png", method = "HEAD")))
+say(public.test(asked("/media/old/x.png")))
+say(plain.test(asked("/media/x.png")))
+print("{public.test(asked("/media/../secret")).status}")
+
+// A link to a private bucket's file: signed, and kept for less long than it
+// lasts.
+answer = signed.test(asked("/media/a/b c.png"))
+link = answer.header("location") ?? ""
+print("{answer.status} {answer.header("cache-control") ?? ""} {link.split("?").first() ?? ""}")
+print("{link.contains("X-Amz-Expires=600")} {link.contains("X-Amz-Signature=")}")
+
+// The address to put in a page, wherever the files are.
+fun show(media: Media) {
+    print("{media_url(media, "a/b c.png")}")
+}
+show(bucket())
+show(bucket().with(public_url = ""))
+show(Folder("media"))

@@ -5,8 +5,8 @@ fit larger: 24 x 32 jpeg
 cover 10 x 10: 10 x 10 png
 resize 40 x 5: 40 x 5 png
 as jpeg: 10 x 5 jpeg
-not an image: error: not a PNG or JPEG image
-webp: error: webp images cannot be read here: only PNG and JPEG
+not an image: error: not a PNG, JPEG, WebP or GIF image
+webp: error: the image's data is damaged
 zero: error: the width and height must be from 1 to 16384 pixels
-gif out: error: images are written as "png" or "jpeg"
+gif out: error: images are written as "png", "jpeg" or "webp"
 quality: error: the quality must be from 1 to 100

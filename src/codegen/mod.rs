@@ -739,7 +739,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// The name of the function being lowered.
-    fn enclosing_name(&self) -> Option<String> {
+    pub(crate) fn enclosing_name(&self) -> Option<String> {
         self.builder
             .get_insert_block()
             .and_then(|block| block.get_parent())
@@ -1658,7 +1658,6 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             | "destrier_release_int_slot"
             | "destrier_print"
             | "destrier_eprint"
-            | "destrier_panic"
             | "destrier_panic_text"
             | "destrier_script_failed" => void.fn_type(&[pointer], false),
             "destrier_index_error_text" => pointer_return.fn_type(&[i64_type, i64_type], false),
@@ -1676,6 +1675,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_bytes_to_hex"
             | "destrier_bytes_from_hex"
             | "destrier_bytes_from_base64"
+            | "destrier_bytes_to_base32"
+            | "destrier_bytes_from_base32"
             | "destrier_bytes_from_list" => pointer_return.fn_type(&[pointer], false),
             "destrier_string_concat" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_string_concat_all" | "destrier_string_append_all" => {
@@ -1780,7 +1781,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 pointer_return.fn_type(&[pointer], false)
             }
             "destrier_hash_run" => pointer_return.fn_type(&[pointer; 3], false),
-            "destrier_image_run" | "destrier_zip_run" => {
+            "destrier_image_run" | "destrier_zip_run" | "destrier_html_run" => {
                 pointer_return.fn_type(&[pointer; 2], false)
             }
             "destrier_regex_run" => {
@@ -2185,6 +2186,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 pointer_return.fn_type(&[pointer, pointer, pointer, pointer], false)
             }
             "destrier_compare_bool" => self.context.i64_type().fn_type(&[pointer, pointer], false),
+            "destrier_panic" => void.fn_type(&[pointer, pointer], false),
             "destrier_expect_failed" => void.fn_type(&[pointer, pointer, pointer], false),
             "destrier_list_sum_int" => self.context.i64_type().fn_type(&[pointer], false),
             "destrier_list_sum_float" => self.context.f64_type().fn_type(&[pointer], false),

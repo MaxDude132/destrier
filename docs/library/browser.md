@@ -640,7 +640,7 @@ With a source, the build is strict: a `paths_from` URL that fails or does not an
 
 Rendering ahead has limits worth knowing:
 
-- The render is anonymous: it sends no cookies, so it shows what a visitor who is not signed in sees.
+- The render is anonymous: it sends no cookies but the language's, so it shows what a visitor who is not signed in sees. With `Server(frontend = ..., personal_pages = true)`, the page's fetches to its own server carry the request's cookies, so a signed-in person's page arrives with what is theirs in it. It is answered with `cache-control: private, no-store`. Cookies never go to a full URL elsewhere, nor through a redirect to one.
 - Only fetches run ahead: timers (`after`) and local storage (`load`) wait for the browser. A path (`/api/posts`) goes to the server that renders; a full URL goes where it says.
 - A render that fails, or takes more than 5 seconds, is replaced by the page as it was built, and the server logs why.
 - The server keeps a few copies of the page's program running and gives each request to one that is free: one per thread of the server (one per core, at least two), started when pages are first asked for. They keep their connections to the server open between renders, and a request waits when all of them are busy, so memory stays the same however many visitors come at once (a few MB per copy). A copy that panics or takes too long is stopped, and another starts for the next request; a copy left without a request for a minute stops, giving its memory back.
@@ -677,5 +677,46 @@ It works the same for `dst build --target web` and for a page a [server](server.
 - The page's own files (its program, script, fonts and icon) are kept at the first visit, and served from there. After a new build the browser fetches the new worker, and with it the new files: they show from the next visit on.
 - A page of the site always comes from the network when there is one. Without it, the browser shows it as it was last seen; a page never seen starts without content, and shows its route's view once the program runs.
 - What the program asks for with `fetch` is not kept: without a network its answer has the status 0, and the program says so or shows what it kept with `save`.
+
+**Taking what other apps share.** With `share_target`, an installed page is among the apps that Android offers when someone shares a link, a text or a page from another app:
+
+```toml
+[web]
+offline = true
+share_target = "/new"
+```
+
+It names a [route](#pages-and-links-routes) of the page. Sharing opens it with what the other app gave as the query's `title`, `text` and `url`, any of which may be missing:
+
+```destrier
+from ui import App, Step, Ui, heading
+
+enum Msg {
+    Nothing
+}
+
+fun update(list: String, message: Msg) -> Step<String, Msg> {
+    Step(list)
+}
+
+fun home(list: String) -> Ui<Msg> {
+    heading(list)
+}
+
+app = App("Your list", home, update)
+
+@app.route("/new")
+fun new_gift(list: String, title: String?, text: String?, url: String?) -> Ui<Msg> {
+    heading("Add {url ?? text ?? title ?? "a gift"}")
+}
+
+print(app.test().open("/new?title=Lamp&text=A+red+lamp").ui_text())
+```
+
+```text output
+heading 1 "Add A red lamp"
+```
+
+Many apps put the link in `text`, not in `url`, so look for it in both. Browsers on computers and iPhones do not offer this. An installed page is offered from its next start on, after a build that adds the setting.
 
 Browsers run service workers only on `https://` sites and on `localhost`. `dst dev` never keeps the page, so that a reload shows the newest. To stop, build again without `offline`: the new worker lets go of all that was kept.

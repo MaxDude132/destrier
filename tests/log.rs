@@ -239,7 +239,7 @@ app.serve(port = 0)!
         [
             "T INFO    hello: greeting name=ada",
             "T INFO    web: GET /hello/ada app=demo status=200 milliseconds=M client=127.0.0.1",
-            "T ERROR   web: a request panicked app=demo panic=kaboom",
+            "T ERROR   web: a request panicked app=demo panic=kaboom at=main.dst:15",
             "T ERROR   web: GET /boom app=demo status=500 milliseconds=M client=127.0.0.1",
             "T INFO    web: GET /nowhere app=demo status=404 milliseconds=M client=127.0.0.1",
         ]

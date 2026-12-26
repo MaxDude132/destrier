@@ -84,6 +84,8 @@ const IMAGES_RUNTIME: &str = include_str!("../runtime/images.c");
 
 /// The `zip` module: DEFLATE both ways, CRC-32 and the parts of an archive.
 const ZIP_RUNTIME: &str = include_str!("../runtime/zip.c");
+/// The `html` module: pages read forgivingly.
+const HTML_RUNTIME: &str = include_str!("../runtime/html.c");
 const STB_IMAGE_WRITE_HEADER: &str = include_str!("../runtime/stb/stb_image_write.h");
 const CGLTF_HEADER: &str = include_str!("../runtime/stb/cgltf.h");
 const STB_TRUETYPE_HEADER: &str = include_str!("../runtime/stb/stb_truetype.h");
@@ -923,6 +925,8 @@ struct Uses {
     images: bool,
     /// ZIP archives (`zip` module): zip.c.
     zip: bool,
+    /// Pages read (`html` module): html.c.
+    html: bool,
     graphics: bool,
     /// The websocket client: the `http` module's `WebSocket`, and every
     /// app's window (an app may open sockets).
@@ -989,6 +993,7 @@ impl Uses {
             metrics: module.get_function("destrier_metrics_run").is_some(),
             images: module.get_function("destrier_image_run").is_some(),
             zip: module.get_function("destrier_zip_run").is_some(),
+            html: module.get_function("destrier_html_run").is_some(),
             redis: [
                 "destrier_redis_run",
                 "destrier_redis_listen",
@@ -1033,6 +1038,7 @@ impl Uses {
             (self.redis, 'r'),
             (self.images, 'i'),
             (self.zip, 'z'),
+            (self.html, 'h'),
             (self.graphics, 'g'),
             (self.websocket, 'w'),
             (self.network, 't'),
@@ -1056,6 +1062,7 @@ impl Uses {
             redis: text.contains('r'),
             images: text.contains('i'),
             zip: text.contains('z'),
+            html: text.contains('h'),
             graphics: text.contains('g'),
             websocket: text.contains('w'),
             network: text.contains('t'),
@@ -1481,6 +1488,11 @@ impl RuntimeSource {
             parts.push(("zip.c", ZIP_RUNTIME));
             flags.push("-DDESTRIER_ZIP".into());
         }
+        if uses.html {
+            source.push_str("\n#include \"html.c\"\n");
+            parts.push(("html.c", HTML_RUNTIME));
+            flags.push("-DDESTRIER_HTML".into());
+        }
         // Before sound.c, for a reason of its own (below).
         if uses.graphics || uses.sound_player {
             source.push_str("\n#include \"microphone.c\"\n");
@@ -1613,6 +1625,7 @@ pub fn link_program(
         || uses.mail
         || uses.redis
         || uses.websocket
+        || uses.images
         || android_http
     {
         let library = work.path.join("libdestrier_bundled.a");
@@ -1624,21 +1637,21 @@ pub fn link_program(
         };
         if bytes.is_empty() && ios.is_some() {
             return Err(BuildError::Tool(
-                "this `dst` was built without Xcode's iOS SDKs, so it has no SQLite and TLS for \
+                "this `dst` was built without Xcode's iOS SDKs, so it has no SQLite, TLS and WebP for \
                  iOS programs: install Xcode and build `dst` again"
                     .to_string(),
             ));
         }
         if bytes.is_empty() && android.is_some() {
             return Err(BuildError::Tool(
-                "this `dst` was built without the Android NDK, so it has no SQLite and TLS for \
+                "this `dst` was built without the Android NDK, so it has no SQLite, TLS and WebP for \
                  Android programs: set ANDROID_NDK_HOME and build `dst` again"
                     .to_string(),
             ));
         }
         if bytes.is_empty() {
             return Err(BuildError::Tool(
-                "this `dst` was built without MinGW-w64's GCC, so it has no SQLite and TLS for \
+                "this `dst` was built without MinGW-w64's GCC, so it has no SQLite, TLS and WebP for \
                  Windows programs: install MinGW-w64 and build `dst` again"
                     .to_string(),
             ));
@@ -2443,9 +2456,26 @@ fn without_comments(script: &str) -> String {
 
 /// The modules a page cannot use: they need files, a network server or the
 /// process (spec item: what runs in the browser).
-pub const NOT_IN_BROWSER: [&str; 17] = [
-    "files", "system", "sql", "server", "http", "security", "metrics", "trace", "mail", "storage",
-    "oauth", "log", "hashing", "images", "push", "network", "updates",
+pub const NOT_IN_BROWSER: [&str; 19] = [
+    "files",
+    "system",
+    "sql",
+    "server",
+    "http",
+    "security",
+    "metrics",
+    "trace",
+    "mail",
+    "storage",
+    "oauth",
+    "log",
+    "hashing",
+    "images",
+    "push",
+    "network",
+    "updates",
+    "html",
+    "authentication",
 ];
 
 /// What a page's renderer gives for one path: the head's HTML (its title,

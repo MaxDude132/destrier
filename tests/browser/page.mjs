@@ -7,7 +7,8 @@
 // canvas, in its own pixels), `{"submit": form index}`, `{"wait": milliseconds}`, `{"head": 1}` (prints
 // the title and the tags added to the head instead), `{"key": "Escape"}` (a
 // key pressed where the focus is), `{"shortcut": "Shift+s"}` (with Control), `{"focus": 1}` (prints what has the
-// focus instead), `{"link": "link text"}`
+// focus instead), `{"grip": [index, "ArrowDown"]}` (a key pressed on the
+// handle of a `reorderable_list`'s item), `{"link": "link text"}`
 // (a click on an `a`), `{"back": true}`, `{"forward": true}`. Prints the
 // page's text (`#app`'s HTML) after the start and after each step; after a
 // link, Back or Forward, the URL first (`at /blog/hello`, or `load <url>`
@@ -64,8 +65,9 @@ class Node {
   get textContent() {
     return this.childNodes.map((child) => child.textContent).join("");
   }
-  // Only `tag#id`.
+  // Only `tag#id` and `.class`.
   querySelector(selector) {
+    if (selector.startsWith(".")) return this.querySelectorAll?.(selector)[0] ?? null;
     const [tag, id] = selector.split("#");
     for (const child of this.childNodes) {
       if (!(child instanceof Element)) continue;
@@ -163,9 +165,17 @@ class Element extends Node {
   hasAttribute(name) {
     return this.attributes.has(name);
   }
-  closest(tag) {
+  get children() {
+    return this.childNodes.filter((child) => child instanceof Element);
+  }
+  get parentElement() {
+    return this.parentNode instanceof Element ? this.parentNode : null;
+  }
+  // Only a tag, or `.class`.
+  closest(wanted) {
     for (let node = this; node instanceof Element; node = node.parentNode) {
-      if (node.tagName === tag) return node;
+      const classes = (node.getAttribute("class") ?? "").split(" ");
+      if (node.tagName === wanted || (wanted.startsWith(".") && classes.includes(wanted.slice(1)))) return node;
     }
     return null;
   }
@@ -307,6 +317,7 @@ const documentKeys = [];
 globalThis.document = {
   addEventListener: (name, listener) => name === "keydown" && documentKeys.push(listener),
   createElement: (tag) => new Element(tag),
+  querySelector: () => null,
   createElementNS: (namespace, tag) => new Element(tag, namespace),
   createTextNode: (value) => new Text(value),
   getElementById: (id) => {
@@ -693,6 +704,19 @@ for (const step of JSON.parse(stepsText)) {
     const target = document.activeElement ?? document.body;
     const event = { target, key, shiftKey, ctrlKey: true, metaKey: false, altKey: false, repeat: false, preventDefault() {} };
     for (const listener of documentKeys) listener(event);
+  } else if (step.grip !== undefined) {
+    // A key pressed on the handle of the item at an index
+    // (`reorderable_list`), heard by the document; then what is said and
+    // what has the focus.
+    const [index, key] = step.grip;
+    const target = root.querySelectorAll(".ui-grip")[index];
+    globalThis.requestAnimationFrame = (then) => setTimeout(then, 1);
+    target.focus();
+    for (const listener of documentKeys) listener({ target, key, preventDefault() {} });
+    await settle(50);
+    const said = document.body.childNodes.filter((child) => child.className === "ui-moved").map((child) => child.textContent);
+    console.log(`said: ${said.at(-1) ?? "nothing"}; focus: ${document.activeElement.getAttribute("aria-label")}`);
+    document.body.childNodes = document.body.childNodes.filter((child) => child.className !== "ui-moved");
   } else if (step.focus !== undefined) {
     // What has the focus, instead of the page: its id, else its class.
     const active = document.activeElement;

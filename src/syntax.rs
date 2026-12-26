@@ -539,7 +539,38 @@ pub enum DatabaseMember {
 pub struct Table {
     pub name: Identifier,
     pub columns: Vec<Column>,
+    /// `unique (santa, person)` lines.
+    pub unique: Vec<UniqueKey>,
     pub span: Span,
+}
+
+/// `unique (santa, person)` in a table: no two rows may hold the same
+/// values in all of these columns.
+#[derive(Clone, Debug, PartialEq, Hash)]
+pub struct UniqueKey {
+    /// As declared: `santa`, for a reference held in `santa_id`.
+    pub columns: Vec<Identifier>,
+    pub span: Span,
+}
+
+impl UniqueKey {
+    /// `(santa, person)`.
+    pub fn text(&self) -> String {
+        let names: Vec<&str> = self
+            .columns
+            .iter()
+            .map(|column| column.name.as_str())
+            .collect();
+        format!("({})", names.join(", "))
+    }
+
+    /// Whether both are of the same columns, in whatever order.
+    pub fn same(&self, other: &UniqueKey) -> bool {
+        let has = |key: &UniqueKey, name: &str| key.columns.iter().any(|found| found.name == name);
+        self.columns.len() == other.columns.len()
+            && self.columns.iter().all(|column| has(other, &column.name))
+            && other.columns.iter().all(|column| has(self, &column.name))
+    }
 }
 
 /// A table's column: a field, with what follows its type.
@@ -666,6 +697,10 @@ pub enum StepKind {
     /// `change Table.name: Type ...`: the column's new declaration, of the
     /// same kind of value.
     ChangeColumn { table: Identifier, column: Column },
+    /// `add unique Table (a, b)`
+    AddUnique { table: Identifier, key: UniqueKey },
+    /// `drop unique Table (a, b)`
+    DropUnique { table: Identifier, key: UniqueKey },
     /// `create view Name { "SELECT ..." }`
     CreateView(View),
     /// `drop view Name`
