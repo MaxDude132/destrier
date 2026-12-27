@@ -1,0 +1,43 @@
+// A generic class holding others of its own, built with one type and used
+// with a wider one: each object of the chain is converted.
+class Node<T> {
+    value: T
+    next: Node<T>? = none
+}
+
+class Tree<T> {
+    value: T
+    branches: List<Tree<T>> = []
+}
+
+fun chain(count: Int, node: Node<Int>) -> Node<Int> {
+    if count == 0 { node } else { chain(count - 1, Node(count, node)) }
+}
+
+fun short() -> Node<Int?> {
+    Node(1, Node(2))
+}
+
+fun wide(built: Bool, node: Node<Int?>) -> Node<Int?> {
+    if built { chain(3, Node(0)) } else { node }
+}
+
+fun tree() -> Tree<Int?> {
+    Tree(1, [Tree(2), Tree(3, [Tree(4)])])
+}
+
+fun values(node: Node<Int?>) -> List<Int?> {
+    match node.next {
+        none => [node.value]
+        next => [node.value] + values(next)
+    }
+}
+
+fun total(tree: Tree<Int?>) -> Int {
+    (tree.value ?? 0) + tree.branches.map(total).sum()
+}
+
+print(values(short()))
+print(values(wide(true, short())))
+print(values(wide(false, Node(none, short()))))
+print(total(tree()))

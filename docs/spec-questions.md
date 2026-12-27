@@ -2960,3 +2960,12 @@ Build step 5 (the thread pool) needed these.
     - Until then the board keeps its keys: the app's `on_key` and a drawing listening to keys do not hear them. Pressing the pointer elsewhere, or anything else taking the focus, forgets the place.
     - **Not covered:** a dialog opened and closed meanwhile, which takes the focus; and in a window, a board with every button turned off, where the app hears the arrows.
     - **Tests:** `ui_grid_arrow_keys.dst` in `tests/cases/run`, `arrow_keys_go_on_after_a_button_is_played` in `tests/browser.rs`; tried in Chromium.
+454. **A new surface on Android (issue #516).** Fixed on 2026-12-27: an app could abort after Android took its surface back and gave it another.
+    - **The cause:** SDL drops a pause followed by a resume while the program is busy, so the loop was never told that its surface was gone, and set up the old one again when drawing on it failed. wgpu-native ends the program when that fails.
+    - **Now the activity tells the program itself** when a surface comes and goes. Android has it back once the frame being drawn on it is done, as it asks of apps drawing on a thread of their own, and the next frame is drawn on a surface made from the new one. On a phone, a surface that no longer works is made again rather than set up.
+    - **Tests:** `scripts/android-emulator-tests.sh` leaves the app and opens it again while it is busy.
+455. **One generic class built with different types in two branches (issue #517).** Fixed on 2026-12-27: `Car(1) -> moves` in a branch and `Car(1) -> [2]` in the other, returned as a `Pair<Car, List<Int?>>`, passed `dst check` but not code generation. The two now make the class filled in with what each two types make, as in the checker, rather than a shape that nothing turned back into a `Pair`. **Tests:** `pair_branches.dst` in `tests/cases/run`.
+456. **Values converted to a wider type.** Fixed on 2026-12-27, found while testing item 455.
+    - A class holding others of its own (`Node(1, Node(2))` returned as a `Node<Int?>`) ended the compiler with a stack overflow. Such a copy is now made by a function, once per pair of types.
+    - An absent `List<Int>?`, map or object used as a wider one (`List<Int?>?`) ended the program with a stack overflow. What an optional or a result holds is now converted only when it is there.
+    - **Tests:** `recursive_class_converted.dst` and `absent_converted.dst` in `tests/cases/run`.

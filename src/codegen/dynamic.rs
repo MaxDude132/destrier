@@ -194,10 +194,77 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 return Some(CType::Class(default));
             }
         }
+        if let Some(joined) = self.join_type_arguments(first, second) {
+            return Some(joined);
+        }
         let Type::Shape(shape) = self.checked.types.common_shape(&first_type, &second_type) else {
             return None;
         };
         self.dynamic_for(&shape).map(CType::Dynamic)
+    }
+
+    /// Two values of one generic class filled in with different types
+    /// (`1 -> moves` and `1 -> [2]`, a `Pair<Int, List<Int?>>` and a
+    /// `Pair<Int, List<Int>>`) make the class filled in with what each two
+    /// types make, as in the checker (`Types::join_mut`). `None` when that
+    /// would take a shape made up for the two, or a field that cannot be
+    /// converted (a function).
+    fn join_type_arguments(&mut self, first: &CType, second: &CType) -> Option<CType> {
+        let (CType::Class(a), CType::Class(b)) = (first, second) else {
+            return None;
+        };
+        let class = self.class_of(*a);
+        let count = self.checked.types.classes[class].type_parameters.len();
+        if class != self.class_of(*b)
+            || count == 0
+            || self.checked.types.classes[class].enumeration.is_some()
+        {
+            return None;
+        }
+        let ours = self.instance_type_arguments(*a);
+        let theirs = self.instance_type_arguments(*b);
+        if ours.len() != count || theirs.len() != count {
+            return None;
+        }
+        let mut arguments = Vec::with_capacity(count);
+        for parameter in 0..count {
+            let name = &self.checked.types.classes[class].type_parameters[parameter].name;
+            let (_, one) = ours.iter().find(|(given, _)| given == name)?;
+            let (_, other) = theirs.iter().find(|(given, _)| given == name)?;
+            let joined = self.join(one, other, Span::default()).ok()?;
+            if matches!(joined, CType::Dynamic(_)) && joined != *one && joined != *other {
+                return None;
+            }
+            arguments.push(joined);
+        }
+        let joined = self.generic_instance(class, arguments)?;
+        let fields = self.instances[joined].fields.clone();
+        let converts = [*a, *b].into_iter().all(|instance| {
+            let from = &self.instances[instance].fields;
+            from.len() == fields.len()
+                && from
+                    .iter()
+                    .zip(&fields)
+                    .all(|(from, to)| self.field_converts(from, to))
+        });
+        converts.then_some(CType::Class(joined))
+    }
+
+    /// Whether `convert` can make a field of type `to` from one of type
+    /// `from`.
+    fn field_converts(&self, from: &CType, to: &CType) -> bool {
+        match (from, to) {
+            (CType::Never, _) => true,
+            (CType::List(from), CType::List(_)) if **from == CType::Never => true,
+            (CType::Set(from), CType::Set(_)) if **from == CType::Never => true,
+            (CType::Map(from, _), CType::Map(..)) if **from == CType::Never => true,
+            (CType::Map(from_key, from), CType::Map(to_key, to)) => {
+                self.list_items_convert(from_key, to_key) && self.list_items_convert(from, to)
+            }
+            (CType::Optional(from), CType::Optional(to)) => self.field_converts(from, to),
+            (from, CType::Optional(to)) if *from != CType::None => self.field_converts(from, to),
+            _ => self.list_items_convert(from, to),
+        }
     }
 
     /// Converts an owned class value or shape value to a shape value.
@@ -233,6 +300,61 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             other => Err(self.unsupported_conversion(&other, &ty, span)),
         }
+    }
+
+    /// `ptr convert(ptr object)`: a copy of an owned object of the instance
+    /// `from` as one of `to`, another instance of its class, with each field
+    /// converted. A function rather than code in place, as a class can hold
+    /// others of its own (`Node<Int>` in a `Node<Int?>`).
+    pub(super) fn class_conversion(
+        &mut self,
+        from: usize,
+        to: usize,
+        span: Span,
+    ) -> Result<FunctionValue<'ctx>> {
+        if let Some(function) = self.class_conversions.get(&(from, to)) {
+            return Ok(*function);
+        }
+        let pointer = self.pointer_type();
+        let function_type = pointer.fn_type(&[pointer.into()], false);
+        let name = self.fresh("convert.class");
+        let function = self
+            .module
+            .add_function(&name, function_type, Some(Linkage::Private));
+        self.class_conversions.insert((from, to), function);
+        let saved = self.builder.get_insert_block();
+        self.begin_function(function, Returns::Known(CType::Class(to)));
+        let written = self.write_class_conversion(function, from, to, span);
+        self.end_function();
+        if let Some(block) = saved {
+            self.builder.position_at_end(block);
+        }
+        written?;
+        Ok(function)
+    }
+
+    fn write_class_conversion(
+        &mut self,
+        function: FunctionValue<'ctx>,
+        from: usize,
+        to: usize,
+        span: Span,
+    ) -> Result<()> {
+        let object = function
+            .get_nth_param(0)
+            .expect("the object")
+            .into_pointer_value();
+        let layout = self.instances[from].llvm;
+        let mut fields = Vec::new();
+        for (index, ty) in self.instances[from].fields.clone().into_iter().enumerate() {
+            let value = self.load_field(layout, object, index as u32 + 2)?;
+            self.retain(value, &ty)?;
+            fields.push(Value { value, ty });
+        }
+        self.release(object.into(), &CType::Class(from))?;
+        let copy = self.build_object(to, fields, span)?;
+        self.builder.build_return(Some(&copy.value))?;
+        Ok(())
     }
 
     /// Copies an object into its class's default instance when it is

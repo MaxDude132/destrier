@@ -528,6 +528,9 @@ pub struct Generator<'ctx, 'program> {
     /// Functions turning the table of one shape into the table of another,
     /// filled in once every class that can reach them is known.
     dynamic_conversions: HashMap<(usize, usize), FunctionValue<'ctx>>,
+    /// The functions copying an object into another instance of its class
+    /// (see `class_conversion`).
+    class_conversions: HashMap<(InstanceId, InstanceId), FunctionValue<'ctx>>,
     /// The id a shape's table holds for an instance: the first instance of
     /// its class with the same field layout (see `Generator::instance_key`).
     layout_keys: HashMap<usize, usize>,
@@ -712,6 +715,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             dynamic_enums: HashMap::default(),
             vtables: HashMap::default(),
             dynamic_conversions: HashMap::default(),
+            class_conversions: HashMap::default(),
             layout_keys: HashMap::default(),
             first_of_layout: HashMap::default(),
             probes: None,
@@ -1235,7 +1239,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             (CType::Optional(inner), CType::Optional(actual)) => {
                 let present = self.extract(value.value, 0)?;
                 let payload = self.extract(value.value, 1)?;
-                let converted = self.convert(
+                let converted = self.convert_when(
+                    (present.into_int_value(), true),
                     Value {
                         value: payload,
                         ty: (**actual).clone(),
@@ -1257,7 +1262,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 let failed = self.extract(value.value, 0)?;
                 let payload = self.extract(value.value, 1)?;
                 let carried = self.extract(value.value, 2)?;
-                let payload = self.convert(
+                let payload = self.convert_when(
+                    (failed.into_int_value(), false),
                     Value {
                         value: payload,
                         ty: (**actual_success).clone(),
@@ -1265,7 +1271,8 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                     success,
                     span,
                 )?;
-                let carried = self.convert(
+                let carried = self.convert_when(
+                    (failed.into_int_value(), true),
                     Value {
                         value: carried,
                         ty: (**actual_error).clone(),
@@ -1347,20 +1354,13 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
                 // the value holds nothing (`Step<Counter, Never>`, built
                 // with no commands, returned as a `Step<Counter, Msg>`): a
                 // copy with each field converted.
-                let actual_layout = self.instances[*actual_instance].llvm;
-                let actual_fields = self.instances[*actual_instance].fields.clone();
-                let object = value.value.into_pointer_value();
-                let mut fields = Vec::new();
-                for (index, ty) in actual_fields.iter().enumerate() {
-                    let field = self.load_field(actual_layout, object, index as u32 + 2)?;
-                    self.retain(field, ty)?;
-                    fields.push(Value {
-                        value: field,
-                        ty: ty.clone(),
-                    });
-                }
-                self.release(value.value, &value.ty)?;
-                Ok(self.build_object(*target_instance, fields, span)?.value)
+                let convert = self.class_conversion(*actual_instance, *target_instance, span)?;
+                Ok(self
+                    .builder
+                    .build_call(convert, &[value.value.into()], "")?
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("an object"))
             }
             (CType::Unit, _) => {
                 // A value thrown away where Unit is expected.
@@ -1369,6 +1369,43 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             }
             _ => Err(self.unsupported_conversion(&value.ty, target, span)),
         }
+    }
+
+    /// Converts what a `T?` or a `T ! E` holds, if it holds it: when `test`
+    /// is `wanted`. What it does not hold is all zero, and converting a
+    /// list, a map or an object reads it.
+    fn convert_when(
+        &mut self,
+        (test, wanted): (IntValue<'ctx>, bool),
+        value: Value<'ctx>,
+        target: &CType,
+        span: Span,
+    ) -> Result<BasicValueEnum<'ctx>> {
+        if value.ty == *target || !value.ty.is_counted() {
+            return self.convert(value, target, span);
+        }
+        if let Some(known) = test.get_zero_extended_constant() {
+            return if (known != 0) == wanted {
+                self.convert(value, target, span)
+            } else {
+                Ok(self.zero(target))
+            };
+        }
+        let start = self.current_block();
+        let function = start.get_parent().expect("the block is in a function");
+        let held = self.context.append_basic_block(function, "convert.held");
+        let done = self.context.append_basic_block(function, "convert.done");
+        let (then, otherwise) = if wanted { (held, done) } else { (done, held) };
+        self.builder
+            .build_conditional_branch(test, then, otherwise)?;
+        self.builder.position_at_end(held);
+        let converted = self.convert(value, target, span)?;
+        let end = self.current_block();
+        self.builder.build_unconditional_branch(done)?;
+        self.builder.position_at_end(done);
+        let phi = self.builder.build_phi(self.llvm_type(target), "")?;
+        phi.add_incoming(&[(&converted, end), (&self.zero(target), start)]);
+        Ok(phi.as_basic_value())
     }
 
     /// Whether a list's items can be copied into a list of `to` items:
