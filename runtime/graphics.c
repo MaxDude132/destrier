@@ -9125,6 +9125,41 @@ static bool graphics_upload_atlas(void) {
     return grown;
 }
 
+// Android takes a window's surface back from a thread of its own, at any
+// time, and may give another before the loop hears of it: SDL says nothing
+// of a pause whose resume came before the loop asked for events. A surface
+// is used with this lock held, which the activity takes before it lets
+// Android have the surface back (`nativeSurface`).
+static pthread_mutex_t graphics_surface_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t graphics_surface_came = PTHREAD_COND_INITIALIZER;
+// Whether the main window has a surface to draw on now, and whether
+// `gpu.surface` was made from one taken back since.
+static bool graphics_surface_there = true;
+static bool graphics_surface_lost = false;
+
+// Lets go of the main window's surface if Android took it back (the lock
+// held).
+static void graphics_drop_lost_surface(void) {
+    if (graphics_surface_lost && gpu.surface != NULL) {
+        wgpu.SurfaceRelease(gpu.surface);
+        gpu.surface = NULL;
+    }
+    graphics_surface_lost = false;
+}
+
+// Whether `gpu.surface` can still be drawn on. wgpu-native ends the program
+// when it is told to configure one that cannot.
+static bool graphics_surface_works(void) {
+    WGPUSurfaceCapabilities capabilities = {0};
+    if (wgpu.SurfaceGetCapabilities(gpu.surface, gpu.adapter, &capabilities) !=
+        WGPUStatus_Success) {
+        return false;
+    }
+    bool works = capabilities.formatCount > 0;
+    wgpu.SurfaceCapabilitiesFreeMembers(capabilities);
+    return works;
+}
+
 // The multisampled color and depth textures for the current size.
 static void graphics_size_textures(void) {
     if (gpu.color != NULL) {
@@ -9162,7 +9197,16 @@ static void graphics_size_textures(void) {
         graphics_blit_from(view);
         wgpu.TextureViewRelease(view);
     }
-    if (gpu.surface == NULL) {
+    pthread_mutex_lock(&graphics_surface_lock);
+    graphics_drop_lost_surface();
+    if (graphics_phone && gpu.surface != NULL && !graphics_surface_works()) {
+        wgpu.SurfaceRelease(gpu.surface);
+        gpu.surface = NULL;
+    }
+    if (gpu.surface == NULL && graphics_phone) {
+        // A phone's app without a surface draws nothing until it has one
+        // (graphics_renew_surface).
+    } else if (gpu.surface == NULL) {
         if (gpu.target != NULL) {
             wgpu.TextureRelease(gpu.target);
         }
@@ -9183,6 +9227,7 @@ static void graphics_size_textures(void) {
         };
         wgpu.SurfaceConfigure(gpu.surface, &configuration);
     }
+    pthread_mutex_unlock(&graphics_surface_lock);
 }
 
 // The main window's width in logical pixels (0: as many as it has pixels).
@@ -10957,6 +11002,16 @@ static char *graphics_pasted(void) {
 // ----- Phones: answers from other threads, safe areas, hiding, the back
 // button, notifications ------------------------------------------------------------
 
+// Wakes the loop, from any thread.
+static void graphics_wake(void) {
+    if (sdl.PushEvent != NULL) {
+        SDLEvent wake;
+        memset(&wake, 0, sizeof wake);
+        wake.type = SDL_EVENT_USER_TYPE;
+        sdl.PushEvent(&wake);
+    }
+}
+
 // Hands `event` (allocated, freed once sent) to the loop from any thread,
 // and wakes the loop.
 static void graphics_answer_later(char *event) {
@@ -10964,12 +11019,7 @@ static void graphics_answer_later(char *event) {
     graphics_answers = realloc(graphics_answers, sizeof(char *) * (graphics_answer_count + 1));
     graphics_answers[graphics_answer_count++] = event;
     pthread_mutex_unlock(&graphics_fetch_lock);
-    if (sdl.PushEvent != NULL) {
-        SDLEvent wake;
-        memset(&wake, 0, sizeof wake);
-        wake.type = SDL_EVENT_USER_TYPE;
-        sdl.PushEvent(&wake);
-    }
+    graphics_wake();
 }
 
 // The window's safe area as the end of a "start" or "resize" event: how
@@ -11105,6 +11155,25 @@ Java_org_destrier_app_DestrierActivity_nativeBack(JNIEnv *env, jclass class) {
     (void)env;
     (void)class;
     graphics_answer_later(strdup("back"));
+}
+
+// The window has a surface, or is about to lose it: Android may only have
+// it back once nothing draws on it, so this waits for the frame being drawn.
+__attribute__((visibility("default"))) JNIEXPORT void JNICALL
+Java_org_destrier_app_DestrierActivity_nativeSurface(JNIEnv *env, jclass class, jboolean there) {
+    (void)env;
+    (void)class;
+    pthread_mutex_lock(&graphics_surface_lock);
+    graphics_surface_there = there;
+    if (there) {
+        pthread_cond_broadcast(&graphics_surface_came);
+    } else {
+        graphics_surface_lost = true;
+    }
+    pthread_mutex_unlock(&graphics_surface_lock);
+    if (there && graphics_window_open) {
+        graphics_wake();
+    }
 }
 
 // How many times the app was hidden, or -1 when there is no app to wait for
@@ -14457,6 +14526,23 @@ static WGPUSurface graphics_window_surface(SDLWindow *window) {
     return wgpu.InstanceCreateSurface(gpu.instance, &surface);
 }
 
+// Makes the surface of a phone's window again when Android took the last
+// one back and gave another, or the app comes back. Whether it did: the
+// frame must then be drawn, even if it is as the last one.
+static bool graphics_renew_surface(SDLWindow *window) {
+    pthread_mutex_lock(&graphics_surface_lock);
+    graphics_drop_lost_surface();
+    bool renewed = gpu.surface == NULL && graphics_surface_there;
+    if (renewed) {
+        gpu.surface = graphics_window_surface(window);
+    }
+    pthread_mutex_unlock(&graphics_surface_lock);
+    if (renewed) {
+        graphics_size_textures();
+    }
+    return renewed;
+}
+
 // ----- Other windows (`App.windows`) ------------------------------------------------
 //
 // On the desktop, the app's other windows are windows of their own. The
@@ -14957,6 +15043,11 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
 #else
     graphics_access_start(sdl.GetPointerProperty(properties, "SDL.window.cocoa.window", NULL));
 #endif
+    pthread_mutex_lock(&graphics_surface_lock);
+    while (!graphics_surface_there) {
+        pthread_cond_wait(&graphics_surface_came, &graphics_surface_lock);
+    }
+    graphics_surface_lost = false;
     gpu.surface = graphics_window_surface(window);
     graphics_start_gpu();
     WGPUSurfaceCapabilities capabilities = {0};
@@ -14972,6 +15063,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         }
     }
     wgpu.SurfaceCapabilitiesFreeMembers(capabilities);
+    pthread_mutex_unlock(&graphics_surface_lock);
     graphics_start_pipelines();
     int pixel_width = 0, pixel_height = 0, width = 0, height = 0;
     sdl.GetWindowSizeInPixels(window, &pixel_width, &pixel_height);
@@ -15007,6 +15099,8 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
     bool changed = true;
     // The window must be drawn, even with the frame it shows.
     bool again = true;
+    // Whether a phone's app is in the background, where it draws nothing.
+    bool away = false;
     // When a frame was last shown, and how long frames take to come: how
     // long an app waits after one that is as the one before.
     uint64_t shown = 0;
@@ -15074,6 +15168,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             case SDL_EVENT_DID_ENTER_BACKGROUND_TYPE:
                 // The surface goes with the window Android gave: none is
                 // drawn on until the app comes back.
+                away = true;
                 if (graphics_phone && gpu.surface != NULL) {
                     wgpu.SurfaceRelease(gpu.surface);
                     gpu.surface = NULL;
@@ -15084,10 +15179,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
                 }
                 break;
             case SDL_EVENT_DID_ENTER_FOREGROUND_TYPE:
-                if (graphics_phone && gpu.surface == NULL) {
-                    gpu.surface = graphics_window_surface(window);
-                    graphics_size_textures();
-                }
+                away = false;
                 if (graphics_hidden) {
                     graphics_hidden = false;
                     snprintf(event, sizeof event, "shown");
@@ -15307,6 +15399,16 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             changed = true;
         }
         last = now;
+        if (graphics_phone && !away) {
+            if (graphics_renew_surface(window)) {
+                changed = again = true;
+            }
+            if (gpu.surface == NULL && sdl.DelayNS != NULL) {
+                // Between two surfaces: the next one comes shortly, or SDL
+                // tells that the app goes away.
+                sdl.DelayNS(4000000);
+            }
+        }
         if (!changed || gpu.width == 0 || gpu.height == 0 || gpu.surface == NULL) {
             continue;
         }
@@ -15331,6 +15433,13 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             continue;
         }
         double work = (double)(sdl.GetTicksNS() - now);
+        pthread_mutex_lock(&graphics_surface_lock);
+        if (graphics_surface_lost) {
+            // Android took the surface back since: drawn on the next one.
+            pthread_mutex_unlock(&graphics_surface_lock);
+            changed = again = true;
+            continue;
+        }
         WGPUSurfaceTexture next = {0};
         wgpu.SurfaceGetCurrentTexture(gpu.surface, &next);
         if (next.status != WGPUSurfaceGetCurrentTextureStatus_SuccessOptimal &&
@@ -15338,6 +15447,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
             if (next.texture != NULL) {
                 wgpu.TextureRelease(next.texture);
             }
+            pthread_mutex_unlock(&graphics_surface_lock);
             graphics_size_textures();
             changed = again = true;
             continue;
@@ -15357,6 +15467,7 @@ static void graphics_run_here(String *text, Closure *handler, Adapter1 adapter) 
         wgpu.SurfacePresent(gpu.surface);
         wgpu.TextureViewRelease(view);
         wgpu.TextureRelease(next.texture);
+        pthread_mutex_unlock(&graphics_surface_lock);
         graphics_others_follow(true);
         graphics_others_draw();
     }

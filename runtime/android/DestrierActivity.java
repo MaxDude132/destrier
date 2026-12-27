@@ -7,6 +7,8 @@
 //   Android 13, onBackPressed before);
 // - the app's `on_hide` done before the activity pauses (Android may end a
 //   paused app at any time), for up to two seconds;
+// - the surface the program draws on told as it comes and goes
+//   (createSDLSurface): Android has it back once the program is done with it;
 // - local notifications (`notify_at`), through DestrierAlarms, and the
 //   permission to show them (Android 13 and later ask the person);
 // - haptics (`haptic`), the share sheet (`share`, its files lent through
@@ -19,6 +21,7 @@ package org.destrier.app;
 import android.Manifest;
 import android.app.NotificationManager;
 import android.content.ClipData;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
@@ -37,11 +40,13 @@ import android.provider.OpenableColumns;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import android.view.HapticFeedbackConstants;
+import android.view.SurfaceHolder;
 import android.view.View;
 import java.util.ArrayList;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 import org.libsdl.app.SDLActivity;
+import org.libsdl.app.SDLSurface;
 
 public class DestrierActivity extends SDLActivity {
     private static final int NOTIFICATIONS_ASKED = 0x5e57;
@@ -51,6 +56,7 @@ public class DestrierActivity extends SDLActivity {
 
     // The program's side (runtime/graphics.c).
     static native void nativeBack();
+    static native void nativeSurface(boolean there);
     static native long nativeHiddenTicket();
     static native void nativeWaitHidden(long ticket, int milliseconds);
     static native void nativeNotificationsAnswer(int ticket, boolean allowed);
@@ -129,6 +135,34 @@ public class DestrierActivity extends SDLActivity {
             // The program did not load.
         }
         opened(getIntent());
+    }
+
+    // SDL's surface, telling the program when Android gives and takes it.
+    // It does so on this thread while the program draws on its own, and SDL
+    // drops a pause followed by a resume while the program is busy.
+    @Override
+    protected SDLSurface createSDLSurface(Context context) {
+        return new SDLSurface(context) {
+            @Override
+            public void surfaceCreated(SurfaceHolder holder) {
+                super.surfaceCreated(holder);
+                tell(true);
+            }
+
+            @Override
+            public void surfaceDestroyed(SurfaceHolder holder) {
+                tell(false);
+                super.surfaceDestroyed(holder);
+            }
+
+            private void tell(boolean there) {
+                try {
+                    nativeSurface(there);
+                } catch (UnsatisfiedLinkError error) {
+                    // The program did not load: nothing draws.
+                }
+            }
+        };
     }
 
     @Override

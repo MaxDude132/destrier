@@ -1,0 +1,88 @@
+// What an optional or a result holds is converted only when it is there: a
+// `List<Int>?` that is absent, used as a `List<Int?>?`.
+class Cat {
+    name: String
+    lives: Int
+}
+
+class Dog {
+    name: String
+}
+
+class Box<T> {
+    value: T
+}
+
+fun lists(built: Bool, given: List<Int>?, other: List<Int?>?) -> List<Int?>? {
+    if built { given } else { other }
+}
+
+fun maps(built: Bool, given: Map<String, Int>?, other: Map<String, Int?>?) -> Map<String, Int?>? {
+    if built { given } else { other }
+}
+
+fun boxes(built: Bool, given: Box<Int>?, other: Box<Int?>?) -> Box<Int?>? {
+    if built { given } else { other }
+}
+
+fun pets(cats: Bool, some: List<Cat>?, others: List<Dog>?) -> List<{ name: String }>? {
+    if cats { some } else { others }
+}
+
+fun read(known: Bool) -> List<Int> ! String {
+    if known { [1] } else { fail "not known" }
+}
+
+fun widened(known: Bool) -> List<Int?> ! String {
+    read(known)
+}
+
+fun text(items: List<Int?>?) -> String {
+    match items {
+        none => "absent"
+        found => "{found}"
+    }
+}
+
+fun told(result: List<Int?> ! String) -> String {
+    match result {
+        Failure(problem) => problem
+        items => "{items}"
+    }
+}
+
+fun name_of(pet: { name: String }) -> String {
+    pet.name
+}
+
+fun names(pets: List<{ name: String }>?) -> String {
+    match pets {
+        none => "no pets"
+        found => found.map(name_of).join(", ")
+    }
+}
+
+print(text(lists(true, none, none)))
+print(text(lists(true, [1, 2], none)))
+print(text(lists(false, none, [none])))
+match maps(true, none, none) {
+    none => print("absent")
+    found => print(found)
+}
+match maps(true, Map("a" -> 1), none) {
+    none => print("absent")
+    found => print(found)
+}
+match boxes(true, none, none) {
+    none => print("absent")
+    found => print(found.value ?? 0)
+}
+match boxes(true, Box(3), none) {
+    none => print("absent")
+    found => print(found.value ?? 0)
+}
+print(names(pets(true, none, none)))
+print(names(pets(true, [Cat("Tom", 9)], none)))
+print(names(pets(false, none, [Dog("Rex")])))
+print(told(widened(true)))
+print(told(widened(false)))

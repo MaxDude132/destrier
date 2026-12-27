@@ -6,10 +6,12 @@
 // back (the Keystore on Android, the Keychain on iOS). It also writes it in
 // `secret.txt` in its folder, where the iOS simulator's test reads it. It
 // asks for a push token, and prints what it got, and each notification
-// that comes (also in `push.txt`).
+// that comes (also in `push.txt`). One for the room `busy` keeps it busy
+// for eight seconds, while the emulator's test leaves it and comes back.
 from files import write_file, append_file
 from ui import App, Ui, Step, column, button, haptic, save_secret, load_secret, ask_push
 from device import Haptic, Push, PushError
+from time import sleep, Duration
 
 enum Msg {
     Tapped
@@ -59,7 +61,12 @@ fun update(taps: Taps, message: Msg) -> Step<Taps, Msg> {
         }
         Msg.Pushed { push } => {
             room = push.data.get("room") ?? "-"
-            Step(tell(taps, "pushed {push.title}|{push.body}|{room}|{push.opened}"))
+            told = tell(taps, "pushed {push.title}|{push.body}|{room}|{push.opened}")
+            if room == "busy" {
+                sleep(Duration.of_seconds(8))
+                print("busy no more")
+            }
+            Step(told)
         }
     }
 }

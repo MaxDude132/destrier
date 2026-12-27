@@ -118,6 +118,33 @@ if ! grep -q "pushed Ann|Hi|7|true" "$work/pushed.txt"; then
     adb logcat -d | grep -iE "destrier|AndroidRuntime" | tail -80
     exit 1
 fi
+# Android takes the app's surface back and gives it another while the app is
+# busy: left and opened again before it asks for events, it is not told of
+# the pause (SDL drops one followed by a resume), and must still draw on the
+# new surface, not the old one.
+adb logcat -c
+adb shell am start -n org.destrier.tap/org.destrier.app.DestrierActivity \
+    --es org.destrier.app.PUSHED "'{\"title\":\"Ann\",\"body\":\"Hi\",\"data\":{\"room\":\"busy\"}}'"
+sleep 1
+adb shell input keyevent KEYCODE_HOME
+sleep 4
+adb shell am start -W -n org.destrier.tap/org.destrier.app.DestrierActivity
+sleep 8
+adb shell input tap "$x" "$y"
+sleep 2
+adb logcat -d > "$work/surface.txt" || true
+grep -E "destrier|SDL|BufferQueue.*abandoned|Fatal signal" "$work/surface.txt" | tail -60
+for step in "surfaceDestroyed()" "surfaceCreated()" "busy no more" "tapped 3"; do
+    if ! grep -qF "$step" "$work/surface.txt"; then
+        echo "the app did not go on with its new surface: no \"$step\" in the log"
+        tail -150 "$work/surface.txt"
+        exit 1
+    fi
+done
+if grep -q "FATAL EXCEPTION\|Fatal signal" "$work/surface.txt"; then
+    echo "the app crashed as its surface was replaced"
+    exit 1
+fi
 # Started again, it reads the secret its taps kept (`save_secret`,
 # encrypted by the Keystore).
 adb shell am force-stop org.destrier.tap
@@ -126,9 +153,9 @@ adb shell am start -W -n org.destrier.tap/org.destrier.app.DestrierActivity
 sleep 8
 adb logcat -d -s destrier:* > "$work/again.txt" || true
 cat "$work/again.txt"
-if ! grep -q "kept secret 2" "$work/again.txt"; then
+if ! grep -q "kept secret 3" "$work/again.txt"; then
     echo "the secret kept by the taps was not read again"
     adb logcat -d | grep -iE "destrier|SDL|AndroidRuntime|Keystore" | tail -80
     exit 1
 fi
-echo "the app runs on Android, taps and the back button reach it, it keeps secrets, and gets push notifications"
+echo "the app runs on Android, taps and the back button reach it, it keeps secrets, gets push notifications, and draws on a new surface"
