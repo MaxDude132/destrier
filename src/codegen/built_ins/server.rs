@@ -144,17 +144,6 @@ impl<'ctx> Generator<'ctx, '_> {
                     ty: CType::String,
                 }
             }
-            "server_fields" => {
-                let text = values[0].clone();
-                let info = self.type_info(&CType::String)?;
-                let fields =
-                    self.call_runtime_value("destrier_server_fields", &[text.value, info.into()])?;
-                self.release(text.value, &CType::String)?;
-                Value {
-                    value: fields,
-                    ty: CType::List(Rc::new(CType::String)),
-                }
-            }
             "server_publish" => {
                 let [topic, text] = <[Value<'ctx>; 2]>::try_from(values).expect("two arguments");
                 self.call_runtime("destrier_server_publish", &[topic.value, text.value])?;

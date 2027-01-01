@@ -33,6 +33,26 @@ impl<'ctx> Generator<'ctx, '_> {
                     ty: CType::String,
                 }
             }
+            "pack_fields" => {
+                let fields = values[0].clone();
+                let text = self.call_runtime_value("destrier_pack_fields", &[fields.value])?;
+                self.release(fields.value, &fields.ty)?;
+                Value {
+                    value: text,
+                    ty: CType::String,
+                }
+            }
+            "unpack_fields" => {
+                let text = values[0].clone();
+                let info = self.type_info(&CType::String)?;
+                let fields =
+                    self.call_runtime_value("destrier_unpack_fields", &[text.value, info.into()])?;
+                self.release(text.value, &CType::String)?;
+                Value {
+                    value: fields,
+                    ty: CType::List(Rc::new(CType::String)),
+                }
+            }
             "json_quoted" => {
                 let text = values[0].clone();
                 let quoted = self.call_runtime_value("destrier_json_quoted", &[text.value])?;

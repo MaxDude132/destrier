@@ -34,6 +34,7 @@ fn kind(built_in: &BuiltIn) -> Kind {
         // Each does as one of another module.
         (_, "url_unescape" | "browser_fetch") => Kind::Network,
         (_, "network_serve") => Kind::Machine,
+        (_, "pack_fields" | "unpack_fields") => Kind::Data,
         (None, _) => Kind::Language,
         (Some("files" | "system" | "updates" | "time" | "random"), _) => Kind::Machine,
         (Some("json" | "regex" | "hashing" | "images" | "zip" | "html"), _) => Kind::Data,

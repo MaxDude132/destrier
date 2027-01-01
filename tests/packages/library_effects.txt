@@ -1045,8 +1045,6 @@ sql.is_list: nothing
 sql.language_literal: nothing
 sql.like_text: nothing
 sql.limits: nothing
-sql.list_item: nothing
-sql.list_items: nothing
 sql.list_place: nothing
 sql.number_parameters: nothing
 sql.number_place: nothing

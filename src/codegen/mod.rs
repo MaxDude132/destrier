@@ -1828,7 +1828,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_system_seed" | "destrier_now" => self.context.i64_type().fn_type(&[], false),
             "destrier_local_zone" => pointer_return.fn_type(&[], false),
             "destrier_string_code" => self.context.i64_type().fn_type(&[pointer], false),
-            "destrier_json_quoted" => pointer_return.fn_type(&[pointer], false),
+            "destrier_json_quoted" | "destrier_pack_fields" => {
+                pointer_return.fn_type(&[pointer], false)
+            }
             "destrier_json_quoted_onto" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_json_tokens" | "destrier_regex_names" => {
                 pointer_return.fn_type(&[pointer, pointer], false)
@@ -2016,7 +2018,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_server_publish" | "destrier_browser_next" | "destrier_graphics_next" => {
                 void.fn_type(&[pointer, pointer], false)
             }
-            "destrier_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_unpack_fields" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_redis_run" => pointer_return.fn_type(&[pointer; 5], false),
             "destrier_redis_listen" => pointer_return.fn_type(&[pointer; 4], false),
             "destrier_redis_follow" => pointer_return.fn_type(&[pointer; 5], false),

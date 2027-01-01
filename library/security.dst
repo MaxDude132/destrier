@@ -160,7 +160,7 @@ fun decode_jwt(token: String, secret: String) -> String ! TokenError {
     // (Other services may write these with a fraction, `1767225600.5`.)
     time = now().unix_seconds().to_float()
     expires = claim_time(claims, "exp")!
-    if expires ?? (time + 1.0) <= time {
+    if expires ?? time + 1.0 <= time {
         fail TokenError("the token has expired")
     }
     starts = claim_time(claims, "nbf")!
@@ -211,29 +211,10 @@ private fun unbase64url(text: String) -> String ! TokenError {
 
 // Runs an operation of the runtime: arguments and results go as fields.
 private fun run(operation: String, arguments: List<String>) -> List<String> ! TokenError {
-    given = arguments.map(field).join("")
-    results = fields(security_run(operation, given))
+    results = unpack_fields(security_run(operation, pack_fields(arguments)))
     if results.get(0) ?? "" == "ok" {
         results.slice(1, results.length())
     } else {
         fail TokenError(results.get(1) ?? "security: unknown error")
     }
-}
-
-// A field: its length in characters, `:`, then the text.
-private fun field(text: String) -> String {
-    "{text.length()}:{text}"
-}
-
-private fun fields(text: String) -> List<String> {
-    fun from(rest: String, found: List<String>) -> List<String> {
-        if rest.is_empty() {
-            return found
-        }
-        colon = rest.index_of(":") ?? return found
-        size = rest.slice(0, colon).to_int() ?? return found
-        end = colon + 1 + size
-        from(rest.slice(end, rest.length()), found.append(rest.slice(colon + 1, end)))
-    }
-    from(text, [])
 }

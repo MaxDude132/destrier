@@ -644,22 +644,11 @@ private fun run(operation: String, arguments: List<String>) -> String {
 }
 
 private fun run_checked(operation: String, arguments: List<String>) -> String ! String {
-    fun field(text: String) -> String {
-        "{text.length()}:{text}"
-    }
-    results = parts(security_run(operation, arguments.map(field).join("")))
+    results = unpack_fields(security_run(operation, pack_fields(arguments)))
     if results.get(0) ?? "" != "ok" {
         fail results.get(1) ?? "unknown error"
     }
     results.get(1) ?? ""
-}
-
-// Length-prefixed fields read back.
-private fun parts(text: String) -> List<String> {
-    colon = text.index_of(":") ?? return []
-    count = text.slice(0, colon).to_int() ?? return []
-    value = text.slice(colon + 1, colon + 1 + count)
-    [value].append_all(parts(text.slice(colon + 1 + count, text.length())))
 }
 
 // A body as text: "" when it is not UTF-8, which no JSON reads.

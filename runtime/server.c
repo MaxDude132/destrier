@@ -341,88 +341,6 @@ static void web_field_c(WebText *text, const char *bytes) {
     web_field(text, bytes, strlen(bytes));
 }
 
-// Reads the field at `*at` (before `end`): sets its bytes and length and
-// moves past it. False when the text is not a field.
-static bool web_read_field(const char **at, const char *end, const char **bytes,
-                           size_t *length) {
-    const char *cursor = *at;
-    size_t size = 0;
-    if (cursor >= end || !isdigit((unsigned char)*cursor)) {
-        return false;
-    }
-    while (cursor < end && isdigit((unsigned char)*cursor)) {
-        size = size * 10 + (size_t)(*cursor - '0');
-        cursor++;
-    }
-    if (cursor >= end || *cursor != ':') {
-        return false;
-    }
-    cursor++;
-    const char *start = cursor;
-    if ((size_t)(end - cursor) < size) {
-        return false;
-    }
-    cursor += size;
-    *bytes = start;
-    *length = (size_t)(cursor - start);
-    *at = cursor;
-    return true;
-}
-
-// `server_fields(text)`: the fields of a text made of fields, as a list of
-// strings (library/server.dst reads requests with it). Stops at the first
-// part that is not a field.
-List *destrier_server_fields(String *text, const TypeInfo *info) {
-    Pieces pieces = {0};
-    const char *at = text->bytes;
-    const char *end = text->bytes + text->length;
-    const char *item;
-    size_t item_length;
-    while (web_read_field(&at, end, &item, &item_length)) {
-        pieces_add(&pieces, info, item, (int64_t)item_length);
-    }
-    return pieces_finish(&pieces, info);
-}
-
-// The fields of a text, as copies.
-typedef struct WebFields {
-    char **items;
-    size_t *lengths;
-    size_t count;
-} WebFields;
-
-static WebFields web_fields(const char *bytes, size_t length) {
-    WebFields fields = {0};
-    const char *at = bytes;
-    const char *end = bytes + length;
-    const char *item;
-    size_t item_length;
-    while (web_read_field(&at, end, &item, &item_length)) {
-        fields.items = realloc(fields.items, (fields.count + 1) * sizeof(char *));
-        fields.lengths = realloc(fields.lengths, (fields.count + 1) * sizeof(size_t));
-        if (fields.items == NULL || fields.lengths == NULL) {
-            out_of_memory();
-        }
-        fields.items[fields.count] = web_copy(item, item_length);
-        fields.lengths[fields.count] = item_length;
-        fields.count++;
-    }
-    return fields;
-}
-
-static void web_fields_free(WebFields *fields) {
-    for (size_t index = 0; index < fields->count; index++) {
-        free(fields->items[index]);
-    }
-    free(fields->items);
-    free(fields->lengths);
-    *fields = (WebFields){0};
-}
-
-static const char *web_field_at(WebFields *fields, size_t index) {
-    return index < fields->count ? fields->items[index] : "";
-}
-
 // ----- The server's state ------------------------------------------------------------
 
 // One server runs at a time.
@@ -436,11 +354,11 @@ static Closure *web_request_answer;
 static Adapter1 web_request_adapter;
 static DestrierTlsServer *web_tls;
 static int web_stop[2] = {-1, -1};
-static WebFields web_mounts;   // alternating: path, folder
+static Fields web_mounts;   // alternating: path, folder
 // Whether the app has middleware: its files then go through it.
 static bool web_layered = false;
-static WebFields web_caches;   // alternating: path, `cache-control`
-static WebFields web_sockets;  // websocket paths, by index
+static Fields web_caches;   // alternating: path, `cache-control`
+static Fields web_sockets;  // websocket paths, by index
 static size_t web_body_limit = WEB_BODY_LIMIT;
 
 // Connections still open, so that stopping waits for them.
@@ -1943,10 +1861,10 @@ static int web_send_response(WebConnection *connection, String *response, bool k
     const char *end = response->bytes + response->length;
     const char *status_text, *reason, *headers, *body;
     size_t status_length, reason_length, headers_length, body_length;
-    if (!web_read_field(&at, end, &status_text, &status_length) ||
-        !web_read_field(&at, end, &reason, &reason_length) ||
-        !web_read_field(&at, end, &headers, &headers_length) ||
-        !web_read_field(&at, end, &body, &body_length)) {
+    if (!field_next(&at, end, &status_text, &status_length) ||
+        !field_next(&at, end, &reason, &reason_length) ||
+        !field_next(&at, end, &headers, &headers_length) ||
+        !field_next(&at, end, &body, &body_length)) {
         web_refuse(connection, 500, "Internal Server Error");
         return 500;
     }
@@ -1958,8 +1876,8 @@ static int web_send_response(WebConnection *connection, String *response, bool k
     const char *headers_end = headers + headers_length;
     const char *name, *value;
     size_t name_length, value_length;
-    while (web_read_field(&header_at, headers_end, &name, &name_length) &&
-           web_read_field(&header_at, headers_end, &value, &value_length)) {
+    while (field_next(&header_at, headers_end, &name, &name_length) &&
+           field_next(&header_at, headers_end, &value, &value_length)) {
         web_head_header(&head, name, name_length, value, value_length);
     }
     return web_head_send(connection, &head, body, body_length, keep_alive);
@@ -2577,7 +2495,7 @@ static size_t web_state_arguments(String *text, char **items, size_t *lengths, s
     size_t count = 0;
     const char *bytes;
     size_t length;
-    while (count < room && web_read_field(&at, end, &bytes, &length)) {
+    while (count < room && field_next(&at, end, &bytes, &length)) {
         items[count] = web_copy(bytes, length);
         lengths[count] = length;
         count++;
@@ -4631,15 +4549,15 @@ bool destrier_server_stream(int64_t connection_word, String *text) {
     }
     if (!connection->stream_started) {
         connection->stream_started = true;
-        WebFields head = web_fields(text->bytes, (size_t)text->length);
+        Fields head = fields_of(text->bytes, (size_t)text->length);
         WebText out = {0};
-        int status = atoi(web_field_at(&head, 0));
+        int status = atoi(field_at(&head, 0));
         if (status < 100 || status > 999) {
             status = 200;
         }
-        const char *reason = web_field_at(&head, 2);
+        const char *reason = field_at(&head, 2);
         web_add_format(&out, "HTTP/1.1 %d %s\r\n", status, reason[0] != '\0' ? reason : "OK");
-        const char *media = web_field_at(&head, 1);
+        const char *media = field_at(&head, 1);
         web_add_header(&out, "content-type", 12, media, strlen(media));
         if (!connection->http10) {
             web_add_c(&out, "transfer-encoding: chunked\r\n");
@@ -4649,7 +4567,7 @@ bool destrier_server_stream(int64_t connection_word, String *text) {
         web_add(&out, "\r\n", 2);
         bool sent = web_send_text(connection, &out);
         free(out.bytes);
-        web_fields_free(&head);
+        fields_free(&head);
         return sent;
     }
     if (text->length == 0 || connection->head_only) {
@@ -4825,40 +4743,40 @@ static bool web_socket_event(WebConnection *connection, size_t index, const char
 
 static bool web_socket_apply(WebConnection *connection, const char *kind, char **state,
                              String *reply) {
-    WebFields step = web_fields(reply->bytes, (size_t)reply->length);
+    Fields step = fields_of(reply->bytes, (size_t)reply->length);
     destrier_release(reply);
     free(*state);
-    *state = copy_text(web_field_at(&step, 0));
-    bool close_now = web_field_at(&step, 1)[0] != '\0';
+    *state = copy_text(field_at(&step, 0));
+    bool close_now = field_at(&step, 1)[0] != '\0';
     bool open = strcmp(kind, "close") != 0;
     const char *lists[4];
     for (int list = 0; list < 4; list++) {
-        lists[list] = web_field_at(&step, 2 + (size_t)list);
+        lists[list] = field_at(&step, 2 + (size_t)list);
     }
     // Topics are joined and left before anything is sent: a client that
     // reads what the reply sends (a welcome) is in its topics by then, so a
     // publish made after that reaches it.
-    WebFields joins = web_fields(lists[1], strlen(lists[1]));
+    Fields joins = fields_of(lists[1], strlen(lists[1]));
     for (size_t item = 0; item < joins.count && strcmp(kind, "close") != 0; item++) {
         web_join(connection, joins.items[item]);
     }
-    web_fields_free(&joins);
-    WebFields leaves = web_fields(lists[2], strlen(lists[2]));
+    fields_free(&joins);
+    Fields leaves = fields_of(lists[2], strlen(lists[2]));
     for (size_t item = 0; item < leaves.count; item++) {
         web_leave(connection, leaves.items[item]);
     }
-    web_fields_free(&leaves);
-    WebFields sends = web_fields(lists[0], strlen(lists[0]));
+    fields_free(&leaves);
+    Fields sends = fields_of(lists[0], strlen(lists[0]));
     for (size_t item = 0; item < sends.count && open; item++) {
         open = web_send_frame(connection, 1, sends.items[item], sends.lengths[item]);
     }
-    web_fields_free(&sends);
-    WebFields publishes = web_fields(lists[3], strlen(lists[3]));
+    fields_free(&sends);
+    Fields publishes = fields_of(lists[3], strlen(lists[3]));
     for (size_t item = 0; item + 1 < publishes.count; item += 2) {
         web_deliver(publishes.items[item], publishes.items[item + 1]);
     }
-    web_fields_free(&publishes);
-    web_fields_free(&step);
+    fields_free(&publishes);
+    fields_free(&step);
     if (close_now && open) {
         web_send_close(connection, 1000);
     }
@@ -4930,17 +4848,17 @@ static bool web_socket_open(WebConnection *connection, WebRequest *request, size
         return false;
     }
     {
-        WebFields step = web_fields(opened->bytes, (size_t)opened->length);
-        const char *refusal = web_field_at(&step, 6);
+        Fields step = fields_of(opened->bytes, (size_t)opened->length);
+        const char *refusal = field_at(&step, 6);
         if (refusal[0] != '\0') {
             String *answer = destrier_string_new(refusal, (int64_t)strlen(refusal));
             web_send_response(connection, answer, false);
             destrier_release(answer);
-            web_fields_free(&step);
+            fields_free(&step);
             destrier_release(opened);
             return false;
         }
-        web_fields_free(&step);
+        fields_free(&step);
     }
     WebText head = {0};
     web_add_format(&head,
@@ -6689,7 +6607,7 @@ static int64_t web_jobs_step(const char *kind, const char *state, char **rest) {
     const char *bytes;
     size_t length;
     int64_t wait = 1000;
-    if (web_read_field(&at, end, &bytes, &length)) {
+    if (field_next(&at, end, &bytes, &length)) {
         char *copy = web_copy(bytes, length);
         wait = web_number(copy);
         free(copy);
@@ -6902,9 +6820,9 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
     web_adapter = adapter;
     web_request_answer = request;
     web_request_adapter = request_adapter;
-    web_mounts = web_fields(files->bytes, (size_t)files->length);
-    web_caches = web_fields(caches->bytes, (size_t)caches->length);
-    web_sockets = web_fields(sockets->bytes, (size_t)sockets->length);
+    web_mounts = fields_of(files->bytes, (size_t)files->length);
+    web_caches = fields_of(caches->bytes, (size_t)caches->length);
+    web_sockets = fields_of(sockets->bytes, (size_t)sockets->length);
 
 #ifdef DESTRIER_WINDOWS
     // Ctrl-C, Ctrl-Break and the console closing stop the server, and so
@@ -7019,9 +6937,9 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
         web_poller = -1;
         destrier_tls_server_end(web_tls);
         web_tls = NULL;
-        web_fields_free(&web_mounts);
-        web_fields_free(&web_caches);
-        web_fields_free(&web_sockets);
+        fields_free(&web_mounts);
+        fields_free(&web_caches);
+        fields_free(&web_sockets);
         pthread_mutex_lock(&web_running_lock);
         web_running = false;
         pthread_mutex_unlock(&web_running_lock);

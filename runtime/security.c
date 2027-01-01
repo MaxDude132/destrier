@@ -62,20 +62,9 @@ static void security_add(SecurityText *text, const char *bytes, size_t length) {
     text->bytes[text->length] = '\0';
 }
 
-static size_t security_characters(const char *bytes, size_t length) {
-    size_t count = 0;
-    for (size_t index = 0; index < length; index++) {
-        if (((unsigned char)bytes[index] & 0xC0) != 0x80) {
-            count++;
-        }
-    }
-    return count;
-}
-
 static void security_field(SecurityText *text, const char *bytes, size_t length) {
     char size[32];
-    int written = snprintf(size, sizeof size, "%zu:", security_characters(bytes, length));
-    security_add(text, size, (size_t)written);
+    security_add(text, size, field_start(size, length));
     security_add(text, bytes, length);
 }
 
@@ -89,26 +78,8 @@ static size_t security_fields(const char *bytes, size_t length, const char **sta
                               size_t *lengths, size_t room) {
     size_t count = 0;
     const char *at = bytes;
-    const char *end = bytes + length;
-    while (at < end && count < room) {
-        char *colon;
-        unsigned long long characters = strtoull(at, &colon, 10);
-        if (colon >= end || *colon != ':') {
-            break;
-        }
-        const char *start = colon + 1;
-        const char *stop = start;
-        while (characters > 0 && stop < end) {
-            stop++;
-            while (stop < end && ((unsigned char)*stop & 0xC0) == 0x80) {
-                stop++;
-            }
-            characters--;
-        }
-        starts[count] = start;
-        lengths[count] = (size_t)(stop - start);
+    while (count < room && field_next(&at, bytes + length, &starts[count], &lengths[count])) {
         count++;
-        at = stop;
     }
     return count;
 }

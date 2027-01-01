@@ -299,13 +299,12 @@ static size_t process_utf8_sequence(const unsigned char *at, size_t room) {
     return length;
 }
 
-// Adds a field: its length in characters, `:`, then the text, each byte
+// Adds a field (`fields.c`), each byte of the text
 // that is not part of well-formed UTF-8 replaced by U+FFFD.
 static void process_field(ProcessText *text, const char *bytes, size_t length) {
     const unsigned char *at = (const unsigned char *)bytes;
     ProcessText clean = {0};
     process_add(&clean, "", 0);
-    size_t characters = 0;
     size_t index = 0;
     while (index < length) {
         size_t sequence = at[index] < 0x80 ? 1 : process_utf8_sequence(at + index, length - index);
@@ -316,11 +315,9 @@ static void process_field(ProcessText *text, const char *bytes, size_t length) {
             process_add(&clean, bytes + index, sequence);
             index += sequence;
         }
-        characters++;
     }
     char size[32];
-    int written = snprintf(size, sizeof size, "%zu:", characters);
-    process_add(text, size, (size_t)written);
+    process_add(text, size, field_start(size, clean.length));
     process_add(text, clean.bytes, clean.length);
     free(clean.bytes);
 }
@@ -331,41 +328,10 @@ static void process_field_c(ProcessText *text, const char *bytes) {
 
 // The fields of `bytes` (as `process_field` writes them), each copied.
 static size_t process_fields(const char *bytes, size_t length, char ***fields) {
-    size_t count = 0;
-    size_t room = 8;
-    *fields = allocate_bytes(room * sizeof(char *));
-    const char *at = bytes;
-    const char *end = bytes + length;
-    while (at < end) {
-        char *colon;
-        unsigned long long characters = strtoull(at, &colon, 10);
-        if (colon >= end || *colon != ':') {
-            break;
-        }
-        const char *start = colon + 1;
-        const char *stop = start;
-        while (characters > 0 && stop < end) {
-            stop++;
-            while (stop < end && ((unsigned char)*stop & 0xC0) == 0x80) {
-                stop++;
-            }
-            characters--;
-        }
-        if (count == room) {
-            room *= 2;
-            *fields = realloc(*fields, room * sizeof(char *));
-            if (*fields == NULL) {
-                out_of_memory();
-            }
-        }
-        size_t size = (size_t)(stop - start);
-        char *field = allocate_bytes(size + 1);
-        memcpy(field, start, size);
-        field[size] = '\0';
-        (*fields)[count++] = field;
-        at = stop;
-    }
-    return count;
+    Fields found = fields_of(bytes, length);
+    free(found.lengths);
+    *fields = found.items;
+    return found.count;
 }
 
 #ifndef DESTRIER_WEB

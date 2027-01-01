@@ -860,24 +860,7 @@ fun limits(driver: String, limit: Int?, skip: Int) -> String {
 // User.id)`): `L` and each value as its length, `:` and itself. The `?` it
 // fills becomes one `?` per value when the condition is added to a query.
 fun encode_list(values: List<String>) -> String {
-    "L" + values.map(list_item).join("")
-}
-
-fun list_item(value: String) -> String {
-    "{value.length()}:{value}"
-}
-
-fun list_items(text: String, done: List<String>) -> List<String> {
-    if text.is_empty() {
-        return done
-    }
-    colon = text.index_of(":") ?? return done
-    size = text.slice(0, colon).to_int() ?? return done
-    start = colon + 1
-    list_items(
-        text.slice(start + size, text.length()),
-        done.append(text.slice(start, start + size)),
-    )
+    "L" + pack_fields(values)
 }
 
 fun is_list(value: String) -> Bool {
@@ -913,7 +896,7 @@ fun expand_from(
     value = values.get(index) ?? return Expanded(text, done)
     piece = pieces.get(index + 1) ?? ""
     if is_list(value) {
-        items = list_items(value.slice(1, value.length()), [])
+        items = unpack_fields(value.slice(1, value.length()))
         places = if items.is_empty() { "NULL" } else { items.map(list_place).join(", ") }
         return expand_from(pieces, values, index + 1, text + places + piece, done.append_all(items))
     }

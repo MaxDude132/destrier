@@ -36,6 +36,7 @@ const RUNTIME: &str = runtime_files!(
     "files.c",
     "values.c",
     "library.c",
+    "fields.c",
     "json.c",
     "http.c",
     "collections.c",
@@ -997,7 +998,6 @@ impl Uses {
                 "destrier_server_run",
                 "destrier_server_publish",
                 "destrier_server_stream",
-                "destrier_server_fields",
                 "destrier_server_reply",
                 "destrier_server_state",
             ]

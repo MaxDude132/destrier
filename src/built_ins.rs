@@ -100,6 +100,10 @@ const fn row(
 /// The body of a request and what comes with it.
 const REQUEST: &str = "(method: String, url: String, headers: String, body: Bytes, milliseconds: Int) -> Bytes ! FileError";
 const CLIENT_REQUEST: &str = "(client: Int, method: String, url: String, headers: String, body: Bytes, milliseconds: Int) -> Bytes ! FileError";
+/// The modules that give an operation of the runtime several texts at once.
+const FIELDS: &[&str] = &[
+    "security", "server", "oauth", "mail", "push", "storage", "log", "system", "updates", "sql",
+];
 /// An operation of a part of the runtime with several, and its fields.
 const OPERATION: &str = "(operation: String, arguments: String) -> String";
 /// One of the program's own libraries of code, applied to bytes.
@@ -174,6 +178,10 @@ pub const BUILT_INS: &[BuiltIn] = &[
     row("json_decode", &["json"], Private, "(text: String, like: any) -> as like", Nothing, &[]),
     row("json_token_position", &["json"], Private, "(text: String, index: Int) -> Int", Nothing, &[]),
 
+    // Texts as one, for an operation of the runtime (`runtime/fields.c`).
+    row("pack_fields", FIELDS, Private, "(fields: List<String>) -> String", Nothing, &[]),
+    row("unpack_fields", FIELDS, Private, "(text: String) -> List<String>", Nothing, &[]),
+
     row("regex_run", &["regex"], Private, "(pattern: String, text: String, start: Int, mode: Int) -> List<Int>", Nothing, &[]),
     row("regex_error", &["regex"], Private, "(pattern: String) -> String", Nothing, &[]),
     row("regex_names", &["regex"], Private, "(pattern: String) -> List<String>", Nothing, &[]),
@@ -210,7 +218,6 @@ pub const BUILT_INS: &[BuiltIn] = &[
         sockets: String, body_limit: Int, answer: fun(request: String) -> String, request: fun(request: Int) -> String) -> String", Barrier, &[Network]),
     row("server_publish", &["server"], Private, "(topic: String, text: String) -> ()", State("#topics"), &[]),
     row("server_stream", &["server"], Private, "(connection: Int, text: String) -> Bool", State("#stream"), &[]),
-    row("server_fields", &["server"], Private, "(text: String) -> List<String>", Nothing, &[]),
     // The request being answered: never changed while its handler runs. Its
     // reply is kept apart for the runtime.
     row("server_request_text", &["server"], Private, "(request: Int, part: Int) -> String", Nothing, &[]),

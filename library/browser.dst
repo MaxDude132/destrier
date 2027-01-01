@@ -3819,7 +3819,10 @@ private fun attributes_text<M>(attributes: List<Attribute<M>>) -> String {
     fun shown(found: String, each: Attribute<M>) -> String {
         found +
             (match each {
-                Attribute.Property { name, value } => " {name}=\"{escape(safe_value(name, value))}\""
+                Attribute.Property {
+                    name,
+                    value,
+                } => " {name}=\"{escape(safe_value(name, value))}\""
                 Attribute.Flag { name, on } => if on { " {name}" } else { "" }
                 Attribute.Event { name, handler } => ""
             })

@@ -444,33 +444,7 @@ static int log_output_of(const char *name) {
                                        : LOG_STANDARD;
 }
 
-// Fields as the library writes them: each its length in characters, `:`,
-// then the text. Gives how many were read into `fields` (each malloc'd).
-static size_t log_fields(const char *bytes, size_t length, char **fields, size_t room) {
-    size_t count = 0;
-    const char *at = bytes;
-    const char *end = bytes + length;
-    while (at < end && count < room) {
-        char *colon;
-        unsigned long long characters = strtoull(at, &colon, 10);
-        if (colon >= end || *colon != ':') {
-            break;
-        }
-        const char *start = colon + 1;
-        const char *stop = start;
-        while (characters > 0 && stop < end) {
-            stop++;
-            while (stop < end && ((unsigned char)*stop & 0xC0) == 0x80) {
-                stop++;
-            }
-            characters--;
-        }
-        fields[count] = strndup(start, (size_t)(stop - start));
-        count++;
-        at = stop;
-    }
-    return count;
-}
+static size_t fields_into(const char *bytes, size_t length, char **fields, size_t room);
 
 // The server's logger (`Server(logger = ...)`), set by `log_run("server",
 // ...)` before it serves; `log_server_on` is false with `logger = none`.
@@ -497,7 +471,7 @@ static void report_logged(const char *logger, const char *message, const LogFiel
 String *destrier_log_run(String *operation, String *arguments) {
     char *fields[LOG_FIELD_ROOM] = {0};
     size_t count =
-        log_fields(arguments->bytes, (size_t)arguments->length, fields, LOG_FIELD_ROOM);
+        fields_into(arguments->bytes, (size_t)arguments->length, fields, LOG_FIELD_ROOM);
     bool server = strcmp(operation->bytes, "server") == 0;
     size_t fixed = server ? 5 : 6;
     if (server && count < fixed) {
