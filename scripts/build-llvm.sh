@@ -24,10 +24,15 @@ if [ ! -d "$source" ]; then
         "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/$source.tar.xz"
     # The archive of the release, whatever the download gives.
     sum=0b58557a6d32ceee97c8d533a59b9212d87e0fc4d2833924eb6c611247db2f2a
+    # (By hand: macOS has a `sha256sum` whose `-c` is not the same.)
     if command -v sha256sum > /dev/null; then
-        echo "$sum  $source.tar.xz" | sha256sum -c
+        found=$(sha256sum "$source.tar.xz" | cut -d ' ' -f 1)
     else
-        echo "$sum  $source.tar.xz" | shasum -a 256 -c
+        found=$(shasum -a 256 "$source.tar.xz" | cut -d ' ' -f 1)
+    fi
+    if [ "$found" != "$sum" ]; then
+        echo "$source.tar.xz is not the file expected: its SHA-256 is $found" >&2
+        exit 1
     fi
     tar -xJf "$source.tar.xz" "$source/llvm" "$source/cmake" "$source/third-party"
 fi
