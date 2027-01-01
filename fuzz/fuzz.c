@@ -21,6 +21,7 @@
 #include "../runtime/files.c"
 #include "../runtime/values.c"
 #include "../runtime/library.c"
+#include "../runtime/fields.c"
 #include "../runtime/json.c"
 #include "../runtime/http.c"
 #include "../runtime/collections.c"
