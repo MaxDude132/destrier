@@ -25,6 +25,7 @@ export DESTRIER_RUNTIME_WHOLE=1 DESTRIER_CACHE=off
 
 check() {
     echo "$*"
+    rm -rf "$work/program"  # (a page is a folder)
     "$dst" build -o "$work/program" "$@" < /dev/null
 }
 
