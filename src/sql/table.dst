@@ -1,0 +1,603 @@
+// What `dst` adds to a program for each of its tables: the class of its rows
+// and the class of its queries. `#` keeps these names apart from a program's
+// own, `$class` stands for the table's class, `$query` for its queries' and
+// `$sql` for the `sql` module. The other gaps are filled by
+// `src/sql/table.rs` (see `src/templates.rs`).
+
+//// row
+class $class {
+    $columns
+    // The rows the query that read this row gave (`runtime/sql.c`, "Rows
+    // read together"); none for a row read alone or made by the program.
+    batch#: String? = none
+
+    $methods
+}
+
+//// variant_as_text
+fun ${name}_text#(value: $ty) -> String {
+    text = $to_json(value)
+    if text.starts_with("\"") { text.slice(1, text.length() - 1) } else { text }
+}
+
+fun ${name}_value#(text: String) -> $ty {
+    json_text = if text.starts_with("\{") { text } else { "\"{text}\"" }
+    match $parse<$ty>(json_text) {
+        Failure(error) => panic("column $name: {error.message}")
+        value => value
+    }
+}
+
+fun ${name}_optional_text#(value: $ty?) -> String? {
+    match value {
+        none => none
+        present => $class.${name}_text#(present)
+    }
+}
+
+fun ${name}_optional_value#(text: String?) -> $ty? {
+    match text {
+        none => none
+        present => $class.${name}_value#(present)
+    }
+}
+
+//// read
+fun read#(rows: $sql.Rows, row: Int) -> $class ! $sql.SqlError {
+    $class.read_in#(rows, row, none)
+}
+
+fun read_in#(rows: $sql.Rows, row: Int, batch: String?) -> $class ! $sql.SqlError {
+    $class($reads_of, batch# = batch)
+}
+
+fun read_all#(rows: $sql.Rows, index: Int, done: List<$class>) -> List<$class> ! $sql.SqlError {
+    batch: String? = if index == 0 && rows.count > 1 { $sql.sql_batch_new("sql.Rows", rows, $slots) } else { none }
+    $class.read_each#(rows, index, done, batch)
+}
+
+fun read_each#(rows: $sql.Rows, index: Int, done: List<$class>, batch: String?) -> List<$class> ! $sql.SqlError {
+    if index >= rows.count {
+        return done
+    }
+    row = $class.read_in#(rows, index, batch)!
+    $class.read_each#(rows, index + 1, done.append(row), batch)
+}
+
+//// query
+fun query#() -> $query {
+    $query("", [], "", none, 0, none, [])
+}
+
+//// on_query
+fun $signature -> $query {
+    $class.query#().$call
+}
+
+//// read_query
+fun $name() -> $result ! $error {
+    $class.query#().$name()
+}
+
+//// get
+fun get#(condition: String, values: List<String>) -> $class ! $error {
+    $class.query#().filter#(condition, values).get#()
+}
+
+//// language
+fun language(code: String) -> $query {
+    $class.query#().language(code)
+}
+
+//// create
+fun create($parameters) -> $class ! $error {
+    rows# = $call!
+    $class.read#(rows#, 0)
+}
+
+//// create_translated
+fun create($parameters) -> $class ! $error {
+    $class.check_translations#($names)!
+    rows# = $call!
+    created# = $class.read#(rows#, 0)!
+    $class.write_translations#(created#.id, $names)!
+    $class.by_id#(created#.id)
+}
+
+//// create_all
+fun row_text#($parameters) -> List<String> {
+    [$values]
+}
+
+fun create_all#(rows: List<List<String>>, start: Int) -> Unit ! $error {
+    part = rows.slice(start, start + $size)
+    if part.length() == 0 {
+        return ()
+    }
+    if part.length() == 1 || $database.driver#() == "redis" {
+        $class.create_each#(part, 0)!
+    } else {
+        match $class.create_part#(part) {
+            Failure(_) => $class.create_each#(part, 0)!
+            _ => ()
+        }
+    }
+    $class.create_all#(rows, start + $size)!
+}
+
+fun create_part#(part: List<List<String>>) -> Unit ! $error {
+    $several!
+    ()
+}
+
+fun create_each#(rows: List<List<String>>, index: Int) -> Unit ! $error {
+    row = rows.get(index) ?? return ()
+    $one!
+    $class.create_each#(rows, index + 1)!
+}
+
+//// create_or_update
+fun create_or_update($parameters) -> $class ! $error {
+    rows# = $call!
+    $class.read#(rows#, 0)
+}
+
+//// version
+fun version#() -> Int ! $error {
+    $version
+}
+
+//// by_id
+fun by_id#(id: Int) -> $class ! $error {
+    rows = $call!
+    if rows.count == 0 {
+        fail $sql.SqlError($short, "no $what has id {id}")
+    }
+    found = $class.read#(rows, 0)!
+    translated = $translated
+    translated.first() ?? fail $sql.SqlError($short, "no $what has id {id}")
+}
+
+//// fetch_many
+fun fetch_many#(ids: List<Int>) -> $fetched {
+    empty: Map<Int, $class> = Map()
+    version = match $class.version#() {
+        Failure(_) => return $fetched(empty, -1)
+        version => version
+    }
+    match $class.fetch_parts#(ids, 0, empty) {
+        Failure(_) => $fetched(empty, -1)
+        found => $fetched(found, version)
+    }
+}
+
+fun fetch_parts#(all: List<Int>, start: Int, done: Map<Int, $class>) -> Map<Int, $class> ! $error {
+    if start >= all.length() {
+        return done
+    }
+    ids = all.slice(start, start + 10000)
+    rows = $call!
+    list = $class.read_all#(rows, 0, [])!
+    found = $translated
+    $class.fetch_parts#(all, start + 10000, $class.by_ids#(found, 0, done))
+}
+
+fun by_ids#(rows: List<$class>, index: Int, done: Map<Int, $class>) -> Map<Int, $class> {
+    row = rows.get(index) ?? return done
+    $class.by_ids#(rows, index + 1, done.with(row.id, row))
+}
+
+//// save
+fun save() -> $class ! $error {
+    rows = $call!
+    if rows.count == 0 {
+        fail $sql.SqlError($short, "no $what has id {self.id}")
+    }
+    $class.read#(rows, 0)
+}
+
+//// update_row
+rows = $call!
+if rows.count == 0 {
+    fail $sql.SqlError($short, "no $what has id {self.id}")
+}
+
+//// save_translated
+fun save() -> $class ! $error {
+    $class.check_translations#($names)!
+    $update
+    $class.write_translations#(self.id, $names)!
+    $class.by_id#(self.id)
+}
+
+//// delete
+fun delete() -> Int ! $error {
+    rows# = $call!
+    rows#.changed
+}
+
+//// translate
+fun translate($parameters) -> $class ! $error {
+    $class.known_language#(language)!
+    $call!
+    $class.by_id#(self.id)
+}
+
+//// ids
+fun cells#id(rows: $sql.Rows, index: Int, done: List<Int>) -> List<Int> {
+    if index >= rows.count {
+        return done
+    }
+    next = match rows.int(index, 0) {
+        Failure(_) => done
+        found => done.append(found)
+    }
+    $class.cells#id(rows, index + 1, next)
+}
+
+//// reference
+fun cells#$name(rows: $sql.Rows, index: Int, done: List<Int>) -> List<Int> {
+    if index >= rows.count {
+        return done
+    }
+    next = match rows.$cell(index, $column_index) {
+        Failure(_) => done
+        found => $add
+    }
+    $class.cells#$name(rows, index + 1, next)
+}
+
+fun batch#$name(batch: String) -> $target_fetched? {
+    $sql.sql_batch_get("$fetched_full", batch, $slot) ?? $class.load#$name(batch)
+}
+
+fun load#$name(batch: String) -> $target_fetched? {
+    if !$sql.sql_batch_claim(batch, $slot) {
+        return $sql.sql_batch_get("$fetched_full", batch, $slot)
+    }
+    rows = match $sql.sql_batch_get("sql.Rows", batch, 0) {
+        none => {
+            $sql.sql_batch_drop(batch, $slot)
+            return none
+        }
+        found => found
+    }
+    fetched = $target.fetch_many#($class.cells#$name(rows, 0, []).to_set().to_list())
+    $sql.sql_batch_put("$fetched_full", batch, $slot, fetched)
+    fetched
+}
+
+//// optional_reference
+fun fetch#$name() -> $target? ! $error {
+    id = self.$column ?? return none
+    batch = self.batch# ?? return $target.by_id#(id)!
+    fetched = $class.batch#$name(batch) ?? return $target.by_id#(id)!
+    fetched.find(id)!
+}
+
+fun fetched#$name(fetched: $target_fetched) -> $target? ! $error {
+    id = self.$column ?? return none
+    fetched.find(id)!
+}
+
+fun ids#$name(rows: List<$class>, index: Int, done: List<Int>) -> List<Int> {
+    row = rows.get(index) ?? return done
+    id = row.$column ?? return $class.ids#$name(rows, index + 1, done)
+    $class.ids#$name(rows, index + 1, done.append(id))
+}
+
+//// required_reference
+fun fetch#$name() -> $target ! $error {
+    batch = self.batch# ?? return $target.by_id#(self.$column)
+    fetched = $class.batch#$name(batch) ?? return $target.by_id#(self.$column)
+    fetched.find(self.$column)
+}
+
+fun fetched#$name(fetched: $target_fetched) -> $target ! $error {
+    fetched.find(self.$column)
+}
+
+fun ids#$name(rows: List<$class>, index: Int, done: List<Int>) -> List<Int> {
+    row = rows.get(index) ?? return done
+    $class.ids#$name(rows, index + 1, done.append(row.$column))
+}
+
+//// prefetch
+fun prefetch#$name(rows: List<$class>) -> $target_fetched {
+    $target.fetch_many#($class.ids#$name(rows, 0, []).to_set().to_list())
+}
+
+//// fetched
+class $fetched {
+    rows: Map<Int, $class>
+    version: Int
+
+    fun find(id: Int) -> $class ! $error {
+        current = $class.version#()!
+        if current != self.version {
+            return $class.by_id#(id)
+        }
+        self.rows.get(id) ?? $class.by_id#(id)
+    }
+}
+
+//// query_language
+fun language(code: String) -> $query {
+    self.with(language# = code)
+}
+
+//// totals
+fun unordered#() -> $query {
+    if self.skip# > 0 || (self.limit# ?? -1) >= 0 {
+        return self
+    }
+    self.with(order = "", order_values# = [])
+}
+
+fun total_rows#(function: String, columns: String, values: List<String>, keyed: Bool) -> $sql.Rows ! $error {
+    $total_call
+}
+
+//// total
+fun total#(function: String, value: String, values: List<String>, slot: Int) -> $sql.Rows ! $error {
+    $grouped
+    self.unordered#().total_rows#(function, value + " AS \"v\"", values, false)
+}
+
+//// values
+fun values_rows#(columns: String, values: List<String>) -> $sql.Rows ! $error {
+    $values_call
+}
+
+fun values#(value: String, values: List<String>) -> $sql.Rows ! $error {
+    self.unordered#().values_rows#(value + " AS \"v\"", values)
+}
+
+//// batched_totals
+fun total_grouped#(function: String, value: String, values: List<String>, slot: Int) -> $sql.Rows? ! $error {
+    site = self.site# ?? return none
+    if self.skip# > 0 || (self.limit# ?? -1) >= 0 {
+        return none
+    }
+    whole = self.unordered#()
+    key = $sql.encode_list([function, value, $sql.encode_list(values), whole.group_key#(site)])
+    cached = $sql.sql_batch_get("sql.Totals", site.batch, slot) ?? whole.total_load#(site, key, function, value, values, slot)
+    found = cached ?? return none
+    version = $class.version#()!
+    if found.key != key || found.version != version {
+        return none
+    }
+    $sql.one_cell($short, found.cells.get(site.key) ?? "n")
+}
+
+fun total_load#(site: $sql.Site, key: String, function: String, value: String, values: List<String>, slot: Int) -> $sql.Totals? {
+    if !$sql.sql_batch_claim(site.batch, slot) {
+        return $sql.sql_batch_get("sql.Totals", site.batch, slot)
+    }
+    loaded = match self.total_read#(site, key, function, value, values) {
+        Failure(_) => {
+            $sql.sql_batch_drop(site.batch, slot)
+            return none
+        }
+        found => found
+    }
+    $sql.sql_batch_put("sql.Totals", site.batch, slot, loaded)
+    loaded
+}
+
+fun total_read#(site: $sql.Site, key: String, function: String, value: String, values: List<String>) -> $sql.Totals ! $error {
+    version = $class.version#()!
+    far = [$names].get(site.far) ?? ""
+    columns = far + " AS \"k\", " + value + " AS \"v\""
+    keys = self.group_keys#(site)!
+    empty: Map<String, String> = Map()
+    $sql.Totals(key, version, self.total_parts#(site, keys, function, columns, values, 0, empty)!)
+}
+
+fun total_parts#(site: $sql.Site, keys: List<String>, function: String, columns: String, values: List<String>, start: Int, done: Map<String, String>) -> Map<String, String> ! $error {
+    if start >= keys.length() {
+        return done
+    }
+    rows = self.group_part#(site, keys.slice(start, start + 10000)).total_rows#(function, columns, values, true)!
+    self.total_parts#(site, keys, function, columns, values, start + 10000, $sql.totals_into(rows, 0, done))
+}
+
+//// batched
+fun filter_batched#(condition: String, alternative: String, values: List<String>, place: Int, batch: String?, column: Int, slot: Int, far: Int) -> $query {
+    narrowed = self.filter#(condition, values)
+    found = batch ?? return narrowed
+    if column < 0 {
+        return narrowed
+    }
+    key = values.get(place) ?? return narrowed
+    narrowed.with(site# = $sql.Site(found, column, slot, key, self.where_sql, self.parameters, alternative, values, place, far))
+}
+
+fun group_key#(site: $sql.Site) -> String {
+    $sql.encode_list([self.order, $sql.encode_list(self.order_values#), self.language# ?? "", site.where_sql, $sql.encode_list(site.parameters), site.text, $sql.encode_list(site.values.take(site.place)), $sql.encode_list(site.values.skip(site.place + 1))])
+}
+
+fun grouped#() -> List<$class>? ! $error {
+    site = self.site# ?? return none
+    cached = $sql.sql_batch_get("$grouped", site.batch, site.slot) ?? self.group_load#(site)
+    found = cached ?? return none
+    version = $class.version#()!
+    if found.key != self.group_key#(site) || found.version != version {
+        return none
+    }
+    empty: List<$class> = []
+    found.rows.get(site.key) ?? empty
+}
+
+fun group_load#(site: $sql.Site) -> $grouped_name? {
+    if !$sql.sql_batch_claim(site.batch, site.slot) {
+        return $sql.sql_batch_get("$grouped", site.batch, site.slot)
+    }
+    loaded = match self.group_read#(site) {
+        Failure(_) => {
+            $sql.sql_batch_drop(site.batch, site.slot)
+            return none
+        }
+        found => found
+    }
+    $sql.sql_batch_put("$grouped", site.batch, site.slot, loaded)
+    loaded
+}
+
+fun group_read#(site: $sql.Site) -> $grouped_name ! $error {
+    version = $class.version#()!
+    keys = self.group_keys#(site)!
+    empty: Map<String, List<$class>> = Map()
+    grouped = self.group_parts#(site, keys, 0, empty)!
+    $grouped_name(self.group_key#(site), version, grouped)
+}
+
+fun group_keys#(site: $sql.Site) -> List<String> ! $error {
+    rows = $sql.sql_batch_get("sql.Rows", site.batch, 0) ?? fail $sql.SqlError($short, "the rows read together are gone")
+    if site.column >= rows.columns {
+        fail $sql.SqlError($short, "not a column of the rows read together")
+    }
+    $sql.cells_of(rows, site.column, 0, []).to_set().to_list()
+}
+
+fun group_part#(site: $sql.Site, part: List<String>) -> $query {
+    values = site.values.take(site.place).append($sql.encode_list(part)).append_all(site.values.skip(site.place + 1))
+    expanded = $sql.expand_lists(site.text, values)
+    self.with(where_sql = $sql.both(site.where_sql, expanded.text), parameters = site.parameters.append_all(expanded.values), limit# = none, skip# = 0, site# = none)
+}
+
+fun group_parts#(site: $sql.Site, keys: List<String>, start: Int, done: Map<String, List<$class>>) -> Map<String, List<$class>> ! $error {
+    if start >= keys.length() {
+        return done
+    }
+    rows = self.group_part#(site, keys.slice(start, start + 10000)).rows#()!
+    list = $class.read_all#(rows, 0, [])!
+    found = $group_translated
+    self.group_parts#(site, keys, start + 10000, $query.group_into#(rows, found, site.far, 0, done))
+}
+
+fun group_into#(rows: $sql.Rows, found: List<$class>, far: Int, index: Int, done: Map<String, List<$class>>) -> Map<String, List<$class>> {
+    row = found.get(index) ?? return done
+    key = rows.cell(index, far)
+    empty: List<$class> = []
+    list = done.get(key) ?? empty
+    $query.group_into#(rows, found, far, index + 1, done.with(key, list.append(row)))
+}
+
+//// grouped
+class $grouped_name {
+    key: String
+    version: Int
+    rows: Map<String, List<$class>>
+}
+
+//// query_class
+class $query {
+    where_sql: String
+    parameters: List<String>
+    order: String
+    limit#: Int?
+    skip#: Int
+    language#: String?
+    order_values#: List<String>
+    site#: $sql.Site? = none
+
+    $language
+    $totals
+    $batched_totals
+    fun filter#(condition: String, values: List<String>) -> $query {
+        expanded = $sql.expand_lists(condition, values)
+        self.with(where_sql = $sql.both(self.where_sql, expanded.text), parameters = self.parameters.append_all(expanded.values), site# = none)
+    }
+
+    $batched
+    fun exclude#(condition: String, values: List<String>) -> $query {
+        self.filter#($excluded, values)
+    }
+
+    fun order_by#(order: String, values: List<String>) -> $query {
+        self.with(order = order, order_values# = values)
+    }
+
+    fun limit(count: Int) -> $query {
+        self.with(limit# = count)
+    }
+
+    fun skip(count: Int) -> $query {
+        self.with(skip# = count)
+    }
+
+    fun all() -> List<$class> ! $error {
+        $all_body
+    }
+
+    fun rows#() -> $sql.Rows ! $error {
+        $all_call
+    }
+
+    fun all_plain#() -> List<$class> ! $error {
+        rows = $all_call!
+        empty: List<$class> = []
+        found = $class.read_all#(rows, 0, empty)!
+        $all_translated
+    }
+
+    fun first() -> $class? ! $error {
+        found = self.with(limit# = 1).all()!
+        found.first()
+    }
+
+    fun get#() -> $class ! $error {
+        found = self.with(limit# = 2).all()!
+        if found.length() > 1 {
+            fail $sql.SqlError($short, "more than one $what matches")
+        }
+        found.first() ?? fail $sql.SqlError($short, "no $what matches")
+    }
+
+    fun only#() -> $class ! $error {
+        self.get#()
+    }
+
+    fun count() -> Int ! $error {
+        $count_body
+    }
+
+    fun count_plain#() -> Int ! $error {
+        rows = $count_call!
+        rows.int(0, 0)
+    }
+
+    fun exists() -> Bool ! $error {
+        found = self.with(limit# = 1).count()!
+        found > 0
+    }
+
+    fun delete() -> Int ! $error {
+        rows = $delete_call!
+        rows.changed
+    }
+
+    fun update#(assignments: String, values: List<String>) -> Int ! $error {
+        rows = $update_call!
+        rows.changed
+    }
+}
+
+//// all_batched
+grouped = self.grouped#()!
+found = grouped ?? return self.all_plain#()
+found.skip(self.skip#).take(self.limit# ?? found.length())
+
+//// count_batched
+site = self.site# ?? return self.count_plain#()
+grouped = self.with(limit# = none, skip# = 0).total_grouped#("COUNT(*)", "1", [], site.slot + 1)!
+rows = grouped ?? return self.count_plain#()
+found = (rows.optional_int(0, 0)! ?? 0) - self.skip#
+found.minimum(self.limit# ?? found).maximum(0)
+
+//// total_batched
+grouped = self.total_grouped#(function, value, values, slot)!
+grouped? {
+    return grouped
+}
