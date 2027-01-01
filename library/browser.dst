@@ -3800,11 +3800,26 @@ private fun choose_option<M>(html: Html<M>, chosen: String) -> Html<M> {
     }
 }
 
+// What an attribute holds, unless it is an address that would run a script in
+// the page ("javascript:..."), which may come from a visitor: then `#`. The
+// page's script does the same for what it shows (`safeValue` in destrier.js).
+private fun safe_value(name: String, value: String) -> String {
+    if !["href", "src", "action", "formaction", "xlink:href"].contains(name) {
+        return value
+    }
+    fun shown(character: String) -> Bool {
+        character > " "
+    }
+    // (Browsers pass over spaces and line ends in a scheme.)
+    plain = value.slice(0, 200).characters().filter(shown).join("").lowercase()
+    if plain.starts_with("javascript:") || plain.starts_with("vbscript:") { "#" } else { value }
+}
+
 private fun attributes_text<M>(attributes: List<Attribute<M>>) -> String {
     fun shown(found: String, each: Attribute<M>) -> String {
         found +
             (match each {
-                Attribute.Property { name, value } => " {name}=\"{escape(value)}\""
+                Attribute.Property { name, value } => " {name}=\"{escape(safe_value(name, value))}\""
                 Attribute.Flag { name, on } => if on { " {name}" } else { "" }
                 Attribute.Event { name, handler } => ""
             })

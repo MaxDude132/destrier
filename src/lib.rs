@@ -16,6 +16,7 @@ pub mod apart;
 pub mod arguments;
 pub mod assets;
 pub mod benchmarks;
+pub mod built_ins;
 pub mod checker;
 pub mod codegen;
 pub mod constants;

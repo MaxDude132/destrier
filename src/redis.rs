@@ -43,14 +43,6 @@ pub const GENERATED_FILE: &str = "<redis>";
 /// The pseudo-module of the runtime functions Redis keys use.
 pub const MODULE: &str = "#redis";
 
-/// The functions of the pseudo-module [`MODULE`].
-pub const FUNCTIONS: [&str; 4] = [
-    "redis_run",
-    "redis_listen",
-    "redis_follow",
-    "redis_subscribe",
-];
-
 /// The library names generated code uses, as written there.
 const LIBRARY_NAMES: [(&str, &str); 19] = [
     ("RedisError#", "redis.RedisError"),
@@ -200,7 +192,8 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
         .iter()
         .map(|(written, full)| (written.to_string(), full.to_string()))
         .collect();
-    for function in FUNCTIONS {
+    for function in crate::built_ins::of_module(MODULE) {
+        let function = function.name;
         names.insert(format!("{function}#"), format!("{MODULE}.{function}"));
     }
     names.insert("parse#".to_string(), "json.parse".to_string());

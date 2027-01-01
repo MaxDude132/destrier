@@ -780,6 +780,17 @@ function listenForDrops(element) {
   });
 }
 
+// An address that would run a script in the page ("javascript:..."), which
+// may come from a visitor, goes nowhere. (Browsers pass over spaces and
+// control characters in a scheme. `safe_value` in browser.dst is the same.)
+function safeValue(name, value) {
+  const address = name === "href" || name === "src" || name === "action" ||
+    name === "formaction" || name === "xlink:href";
+  if (!address || typeof value !== "string") return value;
+  const plain = value.slice(0, 200).replace(/[\u0000-\u0020]/g, "").toLowerCase();
+  return plain.startsWith("javascript:") || plain.startsWith("vbscript:") ? "#" : value;
+}
+
 function setAttributes(element, old, attributes, send) {
   for (const name of Object.keys(old)) {
     if (name in attributes) continue;
@@ -853,7 +864,7 @@ function setAttributes(element, old, attributes, send) {
       if (value) element.setAttribute(name, "");
       else element.removeAttribute(name);
     } else if (old[name] !== value) {
-      element.setAttribute(name, value);
+      element.setAttribute(name, safeValue(name, value));
     }
   }
 }

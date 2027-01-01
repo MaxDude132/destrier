@@ -12,7 +12,7 @@ use inkwell::values::{BasicValueEnum, CallSiteValue, FunctionValue, IntValue, Po
 use inkwell::{AtomicOrdering, IntPredicate};
 use std::rc::Rc;
 
-// The fields of the runtime's `Map` and `MapNode` (runtime/runtime.c) that
+// The fields of the runtime's `Map` and `MapNode` (runtime/runtime.c, runtime/collections.c) that
 // the lookups generated for class keys read, by their place in the structs
 // `class_find_function` mirrors (so their offsets follow the target's
 // pointer size: the browser's are 4 bytes).
@@ -1876,7 +1876,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     /// else: `if self.x != other.x { self.x - other.x } else { self.y -
     /// other.y }`, as such methods are mostly written, or the parts of a
     /// pair of `Int`s. Maps keep these fields in their nodes (`packed_key`
-    /// in runtime/runtime.c). `None` for any other `compare`.
+    /// in runtime/collections.c). `None` for any other `compare`.
     pub(super) fn leading_fields(&self, ty: &CType) -> Option<(usize, Option<usize>, bool)> {
         let CType::Class(instance) = ty else {
             return None;
@@ -2268,7 +2268,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
         let done = context.append_basic_block(function, "done");
         let map = function.get_nth_param(0).expect("map").into_pointer_value();
         let key = function.get_nth_param(1).expect("key").into_pointer_value();
-        // `Object`, `Map` and `MapNode` as runtime/runtime.c declares them.
+        // `Object`, `Map` and `MapNode` as runtime/collections.c declares them.
         let i16_type = context.i16_type();
         let i32_type = context.i32_type();
         let object = context.struct_type(&[i64_type.into(), pointer.into()], false);

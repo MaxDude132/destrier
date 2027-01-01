@@ -1,0 +1,12 @@
+--x
+Content-Disposition: form-data; name="a"
+
+one
+--x
+Content-Disposition: form-data; name="f"; filename="a.png"
+Content-Type: image/png
+
+‰PNG
+
+
+--x--

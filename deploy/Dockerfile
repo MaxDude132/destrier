@@ -16,9 +16,9 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl gcc git libc6-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Which dst to install: a release such as 0.2.0, or nightly (the newest
-# build of main). Pin a release for builds you can repeat.
-ARG DST_VERSION=nightly
+# Which dst to install: a release, so that a build can be repeated, or
+# nightly (the newest build of main).
+ARG DST_VERSION=1.6.4
 RUN curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh \
     | sh -s -- --version "$DST_VERSION" --dir /usr/local/bin
 

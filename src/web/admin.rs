@@ -1684,6 +1684,10 @@ impl Writer<'_> {
         let sign_out = self.n("server.SignOut");
         let sql_error = self.n("sql.SqlError");
         let verify = self.n("security.verify_password");
+        let request = self.n("http.Request");
+        let limit = self.n("server.Limit");
+        let network = self.n("server.client_network");
+        let duration = self.n("time.Duration");
         let administrator = self.n("admin.Administrator");
         let accounts = self.accounts();
         let instant = self.n("time.Instant");
@@ -1793,10 +1797,29 @@ fun admin#kept(error: {sql_error}) -> admin#Problem {{
 }}
 
 @{server}.post("/admin/api/sign-in", docs = false)
-fun admin#sign_in(credentials: admin#Credentials) -> {sign_in}<admin#Session> ! admin#Problem {{
+fun admin#sign_in(request: {request}, credentials: admin#Credentials) -> {sign_in}<admin#Session> ! admin#Problem {{
+    fun named(asked: {request}) -> String {{
+        credentials.name.lowercase()
+    }}
+    // Passwords cannot be guessed at length, from one place nor from many.
+    limits = [
+        {limit}(30, {duration}.of_minutes(15), name = "admin sign-in from", key = {network}),
+        {limit}(300, {duration}.of_hours(1), name = "admin sign-in as", key = named),
+    ]
+    fun refused(limit: {limit}) -> Bool {{
+        match limit.take(request) {{
+            Failure(_) => true
+            _ => false
+        }}
+    }}
+    if limits.any(refused) {{
+        fail admin#Problem("too many attempts: try again in a few minutes", "", 429)
+    }}
     found = {accounts}.filter({accounts}.name == credentials.name).first()!
+    // (Without an account it takes as long, and says the same.)
+    right = {verify}(credentials.password, found? {{ found.password }})
     account = found ?? fail admin#Problem("wrong name or password", "", 401)
-    if !{verify}(credentials.password, account.password) {{
+    if !right {{
         fail admin#Problem("wrong name or password", "", 401)
     }}
     {sign_in}(admin#Session(account.id))

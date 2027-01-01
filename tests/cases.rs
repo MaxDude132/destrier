@@ -175,6 +175,9 @@ fn on_ios() -> bool {
 
 /// Why `name` is skipped here, if it is.
 fn skipped(name: &str) -> Option<&'static str> {
+    if std::env::var_os("DESTRIER_SANITIZE").is_some() && name == "run/stack_overflow.dst" {
+        return Some("the sanitizer warns of the stack it was given");
+    }
     let (system, list) = if under_wine() {
         ("only programs are run under Wine", NOT_UNDER_WINE)
     } else if on_ios() {

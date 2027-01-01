@@ -1,6 +1,6 @@
 //! Plans for reading JSON text straight into a program's own values
 //! (`json_decode`, spec item 185): a constant the runtime walks
-//! (`JsonPlan` in runtime/runtime.c) saying, for each type, how its value
+//! (`JsonPlan` in runtime/json.c) saying, for each type, how its value
 //! is laid out: the size of a class's object and the place of each field,
 //! the type information of a list's items, where an optional's value sits.
 //! The runtime then builds the value in one pass over the text, without

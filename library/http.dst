@@ -45,7 +45,10 @@ class Response {
     // none). `http_only` hides it from the page's scripts, `secure` sends
     // it over HTTPS only, and `same_site` ("Lax", "Strict" or "None") says
     // whether other sites' requests carry it. A response may set several:
-    // their `set-cookie` lines are kept apart by newlines.
+    // their `set-cookie` lines are kept apart by newlines. A `;`, a line break
+    // or another control character in the name, the value or the path is
+    // written percent-encoded (`%3B`), so what a visitor typed can add
+    // neither a header nor a setting of the cookie.
     fun with_cookie(
         name: String,
         value: String,
@@ -58,7 +61,8 @@ class Response {
         age = max_age? { "; Max-Age={max_age.nanoseconds / 1000000000}" } else { "" }
         only = if http_only { "; HttpOnly" } else { "" }
         safe = if secure || same_site == "None" { "; Secure" } else { "" }
-        line = "{name}={value}; Path={path}{age}{only}{safe}; SameSite={same_site}"
+        pair = "{cookie_text(name)}={cookie_text(value)}"
+        line = "{pair}; Path={cookie_text(path)}{age}{only}{safe}; SameSite={same_site}"
         earlier = self.headers.get("set-cookie")
         self.with(
             headers = self.headers.with(
@@ -485,7 +489,7 @@ private fun with_entry(
 
 // Headers as the runtime takes them: one `Name: value` line each.
 // What a request may do, before its headers: lines a header's name cannot
-// start as, which the runtime reads (`http_setup` in runtime.c).
+// start as, which the runtime reads (`http_setup` in http.c).
 private fun rules_text(request: Request) -> String {
     limit = request.body_limit
     [
@@ -557,12 +561,33 @@ private fun form_name(name: String) -> String {
     name.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A")
 }
 
+private fun cookie_text(text: String) -> String {
+    fun cookie_character(character: String) -> String {
+        if character < " " || character == ";" {
+            url_escape(character)
+        } else {
+            character
+        }
+    }
+    fun special(character: String) -> Bool {
+        character < " " || character == ";"
+    }
+    if text.characters().any(special) {
+        text.characters().map(cookie_character).join("")
+    } else {
+        text
+    }
+}
+
 private fun milliseconds(timeout: Duration) -> Int {
     timeout.nanoseconds / 1000000
 }
 
 private fun header_line(header: Pair<String, String>) -> String {
-    "{header.first}: {header.second}"
+    // A line break inside a name or a value is not one between two headers:
+    // the runtime refuses the request (`http_refusal` in http.c).
+    line = "{header.first}: {header.second}"
+    if line.contains("\n") { line.replace("\n", "\r") } else { line }
 }
 
 // Turns what the runtime gives (the status code, the status line, the
@@ -675,7 +700,7 @@ class WebSocket {
         lines = header_text(asked)
         answer = socket_run(
             "open",
-            "{milliseconds(timeout)}\n{url.replace("\n", "")}\n{lines}",
+            "{milliseconds(timeout)}\n{url.replace("\n", "\r")}\n{lines}",
         ).lines()
         if answer.first() ?? "" != "ok" {
             fail SocketError(url, 1006, answer.skip(2).join("\n"))

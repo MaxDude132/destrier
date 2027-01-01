@@ -2,8 +2,8 @@ name: Deploy image
 
 # Builds deploy/Dockerfile with the example app and checks the image
 # (deploy/test-docker.sh), then runs deploy/compose.yaml with Postgres.
-# The Dockerfile installs dst from the nightly release, so this also runs
-# each time a new nightly is published.
+# Here the Dockerfile installs dst from the nightly release, not from the one
+# it names, so this also runs each time a new nightly is published.
 
 on:
   pull_request:
@@ -17,14 +17,20 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+env:
+  DST_VERSION: nightly
+
 jobs:
   image:
     if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Check that the nightly release exists
-        # The Dockerfile installs dst from it; say so plainly when it is not
+        # The image installs dst from it; say so plainly when it is not
         # there yet, rather than failing inside the image build.
         run: |
           if ! curl -fsSLI -o /dev/null "https://github.com/${{ github.repository }}/releases/download/nightly/SHA256SUMS"; then
@@ -32,7 +38,7 @@ jobs:
             exit 1
           fi
       - name: Build and check the image
-        run: deploy/test-docker.sh
+        run: deploy/test-docker.sh --build-arg DST_VERSION=$DST_VERSION
       - name: Run the example with Postgres
         working-directory: deploy
         run: |

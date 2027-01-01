@@ -65,18 +65,6 @@ pub const MIGRATE: &str = "#migrate";
 /// once, so nothing waits for it.
 pub const OPEN: &str = "#open";
 
-/// The private `sql` functions keeping what the rows one query read share
-/// (`runtime/sql.c`, "Rows read together"): each row's batch.
-pub const BATCH_FUNCTIONS: [&str; 7] = [
-    "sql_batch_of",
-    "sql_column_of",
-    "sql_batch_new",
-    "sql_batch_get",
-    "sql_batch_claim",
-    "sql_batch_put",
-    "sql_batch_drop",
-];
-
 /// Where the generated code is shown to come from.
 pub const GENERATED_FILE: &str = "<sql>";
 

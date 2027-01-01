@@ -209,6 +209,7 @@ fn command_help(command: &str) -> Option<String> {
 static OUTPUT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn main() -> ExitCode {
+    destrier::diagnostic::explain_crashes();
     // How `dst debug` builds the program it debugs.
     if std::env::var("DESTRIER_PROBES").is_ok_and(|probes| probes == "debug") {
         destrier::probes::set_mode(destrier::probes::Mode::Debug);

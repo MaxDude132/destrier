@@ -3,6 +3,57 @@
 use crate::source::{SourceFile, SourceMap, Span};
 use std::fmt::Write;
 
+/// How the message of a mistake in the compiler starts, unlike one in the
+/// program.
+pub const INTERNAL: &str = "internal error";
+
+/// What to do about a mistake in the compiler.
+pub const REPORT: &str = "this is a mistake in `dst`, not in your program: please report it, with the code it points at, \
+     at https://github.com/MaxDude132/destrier/issues";
+
+/// What is said when the compiler itself stops (a Rust panic): `place` is in
+/// its source, `command` what it was asked.
+pub fn crash_message(message: &str, place: &str, command: &str) -> String {
+    format!(
+        "error: {INTERNAL}: {message}\n \
+         --> {place}\n  \
+         = help: {REPORT}\n  \
+         = note: dst {} on {} {}, running `{command}`; RUST_BACKTRACE=1 shows how it got there\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+    )
+}
+
+/// Makes a panic of the compiler say that it is one, and what to do.
+pub fn explain_crashes() {
+    let usual = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic| {
+        let payload = panic.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("stopped without a message");
+        // `dst check app.dst | head`: who was reading left.
+        if message.contains("Broken pipe") {
+            return;
+        }
+        let place = panic
+            .location()
+            .map_or_else(|| "unknown".to_string(), |place| place.to_string());
+        // (The command alone: what follows may hold what is not to be shared.)
+        let command = std::env::args().nth(1).unwrap_or_default();
+        eprint!(
+            "{}",
+            crash_message(message, &place, &format!("dst {command}"))
+        );
+        if std::env::var_os("RUST_BACKTRACE").is_some_and(|shown| shown != "0") {
+            usual(panic);
+        }
+    }));
+}
+
 /// An error found in a Destrier program.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
@@ -150,6 +201,9 @@ impl Diagnostic {
         for help in &self.help {
             writeln!(out, "{pad} = help: {help}").unwrap();
         }
+        if self.message.starts_with(INTERNAL) {
+            writeln!(out, "{pad} = help: {REPORT}").unwrap();
+        }
         out
     }
 }
@@ -211,4 +265,29 @@ pub fn render_all(diagnostics: &[Diagnostic], sources: &SourceMap) -> String {
     }
     writeln!(out, "{count} {noun} found in {}", names.join(", ")).unwrap();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_mistake_in_the_compiler_says_so() {
+        assert_eq!(
+            crash_message("index out of bounds", "src/graph.rs:12:5", "dst run")
+                .lines()
+                .take(3)
+                .collect::<Vec<_>>(),
+            [
+                "error: internal error: index out of bounds",
+                " --> src/graph.rs:12:5",
+                &format!("  = help: {REPORT}"),
+            ]
+        );
+        let sources = SourceMap::single(SourceFile::new("app.dst", "a = 1\n"));
+        let shown = Diagnostic::error("internal error: no code", Span::new(0, 1)).render(&sources);
+        assert!(shown.contains(REPORT), "{shown}");
+        let shown = Diagnostic::error("unknown name `b`", Span::new(0, 1)).render(&sources);
+        assert!(!shown.contains(REPORT), "{shown}");
+    }
 }

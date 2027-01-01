@@ -17,6 +17,7 @@
 //! A declaration written `private` cannot be imported. Imports may form
 //! cycles: files only declare things, so their order does not matter.
 
+use crate::built_ins::{self, Seen};
 use crate::diagnostic::Diagnostic;
 use crate::packages::Packages;
 use crate::parser;
@@ -91,188 +92,6 @@ const LIBRARY: [(&str, &str); 42] = [
     ("zip", include_str!("../library/zip.dst")),
 ];
 
-/// Functions of library modules that the compiler provides itself, by
-/// module, and whether they are private to the module (used by its Destrier
-/// code only).
-const COMPILER_FUNCTIONS: [(&str, &[&str], bool); 38] = [
-    (crate::stores::MODULE, &crate::stores::FUNCTIONS, true),
-    (crate::redis::MODULE, &crate::redis::FUNCTIONS, true),
-    (
-        "browser",
-        &[
-            "browser_next",
-            "browser_fetch",
-            "url_escape",
-            "url_unescape",
-        ],
-        true,
-    ),
-    (
-        "graphics",
-        &[
-            "graphics_run",
-            "graphics_next",
-            "graphics_images",
-            "graphics_requests",
-            "graphics_pick",
-            "graphics_measure",
-            "graphics_frame",
-        ],
-        true,
-    ),
-    ("graphics", &["asset"], false),
-    ("ui", &["ui_target", "ui_kept"], true),
-    (
-        "device",
-        &[
-            "work_apart",
-            "work_pack",
-            "work_unpack",
-            "work_give",
-            "work_take",
-        ],
-        true,
-    ),
-    (
-        "sound",
-        &[
-            "sound_kind",
-            "sound_run",
-            "sound_wait",
-            "sound_ready",
-            "sound_record",
-            "sound_encode",
-            "sound_encode_wav",
-            "sound_shape",
-        ],
-        true,
-    ),
-    (
-        "http",
-        &[
-            "http_read",
-            "http_write",
-            "http_open",
-            "http_close",
-            "client_read",
-            "client_write",
-            "http_stream",
-            "http_head",
-            "http_download",
-            "piece_lines",
-            "url_escape",
-            "socket_run",
-            "socket_messages",
-        ],
-        true,
-    ),
-    (
-        "sql",
-        &[
-            "sql_run",
-            "sql_version",
-            "sql_int",
-            "sql_float",
-            "sql_text",
-            "sql_places",
-            "sql_numbered",
-        ],
-        true,
-    ),
-    ("sql", &crate::sql::BATCH_FUNCTIONS, true),
-    (
-        "server",
-        &[
-            "url_unescape",
-            "server_run",
-            "server_publish",
-            "server_stream",
-            "server_fields",
-            "server_request_text",
-            "server_request_connection",
-            "server_request_body",
-            "server_request_headers",
-            "server_request_query",
-            "server_request_attributes",
-            "server_reply",
-            "server_route",
-            "server_state",
-            "bytes_text",
-        ],
-        true,
-    ),
-    ("json", &["to_json"], false),
-    (
-        "json",
-        &[
-            "code_of",
-            "character_of",
-            "json_quoted",
-            "json_quoted_onto",
-            "json_tokens",
-            "json_build",
-            "json_decode",
-            "json_token_position",
-        ],
-        true,
-    ),
-    ("files", &FILE_FUNCTIONS, false),
-    (
-        "files",
-        &[
-            "temporary_folder_path",
-            "file_facts",
-            "file_mode",
-            "file_part",
-            "piece_lines",
-        ],
-        true,
-    ),
-    ("system", &SYSTEM_FUNCTIONS, false),
-    (
-        "system",
-        &[
-            "process_run",
-            "process_start",
-            "process_control",
-            "process_lines",
-            "measured",
-            "input_bytes",
-            "output_bytes",
-            "system_fact",
-        ],
-        true,
-    ),
-    ("updates", &["update_run", "security_run"], true),
-    (
-        "network",
-        &["network_run", "network_coming", "network_serve"],
-        true,
-    ),
-    ("random", &["system_seed"], true),
-    ("regex", &["regex_run", "regex_error", "regex_names"], true),
-    ("security", &["security_run"], true),
-    ("storage", &["security_run", "bytes_text"], true),
-    ("oauth", &["security_run"], true),
-    ("push", &["security_run"], true),
-    ("hashing", &["hash_run"], true),
-    ("images", &["image_run"], true),
-    ("zip", &["zip_run"], true),
-    ("html", &["html_run"], true),
-    ("authentication", &["url_escape"], true),
-    ("uuid", &["security_run"], true),
-    ("mail", &["mail_run"], true),
-    ("metrics", &["metrics_run"], true),
-    ("trace", &["trace_span", "trace_id"], true),
-    ("log", &["log_run"], true),
-    ("time", &["now"], false),
-    (
-        "time",
-        &["local_zone", "zone_data", "pause", "first_finished"],
-        true,
-    ),
-];
-
 /// The names of the library modules, for completion in imports.
 pub fn library_names() -> Vec<&'static str> {
     let mut names: Vec<&str> = LIBRARY.iter().map(|(name, _)| *name).collect();
@@ -283,10 +102,9 @@ pub fn library_names() -> Vec<&'static str> {
 /// The functions a library module offers that the compiler provides
 /// itself (`files.read_file`), leaving out those private to the module.
 pub fn compiler_functions(module: &str) -> Vec<&'static str> {
-    COMPILER_FUNCTIONS
-        .iter()
-        .filter(|(owner, _, private)| *owner == module && !private)
-        .flat_map(|(_, functions, _)| functions.iter().copied())
+    built_ins::of_module(module)
+        .filter(|built_in| built_in.seen == Seen::Imported)
+        .map(|built_in| built_in.name)
         .collect()
 }
 
@@ -344,51 +162,6 @@ pub fn library_module(name: &str) -> Option<&'static str> {
         .iter()
         .find(|(module, _)| *module == name)
         .map(|(_, text)| *text)
-}
-
-/// The functions of the built-in `files` module. They are part of the
-/// compiler, which orders their effects by path; importing one gives its
-/// full name, `files.read_file`.
-pub const FILE_FUNCTIONS: [&str; 11] = [
-    "read_file",
-    "read_bytes",
-    "write_file",
-    "append_file",
-    "delete_file",
-    "file_exists",
-    "list_folder",
-    "create_folder",
-    "delete_folder",
-    "copy_file",
-    "move_file",
-];
-
-/// The functions of the built-in `system` module: the program's
-/// command-line arguments and its environment variables.
-pub const SYSTEM_FUNCTIONS: [&str; 3] = ["arguments", "environment", "exit"];
-
-/// The built-in function a name in the merged program stands for, by its
-/// short name: `print`, `eprint`, `read_line` and `panic` are always there; the file
-/// functions come from `files`.
-pub fn built_in_function(name: &str) -> Option<&'static str> {
-    if let Some((module, short)) = name.rsplit_once('.') {
-        return COMPILER_FUNCTIONS
-            .iter()
-            .filter(|(owner, _, _)| *owner == module)
-            .flat_map(|(_, functions, _)| functions.iter().copied())
-            .find(|function| *function == short);
-    }
-    [
-        "print",
-        "eprint",
-        "read_line",
-        "panic",
-        "expect",
-        crate::expect::COMPARED,
-        crate::equality::ORDER,
-    ]
-    .into_iter()
-    .find(|function| *function == name)
 }
 
 /// The hidden field of a handle's class, holding the runtime's object for
@@ -1081,15 +854,11 @@ fn load_options(
                         .is_some_and(|file| file.name.starts_with("<library>"))
                 {
                     // Declared by the compiler, not in Destrier.
-                    for (owner, functions, private) in COMPILER_FUNCTIONS {
-                        if owner != module.name {
-                            continue;
-                        }
-                        for function in functions {
-                            module.declared.insert(function.to_string(), Span::at(base));
-                            if private {
-                                module.private.insert(function.to_string());
-                            }
+                    for function in built_ins::of_module(&module.name) {
+                        let name = function.name.to_string();
+                        module.declared.insert(name.clone(), Span::at(base));
+                        if function.seen != Seen::Imported {
+                            module.private.insert(name);
                         }
                     }
                 }
@@ -1221,10 +990,8 @@ fn load_options(
             let Ok(target) = module_name(&module.name, import, &packages) else {
                 continue;
             };
-            let library = library_module(&target).is_some()
-                || COMPILER_FUNCTIONS
-                    .iter()
-                    .any(|(name, _, _)| *name == target);
+            let library =
+                library_module(&target).is_some() || built_ins::of_module(&target).next().is_some();
             if library && library_module(&module.name).is_none() {
                 library_imports.push((target.clone(), import.span));
             }
@@ -1497,7 +1264,11 @@ fn load_options(
                 let effects = match name.split_once('.') {
                     Some((module, rest)) => crate::packages::library_effects(
                         module,
-                        rest.split('.').next().unwrap_or(rest),
+                        if rest.starts_with("Command.") {
+                            rest
+                        } else {
+                            rest.split('.').next().unwrap_or(rest)
+                        },
                     ),
                     None => crate::packages::built_in_effects(&name),
                 };
@@ -2901,6 +2672,13 @@ impl Renamer {
                     field.name = member.to_string();
                 }
                 self.expression(object);
+                // `Command.Fetch(...)`: what `fetch` gives, written out.
+                if let ExpressionKind::Name(name) = &object.kind
+                    && (name == "browser.Command" || name == "graphics.Command")
+                {
+                    let written = format!("{name}.{}", field.name);
+                    self.free.push((written, object.span));
+                }
             }
             ExpressionKind::Index { object, index } => {
                 self.expression(object);

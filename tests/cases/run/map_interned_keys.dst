@@ -1,6 +1,6 @@
 // A map storing a new string key longer than 8 bytes that equals one of the
 // program's literals stores the literal instead, and replacing the value of
-// a literal key keeps the literal (runtime.c, "Interned keys"), so lookups
+// a literal key keeps the literal (collections.c, "Interned keys"), so lookups
 // by literal find their node by pointer. Equal strings cannot be told apart:
 // every map here must read exactly as if the keys were kept as given.
 from json import parse

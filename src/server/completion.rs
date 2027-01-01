@@ -35,9 +35,6 @@ fn translated(table: &Table) -> bool {
     })
 }
 
-/// The functions every file can call.
-const BUILT_IN_FUNCTIONS: [&str; 4] = ["print", "eprint", "read_line", "panic"];
-
 // The kinds the protocol gives completion items.
 const METHOD: u32 = 2;
 const FUNCTION: u32 = 3;
@@ -326,7 +323,7 @@ impl Server {
                 }
             }
         }
-        for function in BUILT_IN_FUNCTIONS {
+        for function in crate::built_ins::everywhere() {
             add(&mut items, function, FUNCTION, None);
         }
         for keyword in KEYWORDS {

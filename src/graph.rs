@@ -31,6 +31,7 @@
 //! Code generation turns the graph of a block into tasks for the runtime's
 //! thread pool (`codegen/parallel.rs`).
 
+use crate::built_ins::{self, BuiltIn, Order};
 use crate::checker::Checked;
 use crate::source::{SourceMap, Span};
 use crate::stable::{HashMap, HashSet};
@@ -1003,60 +1004,8 @@ impl Abstract {
 
 /// The compiler's functions that act on no target.
 pub fn acts_on_nothing(short: &str) -> bool {
-    matches!(
-        short,
-        "code_of"
-        | "character_of"
-        | crate::equality::ORDER
-        | "json_quoted"
-        | "json_quoted_onto"
-        | "json_tokens"
-        | "json_build"
-        | "json_decode"
-        | "work_apart"
-        | "work_pack"
-        | "work_unpack"
-        | "json_token_position"
-        | "sql_int"
-        | "sql_float"
-        | "sql_places"
-        | "sql_numbered"
-        | "sql_text"
-        | "arguments"
-        | "environment"
-        | "system_fact"
-        | "server_fields"
-        // The request being answered: never changed while its
-        // handler runs. Its reply is kept apart for the runtime.
-        | "server_request_text"
-        | "server_request_connection"
-        | "server_request_body"
-        | "server_request_headers"
-        | "server_request_query"
-        | "server_request_attributes"
-        | "server_reply"
-        | "server_route"
-        | "trace_id"
-        | "regex_run"
-        | "regex_error"
-        | "regex_names"
-        | "hash_run"
-        | "sound_encode"
-        | "sound_encode_wav"
-        | "sound_shape"
-        | "url_escape"
-        | "url_unescape"
-        | "image_run"
-        | "zip_run"
-        | "html_run"
-        // The rows read together: a cache of what the program reads,
-        // whose reads count as the table reads that fill it.
-        | "sql_batch_new"
-        | "sql_batch_get"
-        | "sql_batch_claim"
-        | "sql_batch_put"
-        | "sql_batch_drop"
-    )
+    short == crate::equality::ORDER
+        || built_ins::by_short_name(short).is_some_and(|built_in| built_in.order == Order::Nothing)
 }
 
 /// The path step for "an element of this list".
@@ -2192,6 +2141,300 @@ impl<'a> Analyzer<'a> {
         }
     }
 
+    /// What a call of a function the compiler provides acts on, as its row
+    /// in [`built_ins`] says.
+    fn built_in(
+        &mut self,
+        built_in: &'static BuiltIn,
+        name: &str,
+        arguments: &[Argument],
+        argument_values: &[Abstract],
+        call: &Expression,
+        value: &mut Value,
+    ) {
+        // The argument given for a parameter.
+        let given = |parameter: &str| {
+            let parameters = built_in.parameters();
+            let index = parameters.iter().position(|name| name == parameter)?;
+            line_up(&parameters, arguments)[index].map(|index| &arguments[index].value)
+        };
+        let random = || FilePath::Literal("/dev/urandom".to_string());
+        let target = match built_in.order {
+            Order::Nothing => return,
+            Order::Console => Target::Console,
+            Order::Clock => Target::Clock,
+            Order::Barrier => Target::Pause,
+            Order::Random => Target::File(random(), FileUse::Read),
+            Order::File(path, file_use) => {
+                Target::File(FilePath::Literal(path.to_string()), file_use)
+            }
+            Order::State(state) => {
+                Target::Web(FilePath::Literal(state.to_string()), FileUse::Write)
+            }
+            Order::Path(parameter, file_use) => {
+                let path = given(parameter).map_or(FilePath::Computed, |path| self.path_of(path));
+                Target::File(path, file_use)
+            }
+            Order::Address(parameter, web_use) => {
+                let url = given(parameter).map_or(FilePath::Computed, |url| self.url_of(url));
+                Target::Web(url, web_use)
+            }
+            Order::Worked => {
+                self.worked_built_in(built_in, name, arguments, argument_values, call, value);
+                return;
+            }
+        };
+        value.effects.insert(target);
+    }
+
+    /// What a call acts on when that depends on its arguments
+    /// ([`Order::Worked`]).
+    fn worked_built_in(
+        &mut self,
+        built_in: &'static BuiltIn,
+        name: &str,
+        arguments: &[Argument],
+        argument_values: &[Abstract],
+        call: &Expression,
+        value: &mut Value,
+    ) {
+        let short = built_in.name;
+        match short {
+            "print" | "eprint" => {
+                value.effects.insert(Target::Console);
+                if let (Some(argument), Some(printed)) =
+                    (arguments.first(), argument_values.first())
+                {
+                    let implicit = self.implicit_method(&argument.value, printed, "to_string", &[]);
+                    value.effects.extend(implicit);
+                }
+            }
+            crate::expect::COMPARED => {
+                // Shown with `to_string` when the check fails.
+                value.effects.insert(Target::Console);
+                for (argument, shown) in arguments.iter().zip(argument_values).skip(1) {
+                    let implicit = self.implicit_method(&argument.value, shown, "to_string", &[]);
+                    value.effects.extend(implicit);
+                }
+            }
+            crate::equality::ORDER => {
+                // The parts of the values are ordered by their `compare`.
+                if let Some(ty) = arguments
+                    .first()
+                    .and_then(|argument| self.type_of(&argument.value))
+                {
+                    value.effects.extend(self.compare_effects(ty));
+                }
+            }
+            "first_finished" | "trace_span" | "measured" | "network_serve" => {
+                // What each function of the list does, when called.
+                if let Some(works) = argument_values.first() {
+                    value
+                        .effects
+                        .extend(self.callable(&works.element(), CallSite { slots: Vec::new() }));
+                }
+                if short == "measured" {
+                    value.effects.insert(Target::Clock);
+                }
+                if short == "network_serve" {
+                    // Until the listener is closed: a barrier.
+                    value.effects.insert(Target::Pause);
+                }
+                value.value = self.unknown(call);
+            }
+            "ui_kept" => {
+                // What the function does, when it is called.
+                if let Some(make) = argument_values.last() {
+                    value
+                        .effects
+                        .extend(self.callable(make, CallSite { slots: Vec::new() }));
+                }
+                value.value = self.unknown(call);
+            }
+            "sql_run" | "sql_version" => {
+                // The database's name and the tables the compiler
+                // worked out, as `user:r order:w`, are literals in the
+                // generated code that calls this.
+                let names: &[&str] = match short {
+                    "sql_run" => &["name", "driver", "address", "schema", "tables"],
+                    _ => &["name", "tables"],
+                };
+                let parameters: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+                let slots = line_up(&parameters, arguments);
+                let database = slots[0].and_then(|index| self.literal(&arguments[index].value));
+                let tables =
+                    slots[names.len() - 1].and_then(|index| self.literal(&arguments[index].value));
+                match (database, tables) {
+                    // Applying migrations: everything before it comes
+                    // first, everything after waits.
+                    (_, Some(tables)) if tables == crate::sql::MIGRATE => {
+                        value.effects.insert(Target::Pause);
+                    }
+                    (Some(database), Some(tables)) => {
+                        for entry in tables.split_whitespace() {
+                            let (table, table_use) = match entry.rsplit_once(':') {
+                                Some((table, "r")) => (table, FileUse::Read),
+                                Some((table, _)) => (table, FileUse::Write),
+                                None => (entry, FileUse::Write),
+                            };
+                            value.effects.insert(Target::Table(
+                                database.clone(),
+                                table.to_string(),
+                                table_use,
+                            ));
+                        }
+                    }
+                    _ => {
+                        value.effects.insert(Target::Any);
+                    }
+                }
+            }
+            "store_get" | "store_put" | "store_swap" | "store_forget" => {
+                // Each store is a target: reads of it may overlap,
+                // writes wait for the reads and writes before them.
+                let store = arguments
+                    .first()
+                    .and_then(|argument| self.literal(&argument.value))
+                    .unwrap_or_default();
+                let store_use = if short == "store_get" {
+                    FileUse::Read
+                } else {
+                    FileUse::Write
+                };
+                value.effects.insert(Target::Web(
+                    FilePath::Literal(format!("#store {store}")),
+                    store_use,
+                ));
+            }
+            "redis_run" | "redis_listen" | "redis_follow" | "redis_subscribe" => {
+                // Each declared key is a target: reads of it may
+                // overlap, writes wait for what came before. A block's
+                // `run` (any command) is a target of its own.
+                let target = arguments
+                    .first()
+                    .and_then(|argument| self.literal(&argument.value))
+                    .unwrap_or_default();
+                let operation = arguments
+                    .get(1)
+                    .and_then(|argument| self.literal(&argument.value))
+                    .unwrap_or_default();
+                let key_use = if short == "redis_run"
+                    && matches!(operation.as_str(), "read" | "peek" | "watch")
+                {
+                    FileUse::Read
+                } else {
+                    FileUse::Write
+                };
+                value.effects.insert(Target::Web(
+                    FilePath::Literal(format!("#redis {target}")),
+                    key_use,
+                ));
+            }
+            "socket_run" | "socket_messages" => {
+                // A websocket's messages: those sent keep their order,
+                // as do those received; a send does not wait for a
+                // receive, nor a receive for a send. Opening and closing
+                // act on both.
+                let operation = if short == "socket_messages" {
+                    "receive".to_string()
+                } else {
+                    arguments
+                        .first()
+                        .and_then(|argument| self.literal(&argument.value))
+                        .unwrap_or_default()
+                };
+                let sides: &[&str] = match operation.as_str() {
+                    "send" => &["#websocket sent"],
+                    "receive" => &["#websocket received"],
+                    _ => &["#websocket sent", "#websocket received"],
+                };
+                for side in sides {
+                    value.effects.insert(Target::Web(
+                        FilePath::Literal(side.to_string()),
+                        FileUse::Write,
+                    ));
+                }
+            }
+            "metrics_run" => {
+                // Adding needs no order with other adding; setting a
+                // value and reading them all do.
+                let operation = arguments
+                    .first()
+                    .and_then(|argument| self.literal(&argument.value));
+                let metrics_use = match operation.as_deref() {
+                    Some("add" | "observe") => FileUse::Read,
+                    _ => FileUse::Write,
+                };
+                value.effects.insert(Target::Web(
+                    FilePath::Literal("#metrics".to_string()),
+                    metrics_use,
+                ));
+            }
+            "piece_lines" => {
+                // Reads its source where the program loops over it.
+                if let Some(source) = argument_values.first() {
+                    value.value.deferred.extend(source.deferred.clone());
+                }
+                if name.starts_with("http.") {
+                    let url = FilePath::Computed;
+                    value.effects.insert(Target::Web(url, FileUse::Read));
+                }
+            }
+            "http_head" => {
+                // Of the request `http_stream` started.
+                let url = FilePath::Computed;
+                value.effects.insert(Target::Web(url, FileUse::Read));
+            }
+            "http_download" => {
+                let parameters = [
+                    "method".to_string(),
+                    "url".to_string(),
+                    "headers".to_string(),
+                    "body".to_string(),
+                    "milliseconds".to_string(),
+                    "path".to_string(),
+                ];
+                let lined = line_up(&parameters, arguments);
+                let url = match lined[1] {
+                    Some(index) => self.url_of(&arguments[index].value),
+                    None => FilePath::Computed,
+                };
+                let path = match lined[5] {
+                    Some(index) => self.path_of(&arguments[index].value),
+                    None => FilePath::Computed,
+                };
+                value.effects.insert(Target::Web(url, FileUse::Read));
+                value.effects.insert(Target::File(path, FileUse::Write));
+            }
+            "copy_file" | "move_file" => {
+                let parameters = ["path".to_string(), "to".to_string()];
+                let lined = line_up(&parameters, arguments);
+                let named = |index: Option<usize>| match index {
+                    Some(index) => self.path_of(&arguments[index].value),
+                    None => FilePath::Computed,
+                };
+                let (from, to) = (named(lined[0]), named(lined[1]));
+                let from_use = if short == "copy_file" {
+                    FileUse::Read
+                } else {
+                    FileUse::Write
+                };
+                value.effects.insert(Target::File(from, from_use));
+                value.effects.insert(Target::File(to, FileUse::Write));
+            }
+            "exit" => {
+                // A barrier, unlike `panic`: nothing written after an
+                // `exit` starts early, so it never runs ahead of it.
+                value.effects.insert(Target::Pause);
+                self.mark_exit();
+            }
+            "panic" => {
+                self.mark_exit();
+            }
+            _ => unreachable!("`{short}`: nothing says what it acts on"),
+        }
+    }
+
     fn call(&mut self, callee: &Expression, arguments: &[Argument], call: &Expression) -> Value {
         let mut value = Value::default();
         let argument_values: Vec<Abstract> = arguments
@@ -2220,459 +2463,16 @@ impl<'a> Analyzer<'a> {
                 // Asks the pool whether to run a split statement's parts.
                 return value;
             }
-            let short = crate::modules::built_in_function(name).unwrap_or("");
-            match short {
-                "print" | "eprint" => {
-                    value.effects.insert(Target::Console);
-                    if let (Some(argument), Some(printed)) =
-                        (arguments.first(), argument_values.first())
-                    {
-                        let implicit =
-                            self.implicit_method(&argument.value, printed, "to_string", &[]);
-                        value.effects.extend(implicit);
-                    }
-                    return value;
-                }
-                "read_line" | "expect" | "input_bytes" | "output_bytes" => {
-                    value.effects.insert(Target::Console);
-                    return value;
-                }
-                crate::expect::COMPARED => {
-                    // Shown with `to_string` when the check fails.
-                    value.effects.insert(Target::Console);
-                    for (argument, shown) in arguments.iter().zip(&argument_values).skip(1) {
-                        let implicit =
-                            self.implicit_method(&argument.value, shown, "to_string", &[]);
-                        value.effects.extend(implicit);
-                    }
-                    return value;
-                }
-                crate::equality::ORDER => {
-                    // The parts of the values are ordered by their `compare`.
-                    if let Some(ty) = arguments
-                        .first()
-                        .and_then(|argument| self.type_of(&argument.value))
-                    {
-                        value.effects.extend(self.compare_effects(ty));
-                    }
-                    return value;
-                }
-                "now" => {
-                    value.effects.insert(Target::Clock);
-                    return value;
-                }
-                "pause" => {
-                    value.effects.insert(Target::Pause);
-                    return value;
-                }
-                "first_finished" | "trace_span" | "measured" | "network_serve" => {
-                    // What each function of the list does, when called.
-                    if let Some(works) = argument_values.first() {
-                        value.effects.extend(
-                            self.callable(&works.element(), CallSite { slots: Vec::new() }),
-                        );
-                    }
-                    if short == "measured" {
-                        value.effects.insert(Target::Clock);
-                    }
-                    if short == "network_serve" {
-                        // Until the listener is closed: a barrier.
-                        value.effects.insert(Target::Pause);
-                    }
-                    value.value = self.unknown(call);
-                    return value;
-                }
-                "local_zone" => {
-                    // Reads the environment and where /etc/localtime points.
-                    let path = FilePath::Literal("/etc/localtime".to_string());
-                    value.effects.insert(Target::File(path, FileUse::Read));
-                    return value;
-                }
-                "zone_data" => {
-                    let parameters = ["path".to_string()];
-                    let path = match line_up(&parameters, arguments)[0] {
-                        Some(index) => self.path_of(&arguments[index].value),
-                        None => FilePath::Computed,
-                    };
-                    value.effects.insert(Target::File(path, FileUse::Read));
-                    return value;
-                }
-                // The arguments and environment never change while the
-                // program runs: reading them acts on no target.
-                short if acts_on_nothing(short) => {
-                    return value;
-                }
-                "ui_kept" => {
-                    // What the function does, when it is called.
-                    if let Some(make) = argument_values.last() {
-                        value
-                            .effects
-                            .extend(self.callable(make, CallSite { slots: Vec::new() }));
-                    }
-                    value.value = self.unknown(call);
-                    return value;
-                }
-                "sql_run" | "sql_version" => {
-                    // The database's name and the tables the compiler
-                    // worked out, as `user:r order:w`, are literals in the
-                    // generated code that calls this.
-                    let names: &[&str] = match short {
-                        "sql_run" => &["name", "driver", "address", "schema", "tables"],
-                        _ => &["name", "tables"],
-                    };
-                    let parameters: Vec<String> =
-                        names.iter().map(|name| name.to_string()).collect();
-                    let slots = line_up(&parameters, arguments);
-                    let database = slots[0].and_then(|index| self.literal(&arguments[index].value));
-                    let tables = slots[names.len() - 1]
-                        .and_then(|index| self.literal(&arguments[index].value));
-                    match (database, tables) {
-                        // Applying migrations: everything before it comes
-                        // first, everything after waits.
-                        (_, Some(tables)) if tables == crate::sql::MIGRATE => {
-                            value.effects.insert(Target::Pause);
-                        }
-                        (Some(database), Some(tables)) => {
-                            for entry in tables.split_whitespace() {
-                                let (table, table_use) = match entry.rsplit_once(':') {
-                                    Some((table, "r")) => (table, FileUse::Read),
-                                    Some((table, _)) => (table, FileUse::Write),
-                                    None => (entry, FileUse::Write),
-                                };
-                                value.effects.insert(Target::Table(
-                                    database.clone(),
-                                    table.to_string(),
-                                    table_use,
-                                ));
-                            }
-                        }
-                        _ => {
-                            value.effects.insert(Target::Any);
-                        }
-                    }
-                    return value;
-                }
-                "process_run" | "process_start" | "process_control" | "process_lines"
-                | "update_run" => {
-                    // Another program may act on any file, URL or table: a
-                    // barrier, like `sleep`.
-                    value.effects.insert(Target::Pause);
-                    return value;
-                }
-                "server_run" => {
-                    // Serving runs until the program is stopped.
-                    value.effects.insert(Target::Pause);
-                    return value;
-                }
-                "store_get" | "store_put" | "store_swap" | "store_forget" => {
-                    // Each store is a target: reads of it may overlap,
-                    // writes wait for the reads and writes before them.
-                    let store = arguments
-                        .first()
-                        .and_then(|argument| self.literal(&argument.value))
-                        .unwrap_or_default();
-                    let store_use = if short == "store_get" {
-                        FileUse::Read
-                    } else {
-                        FileUse::Write
-                    };
-                    value.effects.insert(Target::Web(
-                        FilePath::Literal(format!("#store {store}")),
-                        store_use,
-                    ));
-                    return value;
-                }
-                "server_state" => {
-                    // Rate limits and stored sessions: shared state, used in
-                    // order.
-                    value.effects.insert(Target::Web(
-                        FilePath::Literal("#state".to_string()),
-                        FileUse::Write,
-                    ));
-                    return value;
-                }
-                "log_run" => {
-                    // Log lines keep their order with each other and with
-                    // what `print` writes, wherever they go.
-                    value.effects.insert(Target::Console);
-                    return value;
-                }
-                "redis_run" | "redis_listen" | "redis_follow" | "redis_subscribe" => {
-                    // Each declared key is a target: reads of it may
-                    // overlap, writes wait for what came before. A block's
-                    // `run` (any command) is a target of its own.
-                    let target = arguments
-                        .first()
-                        .and_then(|argument| self.literal(&argument.value))
-                        .unwrap_or_default();
-                    let operation = arguments
-                        .get(1)
-                        .and_then(|argument| self.literal(&argument.value))
-                        .unwrap_or_default();
-                    let key_use = if short == "redis_run"
-                        && matches!(operation.as_str(), "read" | "peek" | "watch")
-                    {
-                        FileUse::Read
-                    } else {
-                        FileUse::Write
-                    };
-                    value.effects.insert(Target::Web(
-                        FilePath::Literal(format!("#redis {target}")),
-                        key_use,
-                    ));
-                    return value;
-                }
-                short @ ("socket_run" | "socket_messages") => {
-                    // A websocket's messages: those sent keep their order,
-                    // as do those received; a send does not wait for a
-                    // receive, nor a receive for a send. Opening and closing
-                    // act on both.
-                    let operation = if short == "socket_messages" {
-                        "receive".to_string()
-                    } else {
-                        arguments
-                            .first()
-                            .and_then(|argument| self.literal(&argument.value))
-                            .unwrap_or_default()
-                    };
-                    let sides: &[&str] = match operation.as_str() {
-                        "send" => &["#websocket sent"],
-                        "receive" => &["#websocket received"],
-                        _ => &["#websocket sent", "#websocket received"],
-                    };
-                    for side in sides {
-                        value.effects.insert(Target::Web(
-                            FilePath::Literal(side.to_string()),
-                            FileUse::Write,
-                        ));
-                    }
-                    return value;
-                }
-                "network_run" | "network_coming" => {
-                    // Connections and packets, in the order written.
-                    value.effects.insert(Target::Web(
-                        FilePath::Literal("#network".to_string()),
-                        FileUse::Write,
-                    ));
-                    return value;
-                }
-                "metrics_run" => {
-                    // Adding needs no order with other adding; setting a
-                    // value and reading them all do.
-                    let operation = arguments
-                        .first()
-                        .and_then(|argument| self.literal(&argument.value));
-                    let metrics_use = match operation.as_deref() {
-                        Some("add" | "observe") => FileUse::Read,
-                        _ => FileUse::Write,
-                    };
-                    value.effects.insert(Target::Web(
-                        FilePath::Literal("#metrics".to_string()),
-                        metrics_use,
-                    ));
-                    return value;
-                }
-                "mail_run" => {
-                    // Mail goes out in the order it is written.
-                    value.effects.insert(Target::Web(
-                        FilePath::Literal("#mail".to_string()),
-                        FileUse::Write,
-                    ));
-                    return value;
-                }
-                "security_run" => {
-                    // Salts, nonces and tokens read the system's source of
-                    // randomness; reads may overlap.
-                    let path = FilePath::Literal("/dev/urandom".to_string());
-                    value.effects.insert(Target::File(path, FileUse::Read));
-                    return value;
-                }
-                "graphics_run" | "graphics_next" | "graphics_images" | "graphics_requests"
-                | "graphics_pick" | "work_give" | "work_take" => {
-                    // The app's window and its next handler: in order.
-                    value.effects.insert(Target::Web(
-                        FilePath::Literal("#app".to_string()),
-                        FileUse::Write,
-                    ));
-                    return value;
-                }
-                "sound_run" | "sound_wait" | "sound_ready" | "sound_record" => {
-                    // The speakers: sounds start and are waited for in order.
-                    value.effects.insert(Target::Web(
-                        FilePath::Literal("#sound".to_string()),
-                        FileUse::Write,
-                    ));
-                    return value;
-                }
-                "browser_next" => {
-                    // The page's next handler: set in order.
-                    value.effects.insert(Target::Web(
-                        FilePath::Literal("#page".to_string()),
-                        FileUse::Write,
-                    ));
-                    return value;
-                }
-                short @ ("server_publish" | "server_stream") => {
-                    // Messages to websockets, and the chunks of a streamed
-                    // answer, keep their order.
-                    let target = if short == "server_publish" {
-                        "#topics"
-                    } else {
-                        "#stream"
-                    };
-                    value.effects.insert(Target::Web(
-                        FilePath::Literal(target.to_string()),
-                        FileUse::Write,
-                    ));
-                    return value;
-                }
-                "http_open" | "http_close" => {
-                    // Ordered only with the other clients opened and closed.
-                    let path = FilePath::Literal("<http clients>".to_string());
-                    value.effects.insert(Target::File(path, FileUse::Write));
-                    return value;
-                }
-                short @ ("client_read" | "client_write") => {
-                    let parameters = [
-                        "client".to_string(),
-                        "method".to_string(),
-                        "url".to_string(),
-                    ];
-                    let url = match line_up(&parameters, arguments)[2] {
-                        Some(index) => self.url_of(&arguments[index].value),
-                        None => FilePath::Computed,
-                    };
-                    let web_use = if short == "client_read" {
-                        FileUse::Read
-                    } else {
-                        FileUse::Write
-                    };
-                    value.effects.insert(Target::Web(url, web_use));
-                    return value;
-                }
-                "piece_lines" => {
-                    // Reads its source where the program loops over it.
-                    if let Some(source) = argument_values.first() {
-                        value.value.deferred.extend(source.deferred.clone());
-                    }
-                    if name.starts_with("http.") {
-                        let url = FilePath::Computed;
-                        value.effects.insert(Target::Web(url, FileUse::Read));
-                    }
-                    return value;
-                }
-                "http_stream" | "http_head" => {
-                    // A streamed answer: the request starts at once, and
-                    // its body is read where the program loops over it.
-                    let url = match arguments.get(1).filter(|_| short == "http_stream") {
-                        Some(argument) => self.url_of(&argument.value),
-                        None => FilePath::Computed,
-                    };
-                    value.effects.insert(Target::Web(url, FileUse::Read));
-                    return value;
-                }
-                "http_download" => {
-                    let parameters = [
-                        "method".to_string(),
-                        "url".to_string(),
-                        "headers".to_string(),
-                        "body".to_string(),
-                        "milliseconds".to_string(),
-                        "path".to_string(),
-                    ];
-                    let lined = line_up(&parameters, arguments);
-                    let url = match lined[1] {
-                        Some(index) => self.url_of(&arguments[index].value),
-                        None => FilePath::Computed,
-                    };
-                    let path = match lined[5] {
-                        Some(index) => self.path_of(&arguments[index].value),
-                        None => FilePath::Computed,
-                    };
-                    value.effects.insert(Target::Web(url, FileUse::Read));
-                    value.effects.insert(Target::File(path, FileUse::Write));
-                    return value;
-                }
-                short @ ("http_read" | "http_write" | "browser_fetch") => {
-                    let parameters = ["method".to_string(), "url".to_string()];
-                    let url = match line_up(&parameters, arguments)[1] {
-                        Some(index) => self.url_of(&arguments[index].value),
-                        None => FilePath::Computed,
-                    };
-                    let web_use = if short != "http_write" {
-                        FileUse::Read
-                    } else {
-                        FileUse::Write
-                    };
-                    value.effects.insert(Target::Web(url, web_use));
-                    return value;
-                }
-                "temporary_folder_path" => {
-                    // Makes a folder of a new name: ordered only with the
-                    // other temporary folders made.
-                    let path = FilePath::Literal("<temporary folders>".to_string());
-                    value.effects.insert(Target::File(path, FileUse::Write));
-                    return value;
-                }
-                "system_seed" => {
-                    // Reads the system's source of randomness.
-                    let path = FilePath::Literal("/dev/urandom".to_string());
-                    value.effects.insert(Target::File(path, FileUse::Read));
-                    return value;
-                }
-                short @ ("read_file" | "read_bytes" | "write_file" | "append_file"
-                | "delete_file" | "file_exists" | "list_folder" | "create_folder"
-                | "delete_folder" | "file_facts" | "file_part" | "file_mode") => {
-                    let parameters = ["path".to_string(), "contents".to_string()];
-                    let path = match line_up(&parameters, arguments)[0] {
-                        Some(index) => self.path_of(&arguments[index].value),
-                        None => FilePath::Computed,
-                    };
-                    let file_use = if matches!(
-                        short,
-                        "read_file"
-                            | "read_bytes"
-                            | "file_exists"
-                            | "list_folder"
-                            | "file_facts"
-                            | "file_part"
-                    ) {
-                        FileUse::Read
-                    } else {
-                        FileUse::Write
-                    };
-                    value.effects.insert(Target::File(path, file_use));
-                    return value;
-                }
-                "copy_file" | "move_file" => {
-                    let parameters = ["path".to_string(), "to".to_string()];
-                    let lined = line_up(&parameters, arguments);
-                    let named = |index: Option<usize>| match index {
-                        Some(index) => self.path_of(&arguments[index].value),
-                        None => FilePath::Computed,
-                    };
-                    let (from, to) = (named(lined[0]), named(lined[1]));
-                    let from_use = if short == "copy_file" {
-                        FileUse::Read
-                    } else {
-                        FileUse::Write
-                    };
-                    value.effects.insert(Target::File(from, from_use));
-                    value.effects.insert(Target::File(to, FileUse::Write));
-                    return value;
-                }
-                "exit" => {
-                    // A barrier, unlike `panic`: nothing written after an
-                    // `exit` starts early, so it never runs ahead of it.
-                    value.effects.insert(Target::Pause);
-                    self.mark_exit();
-                    return value;
-                }
-                "panic" => {
-                    self.mark_exit();
-                    return value;
-                }
-                _ => {}
+            if let Some(built_in) = built_ins::find(name) {
+                self.built_in(
+                    built_in,
+                    name,
+                    arguments,
+                    &argument_values,
+                    call,
+                    &mut value,
+                );
+                return value;
             }
             if let Some(&index) = self.function_names.get(name.as_str()) {
                 let parameters = parameter_names(self.functions[index]);

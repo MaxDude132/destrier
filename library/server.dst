@@ -94,6 +94,16 @@ class Server {
     // are answered with `cache-control: private, no-store`. With `false`,
     // only the language goes along, and everyone gets the signed-out page.
     personal_pages: Bool = false
+    // How long a frontend's page rendered for one request answers the next
+    // ones for the same address and language: none, so each is rendered anew,
+    // unless given (`Duration.of_seconds(10)`), which spares a server many
+    // people ask the same pages of. Personal pages are never kept.
+    page_cache: Duration = Duration.of_seconds(0)
+    // How many connections one client (an address, or an IPv6 network) may
+    // have open at a time; more are closed at once. Addresses that are not
+    // public, such as a proxy's beside the server, have no limit, and neither
+    // has any behind `trusted_proxies`. 0 for no limit.
+    client_connections: Int = 1000
 }
 
 // A group of routes declared in a file of its own:
@@ -575,6 +585,11 @@ class App {
         server_state("proxies", field("{self.settings.trusted_proxies}"))
         if self.settings.personal_pages {
             server_state("personal", "")
+        }
+        server_state("connections", field("{self.settings.client_connections}"))
+        kept = self.settings.page_cache.nanoseconds / 1000000
+        if kept > 0 {
+            server_state("page_cache", field("{kept}"))
         }
         use_for_requests(self.settings.logger)
         problem = server_run(
@@ -1692,7 +1707,7 @@ fun sessions(
                 store.save(id, signed, now().unix_seconds() + seconds)
                 id
             } else {
-                seal(signed, secret, expires_in = max_age)
+                seal(signed, secret, expires_in = max_age, purpose = "session")
             }
             wants_token = response.headers.get("x-destrier-sign-in-token") ?? "" == "1"
             headers = response
@@ -1755,8 +1770,9 @@ fun memory_store() -> SessionStore {
 
 // Cross-origin requests (CORS): lets pages of the `origins` sites call the
 // API from a browser ("*" for any site). Answers browsers' preflight
-// `OPTIONS` requests itself. `credentials = true` lets them send cookies,
-// and then each origin is named back rather than "*".
+// `OPTIONS` requests itself. `credentials = true` lets them send cookies:
+// the origins are then named, since with "*" any site could act for the
+// people signed in (a panic when the server starts).
 fun cors(
     origins: List<String> = ["*"],
     methods: List<String> = ["GET", "POST", "PUT", "PATCH", "DELETE"],
@@ -1765,12 +1781,17 @@ fun cors(
     expose: List<String> = [],
     max_age: Duration = Duration.of_minutes(10),
 ) -> (Request, (Request) -> Response) -> Response {
+    if credentials && origins.contains("*") {
+        panic(
+            "server: cors with `credentials = true` needs the origins by name: with \"*\" any site could act for the people signed in",
+        )
+    }
     fun layer(request: Request, next: (Request) -> Response) -> Response {
         origin = request.headers.get("origin") ?? return next(request)
         if !origins.contains("*") && !origins.contains(origin) {
             return next(request)
         }
-        allowed = if credentials || !origins.contains("*") { origin } else { "*" }
+        allowed = if !origins.contains("*") { origin } else { "*" }
         fun allow(response: Response) -> Response {
             base = response.headers.with("access-control-allow-origin", allowed)
             varied = response.headers.get("vary")
@@ -1869,10 +1890,10 @@ class LimitReached {
 }
 
 // Who a request is from: who is signed in (as `sessions(...)` tells), else
-// the client's address. `Limit`'s key.
+// the client's network (see `client_network`). `Limit`'s key.
 fun who_asks(request: Request) -> String {
     signed = request.attributes.get("signed_in")
-    signed? { "user {signed}" } else { "client {request.client}" }
+    signed? { "user {signed}" } else { "client {client_network(request)}" }
 }
 
 // What a limit has for someone.
@@ -1940,7 +1961,7 @@ fun limited(context: Context, limit: Limit, route: String) -> () ! Failed {
 fun rate_limit(
     requests: Int,
     per: Duration,
-    key: (Request) -> String = client_address,
+    key: (Request) -> String = client_network,
     refused: ((Request) -> Response)? = none,
     count: ((String, Int, Duration) -> Int)? = none,
 ) -> (Request, (Request) -> Response) -> Response {
@@ -1970,9 +1991,17 @@ fun rate_limit(
     layer
 }
 
-// The address of the client that sent a request: `rate_limit`'s key.
+// The address of the client that sent a request.
 fun client_address(request: Request) -> String {
     request.client
+}
+
+// The network of the client that sent a request, `rate_limit`'s key: an IPv4
+// address itself, and the first half of an IPv6 one (`2001:db8:1:2::/64`),
+// since each client has the whole other half to itself and could ask from
+// another address each time.
+fun client_network(request: Request) -> String {
+    server_state("network", field(request.client))
 }
 
 // Headers that make browsers safer with the app's pages: no guessing of
@@ -2190,7 +2219,7 @@ fun form_json(context: Context, kinds: String) -> String {
     // Texts and files, by name.
     texts = form_texts(request)
     no_files: Map<String, List<String>> = Map()
-    files = multipart? { part_texts(fields(multipart), "file") } else { no_files }
+    files = multipart? { part_texts(form_parts(multipart), "file") } else { no_files }
     fun entry(kind_of: String) -> String {
         colon = kind_of.index_of(":") ?? return ""
         name = kind_of.slice(0, colon)
@@ -2236,11 +2265,23 @@ fun form_json(context: Context, kinds: String) -> String {
     "\{{kinds.split(",").map(entry).filter(not_empty).join(",")}}"
 }
 
+// A multipart form's parts, each as three fields: its name, its kind and what
+// it holds. Over the network the request's attribute names the runtime's call
+// (`@` and its number), which reads the parts and writes the files the first
+// time a handler asks for them: a request no handler takes writes none.
+private fun form_parts(form: String) -> List<String> {
+    if form.starts_with("@") {
+        fields(server_state("parts", field(form.slice(1, form.length()))))
+    } else {
+        fields(form)
+    }
+}
+
 // A form's texts, by the name of their input.
 private fun form_texts(request: Request) -> Map<String, List<String>> {
     multipart = request.attributes.get("form")
     multipart? {
-        part_texts(fields(multipart), "text")
+        part_texts(form_parts(multipart), "text")
     } else {
         pairs_of(fields(server_state("form", field_bytes(request.body))))
     }
@@ -2319,7 +2360,7 @@ private fun upload_json(
 // image or has more than `image_pixels` pixels.
 fun form_problems(context: Context, kinds: String) -> List<Problem> {
     multipart = context.request.attributes.get("form") ?? return []
-    files = part_texts(fields(multipart), "file")
+    files = part_texts(form_parts(multipart), "file")
     fun of_field(kind_of: String) -> List<Problem> {
         colon = kind_of.index_of(":") ?? return []
         name = kind_of.slice(0, colon)
@@ -2690,7 +2731,7 @@ private fun session_value(token: String, secret: String, store: SessionStore?) -
     store? {
         store.load(token)
     } else {
-        match unseal(token, secret) {
+        match unseal(token, secret, purpose = "session") {
             Failure(_) => none
             found => found
         }
@@ -2916,8 +2957,7 @@ private fun fields(text: String) -> List<String> {
 
 // A request as the runtime writes it: "request", the connection, the
 // method, the path, the query's names and values, the headers, the body,
-// the client's address, the scheme, and whether the body is a parsed form
-// (then the form's parts).
+// the client's address and the scheme.
 private fun context_of(given: List<String>) -> Context {
     connection = (given.get(1) ?? "0").to_int() ?? 0
     method = given.get(2) ?? "GET"
@@ -2935,11 +2975,7 @@ private fun context_of(given: List<String>) -> Context {
         body,
         Duration.of_seconds(30),
         client = client,
-        attributes = if given.get(9) ?? "" == "1" {
-            attributes.with("form", given.get(10) ?? "")
-        } else {
-            attributes
-        },
+        attributes = attributes,
     )
     Context(connection, request, path, Map(), query)
 }
@@ -3026,18 +3062,20 @@ fun reason_for(status: Int) -> String {
     }
 }
 
-// The /docs page: Swagger UI, loaded by the browser from a CDN.
+// The /docs page: Swagger UI, loaded by the browser from a CDN. Its version
+// is exact and its files have their hashes (`integrity`): a browser runs
+// these and no others, whatever the CDN gives.
 private fun docs_page(title: String) -> String {
     "<!DOCTYPE html>
 <html>
 <head>
 <meta charset=\"utf-8\">
-<title>{title}</title>
-<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css\">
+<title>{title.replace("&", "&amp;").replace("<", "&lt;")}</title>
+<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.36.0/swagger-ui.css\" integrity=\"sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc\" crossorigin=\"anonymous\">
 </head>
 <body>
 <div id=\"swagger-ui\"></div>
-<script src=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js\"></script>
+<script src=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.36.0/swagger-ui-bundle.js\" integrity=\"sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+\" crossorigin=\"anonymous\"></script>
 <script>
 window.ui = SwaggerUIBundle(\{ url: \"/openapi.json\", dom_id: \"#swagger-ui\" })
 </script>

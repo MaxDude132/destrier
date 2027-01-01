@@ -324,9 +324,12 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             ExpressionKind::For { .. } => found = true,
             ExpressionKind::Call { callee, .. } => match &callee.kind {
                 ExpressionKind::Name(name) => {
-                    let built_in = crate::modules::built_in_function(name);
-                    let builtin_file = built_in.is_some_and(|short| {
-                        !matches!(short, "print" | "eprint" | "panic" | "exit" | "expect")
+                    let built_in = crate::built_ins::find(name);
+                    let builtin_file = built_in.is_some_and(|built_in| {
+                        !matches!(
+                            built_in.name,
+                            "print" | "eprint" | "panic" | "exit" | "expect"
+                        )
                     });
                     let program_function = self.function_names.contains_key(name);
                     let class = self.class_names.contains_key(name);

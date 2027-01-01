@@ -452,3 +452,123 @@ fn foreign_blocks_need_to_be_allowed() {
     let output = succeeds(place.dst(&["run", "main.dst"]));
     assert!(output.contains('1'), "{output}");
 }
+
+/// What each name of the library needs, and what the built-in functions it
+/// reaches need, where that is more: a name added to the library changes this
+/// list, and so is looked at.
+#[test]
+fn every_library_name_has_its_effects() {
+    use destrier::built_ins::{self, Seen};
+    use destrier::packages::{Effect, library_effects};
+    use destrier::syntax::{Expression, ExpressionKind, Item};
+    use destrier::web::visit::{Visitor, walk_expression, walk_item};
+    use std::collections::{BTreeMap, BTreeSet};
+
+    /// The names an item uses.
+    #[derive(Default)]
+    struct Names(BTreeSet<String>);
+    impl Visitor for Names {
+        fn expression(&mut self, expression: &mut Expression) {
+            if let ExpressionKind::Name(name) = &expression.kind {
+                self.0.insert(name.clone());
+            }
+            walk_expression(self, expression);
+        }
+    }
+
+    let words = |effects: &BTreeSet<Effect>| -> String {
+        let words: Vec<&str> = effects.iter().map(|effect| effect.word()).collect();
+        if words.is_empty() {
+            "nothing".to_string()
+        } else {
+            words.join(", ")
+        }
+    };
+    let mut lines = Vec::new();
+    for module in destrier::modules::library_names() {
+        let source = destrier::modules::library_module(module).unwrap();
+        let (mut program, _) = destrier::parser::parse_program(source);
+        let mut uses: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut reaches: BTreeMap<String, BTreeSet<Effect>> = BTreeMap::new();
+        let mut offered = BTreeSet::new();
+        for function in built_ins::of_module(module) {
+            let needs = function.needs.iter().copied().collect();
+            reaches.insert(function.name.to_string(), needs);
+            if function.seen == Seen::Imported {
+                offered.insert(function.name.to_string());
+            }
+        }
+        for item in &mut program.items {
+            let name = match item {
+                Item::Import(import) => {
+                    let from: Vec<&str> =
+                        import.path.iter().map(|part| part.name.as_str()).collect();
+                    for name in &import.names {
+                        let needs = library_effects(&from.join("."), &name.name);
+                        reaches.insert(name.name.clone(), needs.iter().copied().collect());
+                    }
+                    continue;
+                }
+                Item::Function(function) => function.name.name.clone(),
+                Item::Class(class) => class.name.name.clone(),
+                Item::Enum(declared) => declared.name.name.clone(),
+                _ => continue,
+            };
+            let mut names = Names::default();
+            walk_item(&mut names, item);
+            uses.entry(name.clone()).or_default().extend(names.0);
+            offered.insert(name);
+        }
+        for private in &program.private {
+            offered.remove(&private.name);
+        }
+        // What is reached through the module's other functions and classes.
+        loop {
+            let mut changed = false;
+            for (name, used) in &uses {
+                let found: BTreeSet<Effect> = used
+                    .iter()
+                    .filter_map(|used| reaches.get(used))
+                    .flatten()
+                    .copied()
+                    .collect();
+                let held = reaches.entry(name.clone()).or_default();
+                let before = held.len();
+                held.extend(found);
+                changed |= held.len() > before;
+            }
+            if !changed {
+                break;
+            }
+        }
+        for name in offered {
+            // (A method of an enum is reached through its values.)
+            if name.contains('.') && !name.starts_with("Command.") {
+                continue;
+            }
+            let needs: BTreeSet<Effect> = library_effects(module, &name).iter().copied().collect();
+            let more: BTreeSet<Effect> = reaches
+                .get(&name)
+                .into_iter()
+                .flatten()
+                .filter(|effect| !needs.contains(effect))
+                .copied()
+                .collect();
+            let mut line = format!("{module}.{name}: {}", words(&needs));
+            if !more.is_empty() {
+                line.push_str(&format!(" (reaches {})", words(&more)));
+            }
+            lines.push(line);
+        }
+    }
+    let found = lines.join("\n") + "\n";
+    let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/packages/library_effects.txt");
+    if std::env::var_os("DESTRIER_BLESS").is_some() {
+        std::fs::write(&file, &found).unwrap();
+    }
+    let kept = std::fs::read_to_string(&file).unwrap_or_default();
+    assert_eq!(
+        found, kept,
+        "see `library_effects` in src/packages.rs, then run with DESTRIER_BLESS=1"
+    );
+}

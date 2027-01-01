@@ -3461,6 +3461,22 @@ done:
     return failure;
 }
 
+bool destrier_public_address(const struct sockaddr *address);
+
+// Whether the server at the other end of `socket` is this machine.
+static bool peer_is_local(int socket) {
+    struct sockaddr_storage peer;
+    socklen_t size = sizeof peer;
+    if (getpeername(socket, (struct sockaddr *)&peer, &size) != 0) {
+        return false;
+    }
+    if (peer.ss_family == AF_INET) {
+        return ((const unsigned char *)&((struct sockaddr_in *)&peer)->sin_addr)[0] == 127;
+    }
+    return peer.ss_family == AF_INET6 &&
+           IN6_IS_ADDR_LOOPBACK(&((struct sockaddr_in6 *)&peer)->sin6_addr);
+}
+
 // Signs in, then waits until the server is ready for statements.
 static char *postgres_sign_in(Postgres *postgres, Address *address) {
     message_start(postgres, 0);
@@ -3512,6 +3528,15 @@ static char *postgres_sign_in(Postgres *postgres, Address *address) {
         case 0:  // signed in
             break;
         case 3:  // cleartext
+            // Anyone on the way would read it.
+            if (postgres->tls == NULL && address->host[0] != '/' &&
+                strcmp(address->sslmode, "disable") != 0 && !peer_is_local(postgres->socket)) {
+                return text_format("Postgres at %s asks for the password as it is, over a "
+                                   "connection that is not encrypted: turn on TLS there "
+                                   "(sslmode=verify-full), or its scram-sha-256 sign-in; "
+                                   "sslmode=disable sends it all the same",
+                                   address->host);
+            }
             failure = postgres_password_message(postgres, password);
             break;
         case 5: {  // MD5
@@ -3629,6 +3654,26 @@ static void postgres_close(Postgres *postgres) {
     free(postgres);
 }
 
+// Says once per database that what goes to it over the internet may be read or
+// changed on the way: without a check of the server's certificate, whoever
+// stands between the two can pass for it.
+static void postgres_unchecked(Database *database, const Address *address, int socket, bool tls,
+                               int verify) {
+    static _Atomic(bool) told = false;
+    struct sockaddr_storage peer;
+    socklen_t size = sizeof peer;
+    if ((tls && verify == 2) || address->host[0] == '/' ||
+        getpeername(socket, (struct sockaddr *)&peer, &size) != 0 ||
+        !destrier_public_address((const struct sockaddr *)&peer) || atomic_exchange(&told, true)) {
+        return;
+    }
+    fprintf(stderr,
+            "sql %s: the connection to %s goes over the internet %s: add sslmode=verify-full to "
+            "its URL\n",
+            database->name, address->host,
+            tls ? "without checking that it is that server" : "without encryption");
+}
+
 static char *postgres_connect(Database *database, Connection *connection) {
     Address address;
     char *failure = address_parse(database->address, &address);
@@ -3700,6 +3745,7 @@ static char *postgres_connect(Database *database, Connection *connection) {
         }
     }
     if (failure == NULL) {
+        postgres_unchecked(database, &address, fd, postgres->tls != NULL, verify);
         failure = postgres_sign_in(postgres, &address);
     }
     address_free(&address);

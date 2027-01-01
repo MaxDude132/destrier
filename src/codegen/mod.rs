@@ -30,6 +30,7 @@
 
 mod accumulate;
 mod borrow;
+mod built_ins;
 mod calls;
 mod dynamic;
 mod fold;
@@ -1688,7 +1689,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     // ----- The runtime -------------------------------------------------------
 
-    /// Declares (once) and returns a function of `runtime/runtime.c`.
+    /// Declares (once) and returns a function of the runtime.
     fn runtime(&self, name: &str) -> FunctionValue<'ctx> {
         if let Some(function) = self.module.get_function(name) {
             return function;
@@ -2382,7 +2383,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// Hands the runtime the string literals longer than 8 bytes, so that
-    /// maps store these literals in place of equal keys (runtime.c,
+    /// maps store these literals in place of equal keys (collections.c,
     /// "Interned keys").
     fn intern_literals(&mut self) -> Result<()> {
         let mut long: Vec<(&String, &PointerValue<'ctx>)> = self

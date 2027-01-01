@@ -641,15 +641,21 @@ static bool ws_has_token(const char *value, const char *token) {
 // Connects and shakes hands. NULL on success, else why not (allocated).
 static char *ws_handshake(WsConnection *connection) {
     WsUrl url;
+    for (const char *at = connection->url; *at != '\0'; at++) {
+        if ((unsigned char)*at <= ' ' || *at == 0x7f) {
+            return ws_format("the URL holds a space, a line break or another control character");
+        }
+    }
+    for (const char *at = connection->headers; *at != '\0'; at++) {
+        if (((unsigned char)*at < ' ' && *at != '\n' && *at != '\t') || *at == 0x7f) {
+            return ws_format("a header holds a line break or another control character");
+        }
+    }
     if (!ws_parse_url(connection->url, &url)) {
         return ws_format("`%s` is not a ws://, wss://, http:// or https:// URL", connection->url);
     }
     int64_t deadline = ws_now() + (connection->timeout > 0 ? connection->timeout : 30000);
     char *problem = NULL;
-    if (url.secure && destrier_tls_start == NULL) {
-        free(url.target);
-        return ws_format("wss:// needs TLS, which this `dst` lacks for this system");
-    }
     connection->socket = ws_connect(&url, deadline, &problem);
     if (connection->socket < 0) {
         free(url.target);

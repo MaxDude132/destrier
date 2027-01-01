@@ -5,7 +5,7 @@
 //! each, a small C function written here ([`shim_name`]), which takes and
 //! gives values as Destrier keeps them (an `Int` word, a `String` object, a
 //! handle's object), turns them into C values with the runtime's help
-//! (`runtime/runtime.c`, "Foreign functions") and calls the library's
+//! (`runtime/values.c`) and calls the library's
 //! function. The driver compiles these functions with the program and links
 //! the libraries the blocks name ([`libraries`]).
 //!

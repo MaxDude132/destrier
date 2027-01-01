@@ -105,6 +105,16 @@ print("signed {signed.status}")
 cookie = (signed.headers.get("set-cookie") ?? "").split(";").first() ?? ""
 headers = Map("cookie" -> cookie, "content-type" -> "application/json")
 line("me", app.test(Request.get("/admin/api/me").with(headers = headers)))!
+// Someone guessing from elsewhere is stopped, whatever the name.
+fun guessed(number: Int) -> Int {
+    guess = Request.post("/admin/api/sign-in", "\{\"name\": \"nobody\", \"password\": \"nope {number}\"}")
+    app.test(guess.with(client = "203.0.113.7")).status
+}
+guesses = (1..=40).map(guessed).to_list()
+fun wrong_password(status: Int) -> Bool {
+    status == 401
+}
+print("guesses {guesses.filter(wrong_password).length()} {guesses.last() ?? 0}")
 line("page1", app.test(Request.get("/admin/api/post?sort=title").with(headers = headers)))!
 line("page2", app.test(Request.get("/admin/api/post?sort=title&page=2").with(headers = headers)))!
 line("search", app.test(Request.get("/admin/api/post?search=orl").with(headers = headers)))!
@@ -186,6 +196,7 @@ fn the_api_lists_searches_filters_and_changes_rows() {
         r#"wrong 401 {"message":"wrong name or password","field":"","code":401}"#,
         "signed 204",
         r#"me 200 {"id":1,"name":"max"}"#,
+        "guesses 30 429",
         r#"page1 200 {"rows":[{"row":{"id":1,"title":"Hello","body":"","published":false,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«Hello»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true,"many":{},"computed":{}},{"row":{"id":3,"title":"Third","body":"","published":false,"day":"2026-12-01","status":"Live","author_id":1,"editor_id":null},"label":"«Third»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":true,"many":{},"computed":{}}],"total":3,"page":1,"pages":2,"can_add":true}"#,
         r#"page2 200 {"rows":[{"row":{"id":2,"title":"World","body":"","published":true,"day":null,"status":"Draft","author_id":1,"editor_id":null},"label":"«World»","labels":{"author_id":"Ann"},"can_edit":true,"can_delete":false,"many":{},"computed":{}}],"total":3,"page":2,"pages":2,"can_add":true}"#,
         r#"search 200 {"rows":[{"row":{"id":2,"#,

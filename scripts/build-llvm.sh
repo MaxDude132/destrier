@@ -22,6 +22,13 @@ source=llvm-project-$version.src
 if [ ! -d "$source" ]; then
     curl -fsSL -o "$source.tar.xz" \
         "https://github.com/llvm/llvm-project/releases/download/llvmorg-$version/$source.tar.xz"
+    # The archive of the release, whatever the download gives.
+    sum=0b58557a6d32ceee97c8d533a59b9212d87e0fc4d2833924eb6c611247db2f2a
+    if command -v sha256sum > /dev/null; then
+        echo "$sum  $source.tar.xz" | sha256sum -c
+    else
+        echo "$sum  $source.tar.xz" | shasum -a 256 -c
+    fi
     tar -xJf "$source.tar.xz" "$source/llvm" "$source/cmake" "$source/third-party"
 fi
 

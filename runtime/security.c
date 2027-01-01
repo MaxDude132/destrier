@@ -8,6 +8,7 @@
 // and gets fields back: "ok" and the results, or "error" and why.
 
 int destrier_random_bytes(unsigned char *out, size_t length);
+bool destrier_utf8_valid(const char *bytes, size_t length);
 void destrier_sha256(const unsigned char *input, size_t length, unsigned char out[32]);
 size_t destrier_digest(const char *name, const unsigned char *key, size_t key_length, bool keyed,
                        const unsigned char *input, size_t length, unsigned char out[64]);
@@ -262,10 +263,26 @@ static void security_key(const char *secret, size_t length, const char *purpose,
                        strlen(purpose), key);
 }
 
+// What the key of a sealed token is made for: a token sealed for one purpose
+// does not open for another (spec item 458).
+static void security_token_key(const char *secret, size_t length, const char *purpose,
+                               size_t purpose_length, unsigned char key[32]) {
+    SecurityText label = {0};
+    security_add(&label, "destrier sealed token", strlen("destrier sealed token"));
+    if (purpose_length > 0) {
+        security_add(&label, ": ", 2);
+        security_add(&label, purpose, purpose_length);
+    }
+    security_add(&label, "", 1);
+    security_key(secret, length, label.bytes, key);
+    free(label.bytes);
+}
+
 static void security_seal(SecurityText *out, const char *secret, size_t secret_length,
+                          const char *purpose, size_t purpose_length,
                           const char *text, size_t length) {
     unsigned char key[32];
-    security_key(secret, secret_length, "destrier sealed token", key);
+    security_token_key(secret, secret_length, purpose, purpose_length, key);
     unsigned char *sealed = malloc(12 + length + 16);
     if (sealed == NULL) {
         abort();
@@ -286,6 +303,7 @@ static void security_seal(SecurityText *out, const char *secret, size_t secret_l
 }
 
 static void security_unseal(SecurityText *out, const char *secret, size_t secret_length,
+                            const char *purpose, size_t purpose_length,
                             const char *token, size_t length) {
     size_t sealed_length = 0;
     unsigned char *sealed = security_unbase64(token, length, &sealed_length);
@@ -296,7 +314,7 @@ static void security_unseal(SecurityText *out, const char *secret, size_t secret
         return;
     }
     unsigned char key[32];
-    security_key(secret, secret_length, "destrier sealed token", key);
+    security_token_key(secret, secret_length, purpose, purpose_length, key);
     size_t text_length = sealed_length - 12 - 16;
     unsigned char *text = malloc(text_length + 1);
     if (text == NULL) {
@@ -455,9 +473,11 @@ String *destrier_security_run(String *operation, String *arguments) {
             }
         }
     } else if (strcmp(name, "seal") == 0) {
-        security_seal(&out, starts[0], lengths[0], starts[1], lengths[1]);
+        security_seal(&out, starts[0], lengths[0], starts[1], lengths[1], starts[2],
+                      lengths[2]);
     } else if (strcmp(name, "unseal") == 0) {
-        security_unseal(&out, starts[0], lengths[0], starts[1], lengths[1]);
+        security_unseal(&out, starts[0], lengths[0], starts[1], lengths[1], starts[2],
+                        lengths[2]);
     } else if (strcmp(name, "sign") == 0) {
         // HMAC-SHA256 of the text with the secret, in base64url.
         unsigned char signature[32];
@@ -485,10 +505,7 @@ String *destrier_security_run(String *operation, String *arguments) {
         size_t length = 0;
         unsigned char *bytes = security_unbase64(starts[0], lengths[0], &length);
         // Only text comes out: a value that is not UTF-8 is not one.
-        bool text = bytes != NULL;
-        for (size_t index = 0; text && index < length; index++) {
-            text = bytes[index] != 0;
-        }
+        bool text = bytes != NULL && destrier_utf8_valid((const char *)bytes, length);
         if (!text) {
             security_field_c(&out, "error");
             security_field_c(&out, "not base64 text");

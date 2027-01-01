@@ -35,6 +35,9 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref) || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   LLVM_PACKAGES: llvm-18-dev libpolly-18-dev zlib1g-dev libzstd-dev clang-18 lld-18 wasi-libc libclang-rt-18-dev-wasm32
@@ -42,8 +45,11 @@ env:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    env:
+      # The C files of Destrier's own that build.rs compiles.
+      DESTRIER_DENY_WARNINGS: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Every test file is in a test group
         run: |
           missing=0
@@ -57,10 +63,9 @@ jobs:
           exit $missing
       - name: Install LLVM 18
         run: sudo apt-get update && sudo apt-get install -y $LLVM_PACKAGES
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo fmt --check
@@ -115,11 +120,12 @@ jobs:
       CARGO_PROFILE_DEV_OPT_LEVEL: 1
       CARGO_PROFILE_TEST_OPT_LEVEL: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install LLVM 18
         run: sudo apt-get update && sudo apt-get install -y $LLVM_PACKAGES
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # Postgres (with pgvector, its extension made by a superuser) is the
@@ -193,7 +199,7 @@ jobs:
       # runtime's. A ui or page program takes 6 to 18 s to build, about 2 s
       # from the cache.
       - name: Restore dst's build cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/dst-cache
           key: dst-${{ runner.os }}-${{ matrix.group }}-${{ github.sha }}
@@ -216,7 +222,7 @@ jobs:
         run: find "$RUNNER_TEMP/dst-cache" -type f ! -newer "$RUNNER_TEMP/dst-cache-start" -delete
       - name: Save dst's build cache
         if: always() && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/dst-cache
           key: dst-${{ runner.os }}-${{ matrix.group }}-${{ github.sha }}
@@ -227,6 +233,9 @@ jobs:
       - name: Build a page as the documentation says
         if: contains(matrix.tests, '--test browser')
         run: ./target/debug/dst build --target web examples/counter.dst && test -s examples/counter-web/counter.wasm
+      - name: The C compilers find nothing to say of the runtime
+        if: matrix.group == 'runtime'
+        run: scripts/check-runtime.sh ./target/debug/dst
       - name: Doc tests
         if: matrix.group == 'runtime'
         run: cargo test --doc
@@ -243,11 +252,12 @@ jobs:
       CARGO_PROFILE_DEV_OPT_LEVEL: 1
       CARGO_PROFILE_TEST_OPT_LEVEL: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install LLVM 18
         run: sudo apt-get update && sudo apt-get install -y $LLVM_PACKAGES
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build dst
@@ -260,7 +270,7 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - uses: reactivecircus/android-emulator-runner@v2
+      - uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         with:
           api-level: 34
           arch: x86_64
@@ -274,7 +284,7 @@ jobs:
           script: scripts/android-emulator-tests.sh
       - name: The app's screen
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: android-app
           path: target/android-app.png
@@ -315,12 +325,13 @@ jobs:
       # per thread count here, 25 on Linux.
       DESTRIER_STRESS_RUNS: 5
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Install LLVM 18
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/llvm" && cd "$RUNNER_TEMP/llvm"
           curl -sSfL -o llvm.tar.xz https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-pc-windows-msvc.tar.xz
+          echo "22c5907db053026cc2a8ff96d21c0f642a90d24d66c23c6d28ee7b1d572b82e8  llvm.tar.xz" | sha256sum -c
           tar -xf llvm.tar.xz --strip-components=1 && rm llvm.tar.xz
           # LLVM's Windows build lists libxml2 (for lld's manifests, which
           # dst never uses) among its libraries: an empty one stands in.
@@ -328,7 +339,7 @@ jobs:
           bin/clang.exe --target=x86_64-pc-windows-msvc -c lib/empty.c -o lib/empty.obj
           bin/llvm-lib.exe /out:lib/libxml2s.lib lib/empty.obj
           echo "LLVM_SYS_181_PREFIX=$RUNNER_TEMP\llvm" >> "$GITHUB_ENV"
-      - uses: msys2/setup-msys2@v2
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2
         id: msys2
         with:
           msystem: UCRT64
@@ -336,8 +347,9 @@ jobs:
       - name: MinGW-w64's GCC first on PATH
         shell: bash
         run: echo "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" >> "$GITHUB_PATH"
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Install Rust
+        run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: ${{ matrix.group }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
@@ -407,7 +419,7 @@ jobs:
       # runtime's. A ui or page program takes 6 to 18 s to build, about 2 s
       # from the cache.
       - name: Restore dst's build cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/dst-cache
           key: dst-${{ runner.os }}-${{ matrix.group }}-${{ github.sha }}
@@ -430,7 +442,7 @@ jobs:
         run: find "$RUNNER_TEMP/dst-cache" -type f ! -newer "$RUNNER_TEMP/dst-cache-start" -delete
       - name: Save dst's build cache
         if: always() && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/dst-cache
           key: dst-${{ runner.os }}-${{ matrix.group }}-${{ github.sha }}

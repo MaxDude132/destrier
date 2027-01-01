@@ -4805,6 +4805,10 @@ typedef struct GraphicsFont {
 // text.c are; false for a file that is not a font it can read.
 static bool text_font_read(GraphicsFont *font, const unsigned char *data, int offset);
 
+// Whether a glyph's outline is all inside the font's file: stb_truetype reads
+// as far as the glyph says it goes (CVE-2026-18497).
+static bool text_glyph_fits(const GraphicsFont *font, int32_t glyph, int depth);
+
 static struct {
     GraphicsFont **fonts;  // fonts[0] is the default font
     size_t count;
@@ -4934,6 +4938,9 @@ static const GraphicsGlyph *graphics_glyph(GraphicsFont *font, int32_t number, i
         graphics_glyphs.count++;
     }
     *slot = (GraphicsGlyph){.font = number, .glyph = glyph, .generation = graphics_atlas.generation};
+    if (!text_glyph_fits(font, glyph, 0)) {
+        return NULL;
+    }
     float scale = stbtt_ScaleForMappingEmToPixels(&font->info, (float)GRAPHICS_GLYPH_EM);
     int width = 0, height = 0, left = 0, top = 0;
     unsigned char *field =
@@ -4991,6 +4998,9 @@ static const GraphicsGlyph *graphics_crisp_glyph(GraphicsFont *font, int32_t num
         graphics_glyphs.count++;
     }
     *slot = (GraphicsGlyph){.font = key, .glyph = glyph, .generation = graphics_atlas.generation};
+    if (!text_glyph_fits(font, glyph, 0)) {
+        return NULL;
+    }
     float scale = stbtt_ScaleForMappingEmToPixels(&font->info, (float)pixels_to_em);
     int left = 0, top = 0, right = 0, bottom = 0;
     stbtt_GetGlyphBitmapBox(&font->info, glyph, scale, scale, &left, &top, &right, &bottom);
