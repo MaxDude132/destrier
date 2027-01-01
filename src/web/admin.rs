@@ -207,6 +207,10 @@ pub const ADD_ACCOUNT: &str = "admin#add_account";
 /// passes): none when it has no `Admin(...)`. Takes nothing out of the
 /// program.
 pub fn describe(program: &Program) -> Result<Option<AdminSpec>, Vec<Diagnostic>> {
+    let is_admin = |item: &Item| matches!(item, Item::App(app) if app.kind == AppKind::Admin);
+    if !program.items.iter().any(is_admin) {
+        return Ok(None);
+    }
     let mut copy = program.clone();
     read(&mut copy)
 }

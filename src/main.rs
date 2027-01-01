@@ -790,11 +790,12 @@ fn program_command(arguments: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // The admin's page, built from the program as loaded.
-    let loaded_program = program.clone();
+    // The admin's page is built from the program as loaded.
+    let builds_admin = destrier::admin_page::builds_page(&program);
+    let loaded_program = builds_admin.then(|| program.clone());
     // Whether the server will serve files built in: the runtime starts
     // compiling before they are built.
-    let serves_files = !pages.is_empty() || destrier::admin_page::builds_page(&loaded_program);
+    let serves_files = !pages.is_empty() || builds_admin;
     let embedded =
         |loaded_sources: &destrier::source::SourceMap| -> Result<Vec<(String, Vec<u8>)>, ExitCode> {
             // `dst dev` runs servers with a page that reloads itself.
@@ -809,13 +810,13 @@ fn program_command(arguments: &[String]) -> ExitCode {
                     ExitCode::FAILURE
                 })?
             };
-            let admin =
-                destrier::admin_page::embedded_files(&loaded_program, loaded_sources, reload)
-                    .map_err(|report| {
-                        eprint!("{report}");
-                        ExitCode::FAILURE
-                    })?;
-            files.extend(admin);
+            if let Some(loaded) = &loaded_program {
+                let admin = destrier::admin_page::embedded_files(loaded, loaded_sources, reload);
+                files.extend(admin.map_err(|report| {
+                    eprint!("{report}");
+                    ExitCode::FAILURE
+                })?);
+            }
             // (`dst dev` rebuilds on each save, for one browser.)
             Ok(if reload.is_some() {
                 files
@@ -912,7 +913,9 @@ fn program_command(arguments: &[String]) -> ExitCode {
     };
     match command {
         "check" => {
-            if let Err(report) = destrier::admin_page::check(&loaded_program, &source) {
+            if let Some(loaded) = &loaded_program
+                && let Err(report) = destrier::admin_page::check(loaded, &source)
+            {
                 eprint!("{report}");
                 return ExitCode::FAILURE;
             }
