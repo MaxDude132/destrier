@@ -297,5 +297,9 @@ Every design decision, newest areas last, with the date it was made and a link t
 | A TOML document keeps its text, and changes touch only their own bytes | 2026-12-26 | [item 441](spec-questions.md#item-441) |
 | `under_around` follows the nearest widget around with `under`, not a named place | 2026-12-26 | [item 449](spec-questions.md#item-449) |
 | `security_headers` lets the scripts Destrier writes in a page run, by their hashes | 2026-12-26 | [item 445](spec-questions.md#item-445) |
+| Requests that a proxy and the server could read differently are refused, never guessed at | 2027-01-01 | [item 457](spec-questions.md#item-457) |
+| `purpose` says what a sealed token is for; sessions have their own | 2027-01-01 | [item 458](spec-questions.md#item-458) |
+| A package runs other programs only with `programs`, and reads the device with `device` | 2027-01-01 | [item 460](spec-questions.md#item-460) |
+| A password is not sent to Postgres without encryption, unless the URL says `sslmode=disable` | 2027-01-01 | [item 461](spec-questions.md#item-461) |
 
 New decisions are added to [every decision in detail](spec-questions.md) as they are made; add a line here for each.

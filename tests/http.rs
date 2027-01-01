@@ -188,6 +188,59 @@ fn requests() {
 }
 
 /// Public addresses only, redirects and the body's size (issue #470).
+/// Requests a visitor's text made into more than one, or into a file's.
+const REFUSED: &str = r#"from http import get, send, Request
+
+fun told(request: Request) {
+    match send(request) {
+        Failure(error) => print("{error.status ?? 0} {error.message}")
+        response => print("answered {response.status}")
+    }
+}
+
+told(Request.get("file:///etc/passwd"))
+told(Request.get("BASE/text").with_header("x-name", "a\r\nx-admin: yes"))
+told(Request.get("BASE/text").with_header("x-name", "a\nx-admin: yes"))
+told(Request.get("BASE/text\r\nx-admin: yes"))
+told(Request.get("BASE/text").with(method = "GET /admin HTTP/1.1\r\nx:"))
+"#;
+
+#[test]
+fn requests_that_say_more_than_one_thing_are_refused() {
+    let server = serve();
+    let work = std::env::temp_dir().join(format!("destrier-http-refused-{}", std::process::id()));
+    std::fs::create_dir_all(&work).expect("a temporary directory");
+    std::fs::write(
+        work.join("refused.dst"),
+        REFUSED.replace("BASE", &server.base),
+    )
+    .expect("the program");
+    let ran = Command::new(env!("CARGO_BIN_EXE_dst"))
+        .args(["run", "refused.dst"])
+        .current_dir(&work)
+        .output()
+        .expect("the dst binary runs");
+    let printed = String::from_utf8_lossy(&ran.stdout);
+    let lines: Vec<&str> = printed.lines().collect();
+    assert_eq!(
+        lines.len(),
+        5,
+        "{printed}{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    assert!(lines.iter().all(|line| line.starts_with("0 ")), "{printed}");
+    assert!(
+        lines[1].contains("a header holds a line break"),
+        "{printed}"
+    );
+    assert!(lines[3].contains("the URL holds a line break"), "{printed}");
+    assert!(
+        server.log.lock().expect("the log").is_empty(),
+        "nothing was sent"
+    );
+    let _ = std::fs::remove_dir_all(&work);
+}
+
 #[test]
 fn a_request_keeps_to_its_limits() {
     let server = serve();

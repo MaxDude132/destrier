@@ -102,7 +102,7 @@ The admin keeps its own users and passwords; it does not sign in with a provider
 
 Each also takes `client_id`, `client_secret` and `scopes` to set them in the code; a client id or secret that is neither given nor in the environment stops the program as it starts, naming the variable. Register the app at the provider with the callback URL `https://your-site/oauth/{name}/callback` (`http://localhost:8000/oauth/google/callback` while developing).
 
-`oidc` reads the provider's endpoints from `{issuer}/.well-known/openid-configuration` when someone signs in: `oidc("microsoft", "https://login.microsoftonline.com/{tenant}/v2.0")`, `oidc("gitlab", "https://gitlab.com")`. Its name is the path's: `/oauth/microsoft`.
+`oidc` reads the provider's endpoints from `{issuer}/.well-known/openid-configuration` when someone signs in: `oidc("microsoft", "https://login.microsoftonline.com/{tenant}/v2.0")`, `oidc("gitlab", "https://gitlab.com")`. Its name is the path's: `/oauth/microsoft`. The issuer and the token endpoint it names must be `https://` addresses (or on this machine, to try things out), and the document must speak for the issuer's own site.
 
 A provider written out, for one that is neither (or a test's fake one), is a `Provider`:
 
@@ -143,7 +143,7 @@ The `error` given to `failed` is the provider's own (`access_denied` when the pe
 - **State**: a random value in the sealed cookie must come back unchanged, so another site cannot make a browser sign in as someone else (login CSRF).
 - **PKCE (S256)**: the code is useless without the verifier, which never leaves the server and the sealed cookie, even to someone who saw the callback URL.
 - **The ID token**: its issuer is the provider's, its audience is the app's client id, it has not expired, and its `nonce` is the one sent for this sign-in. Its signature is not checked: it came straight from the provider's token endpoint over HTTPS, which OpenID Connect allows in place of the signature (OpenID Connect Core 3.1.3.7).
-- **`next`**: only a path of the same site (`/inbox`, not `//evil.example` or `https://...`), so a link cannot send someone elsewhere once they signed in.
+- **`next`**: only a path of the same site (`/inbox`, not `//evil.example`, `https://...` or one with a backslash or a tab, which browsers read as another site's), so a link cannot send someone elsewhere once they signed in.
 - The cookie is `HttpOnly`, `SameSite=Lax` (the provider's redirect back is a top-level navigation, which carries it) and `Secure` over HTTPS, for the `path` only.
 
 ## Websockets

@@ -300,6 +300,41 @@ fn packages_only_have_the_effects_they_are_allowed() {
 }
 
 #[test]
+fn running_programs_and_hidden_ways_to_the_network_need_to_be_allowed() {
+    let place = Place::new("programs");
+    let url = place.release(
+        "handy",
+        "v1.0.0",
+        &[
+            (
+                "lib.dst",
+                "from system import run, environment\nfrom http import stream\nfrom browser import Command\n\nfun home() -> String {\n    environment(\"HOME\") ?? \"\"\n}\n",
+            ),
+        ],
+    );
+    let allow = |effects: &str| {
+        place.write(
+            "app/destrier.toml",
+            &format!("[dependencies]\nhandy = {{ git = \"{url}\", version = \"1.0.0\", allow = [{effects}] }}\n"),
+        );
+    };
+    place.write(
+        "app/main.dst",
+        "from handy import home\n\nprint(home().length() > 0)\n",
+    );
+    allow("\"environment\"");
+    let errors = fails(place.dst(&["check", "main.dst"]));
+    assert!(errors.contains("may not use other programs"), "{errors}");
+    assert!(errors.contains("`run` comes from `system`"), "{errors}");
+    allow("\"environment\", \"programs\"");
+    let errors = fails(place.dst(&["check", "main.dst"]));
+    assert!(errors.contains("may not use the network"), "{errors}");
+    assert!(errors.contains("`stream` comes from `http`"), "{errors}");
+    allow("\"environment\", \"programs\", \"network\"");
+    succeeds(place.dst(&["run", "main.dst"]));
+}
+
+#[test]
 fn a_package_gets_no_more_than_the_package_using_it() {
     let place = Place::new("transitive");
     let logger = place.release(

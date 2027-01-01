@@ -526,10 +526,12 @@ A statement waits for the statements that made the bindings it reads, and for th
 | `src/codegen/pipeline.rs` | `for` statements whose first lines are pure: those lines run ahead of the loop, on the pool |
 | `src/codegen/dynamic.rs` | Values of several classes: the tables of fields and methods, and conversions between shapes |
 | `src/driver.rs` | Optimizes the IR, writes an object file and links it with the runtime |
-| `runtime/runtime.c` | The runtime linked into every program: reference counting, strings, lists, generators, console and files, and the thread pool |
+| `src/built_ins.rs`, `src/codegen/built_ins/` | The functions the compiler provides: a row each (types, effects, what a package needs to use it), and their code by topic |
+| `src/templates.rs`, `src/web/admin/*.dst`, `src/sql/table.dst` | Destrier code the compiler fills in and adds to programs: the admin's API and a table's classes |
+| `runtime/*.c` | The runtime linked into every program, put together from a file per topic: reference counting, strings, lists, maps, generators, console and files, the thread pool (`runtime_files!` in `src/driver.rs` lists them) |
 | `src/sql/` | Declared databases: the expansion of `database` items into row classes and model functions (`mod.rs`), the SQL reader that finds the tables a statement touches and the types of its columns (`analyze.rs`), schemas and their CREATE statements (`schema.rs`), and fetching references ahead in loops (`fetch.rs`) |
 | `runtime/sql.c`, `runtime/tls.c` | The runtime's SQL part, linked into programs that use databases: connection pools, transactions for `atomic`, the SQLite driver and the Postgres protocol; TLS and hashes over Mbed TLS |
-| `runtime/sqlite`, `runtime/mbedtls`, `runtime/webp`, `build.rs` | SQLite 3.51.1, Mbed TLS 3.6.5 (Apache-2.0) and libwebp 1.6.0 (BSD), compiled once by `build.rs` into an archive that `dst` carries |
+| `runtime/sqlite`, `runtime/mbedtls`, `runtime/webp`, `build.rs` | SQLite 3.54.1, Mbed TLS 3.6.8 (Apache-2.0) and libwebp 1.6.0 (BSD), compiled once by `build.rs` into an archive that `dst` carries |
 | `src/format.rs` | `dst format`: prints the syntax tree back in the one Destrier style, with the comments |
 | `src/server.rs` | `dst lsp`: the language server (diagnostics, formatting, hover, go to definition, outline) |
 | `editors/vscode` | The VS Code extension: syntax colors and the language client |
@@ -537,6 +539,7 @@ A statement waits for the statements that made the bindings it reads, and for th
 | `src/diagnostic.rs` | Error messages and their rendering |
 | `src/source.rs` | Source files, spans, and line and column lookup; each file of a program has its own range of positions |
 | `src/main.rs` | The `dst` command line tool |
+| `fuzz/`, `scripts/sanitize.sh`, `scripts/check-runtime.sh` | Random bytes for the runtime's readers, its tests under AddressSanitizer, and its C warnings |
 | `tests/cases` | Example programs with their expected trees, errors, or output |
 | `tests/format.rs`, `tests/format` | The formatter on every case file (same tree, same comments, stable), and its own cases with their `.formatted` output |
 | `examples/`, `tests/examples.rs`, `tests/examples` | Sample programs, and the test that runs them with their input and expected output |

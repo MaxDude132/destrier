@@ -89,12 +89,16 @@ feeds = { git = "github.com/someone/feeds", version = "0.3.1", allow = ["network
 | Effect | Lets the package use |
 | --- | --- |
 | `console` | `print`, `eprint`, `read_line`, the `log` module |
-| `files` | the `files` module, `read_translations` of `i18n`, `Folder` of `storage`, and a page's `save`, `load`, `remove` |
-| `network` | `get`, `post`, `put`, `delete`, `send` and `Client` of `http`, `Server`, `Admin`, `Bucket`, a page's `fetch` and `upload` |
-| `database` | `connect`, `sqlite`, `postgres` of `sql`, and `Admin` |
+| `files` | the `files` module, `read_translations` of `i18n`, `Folder` of `storage`, `Upload` and `Image` of `server`, `download` of `http`, and a page's `save`, `load`, `remove` and their `_secret` forms |
+| `network` | what makes requests in `http` (`get`, `send`, `stream`, `download`, `Client`, `WebSocket`...), the `network` module, `Server` and `App` of `server`, `Admin`, `Bucket`, `Pusher`, the providers of `oauth`, a page's `fetch`, `upload`, sockets, `open_url`, `script` and `inline_script` |
+| `database` | `connect`, `sqlite`, `postgres` of `sql`, `redis`, and `Admin` |
 | `mail` | `Mailer` and `MailSession` of `mail` |
-| `environment` | the `system` module: `arguments`, `environment`, `run`, `run_all`, `exit` |
+| `environment` | `arguments`, `environment`, `exit` and the rest of the `system` module, but for running programs |
+| `programs` | `run`, `run_all`, `start`, `Command` of `system`, and `install` of `updates`: another program can do anything, so allow it only to a package you trust as much as your own code |
+| `device` | what a person's device has: its place, camera, microphone, notifications and clipboard, in `device`, `browser` and `sound` |
 | `foreign` | [`foreign` blocks](../language/foreign.md): C code, which can do anything, so allow it only to a package you trust as much as your own code |
+
+Whatever else a package names in the library only computes, or acts on a value that something of this table gave.
 
 The check is on what a package's files name: a package handed a connection, a mailer or a function by your code may use it, since you gave it. A package's own packages get no more than it has: when `feeds` lets its `http_tools` use the network, `http_tools` may only do so if your project allows `feeds` the network too.
 

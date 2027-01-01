@@ -14,14 +14,15 @@ set -eu
 
 folder=${1:-/opt/android-system}
 image=x86_64-34_r04.zip
-# The checksum Google's SDK repository lists for it (sys-img2-3.xml).
-sha1=5f6a249f9bc3b1b4c459b13ce2eb646c9680bed1
+# Google's SDK repository (sys-img2-3.xml) lists only its SHA-1,
+# 5f6a249f9bc3b1b4c459b13ce2eb646c9680bed1: this is of the same file.
+sha256=b57f6386af25b0fe5488e77196b43c03778c6760e6f4311611d090391b9cb2b3
 
 mkdir -p "$folder"
 cd "$folder"
 if [ ! -f system.ext4 ]; then
     curl -sSfL --retry 3 -o image.zip "https://dl.google.com/android/repository/sys-img/android/$image"
-    echo "$sha1  image.zip" | sha1sum -c --quiet
+    echo "$sha256  image.zip" | sha256sum -c --quiet
     unzip -q -o image.zip x86_64/system.img
     rm image.zip
     # system.img: a GPT disk whose second partition, `super`, holds the

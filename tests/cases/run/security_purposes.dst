@@ -1,0 +1,61 @@
+// A sealed token opens only for the purpose it was sealed for, a session's
+// among them; passwords without a hash; times of a JSON Web Token.
+from http import Request
+from security import seal, unseal, verify_password, encode_jwt, decode_jwt, TokenError
+from server import Server, SignedIn, SignIn, sessions, client_network
+
+secret = "a secret of thirty-two characters!"
+
+fun shown(result: String ! TokenError) -> String {
+    match result {
+        Failure(error) => "refused: {error.message}"
+        text => text
+    }
+}
+
+invitation = seal("ada", secret, purpose = "invitation")
+print(shown(unseal(invitation, secret, purpose = "invitation")))
+print(shown(unseal(invitation, secret, purpose = "session")))
+print(shown(unseal(invitation, secret)))
+print(shown(unseal(seal("ada", secret), secret)))
+print(shown(unseal(seal("ada", secret), secret, purpose = "invitation")))
+
+print(verify_password("a guess", none))
+
+app = Server(middleware = [sessions("a secret of thirty-two characters!")])
+
+@app.post("/login")
+fun login() -> SignIn<Int> {
+    SignIn(7)
+}
+
+@app.get("/me")
+fun me(user: SignedIn<Int>) -> String {
+    "user {user}"
+}
+
+signed = app.test(Request.post("/login", "")).headers.get("set-cookie") ?? ""
+session = signed.slice(0, signed.index_of(";") ?? 0)
+print(app.test(Request.get("/me").with_header("cookie", session)).text()!)
+// What the app sealed for something else, with the same secret.
+forged = "session=" + seal("7", secret)
+print(app.test(Request.get("/me").with_header("cookie", forged)).status)
+
+for claims in [
+    "\{\"exp\":4102444800}",
+    "\{\"exp\":4102444800.5}",
+    "\{\"exp\":1.5}",
+    "\{\"exp\":\"soon\"}",
+    "\{\"nbf\":\"soon\"}",
+    "\{\"exp\":null}",
+] {
+    print(shown(decode_jwt(encode_jwt(claims, secret), secret)))
+}
+
+fun from_address(client: String) -> String {
+    client_network(Request.get("/").with(client = client))
+}
+
+print(from_address("203.0.113.9"))
+print(from_address("2001:db8:1:2:3:4:5:6"))
+print(from_address("2001:db8:1:2:ffff::1"))

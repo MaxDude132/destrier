@@ -19,6 +19,8 @@ The `http` module makes web requests. Every request gives `Response ! HttpError`
 | `stream(request)` | `Streamed ! HttpError`, the body read as it comes (see [Streaming](#streaming-bodies-read-as-they-come)) |
 | `download(url, path)` | `Response ! HttpError`, the body written into a file |
 
+Only `http://` and `https://` addresses are asked, redirects included: `file:///etc/passwd` is a failure. So is a method, an address or a header holding a line break or another control character, which could otherwise add a header, or a second request, from what a visitor typed.
+
 The plain functions take optional `headers` and a `timeout` (30 seconds by default). Use `send` with a `Request` for anything else.
 
 A `body` is text or bytes: any value with a `to_bytes()` method fits (the module's `Body` shape), so `post(url, "hello")` and `post(url, read_bytes("photo.jpg")!)` both work. What comes back is bytes: a response's `body` is [`Bytes`](text-lists-numbers.md#bytes), and its `text()` reads them as text.

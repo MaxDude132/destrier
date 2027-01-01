@@ -78,6 +78,8 @@ An app is declared once, at the top level of a file: `app = Server(...)`. Its se
 | `jobs` | a database | none (memory) | The database [background jobs](#background-jobs) wait in, so that they survive restarts and processes share them (see [Jobs kept in a database](#jobs-kept-in-a-database)) |
 | `job_workers` | `Int` | `4` | How many jobs run at the same time while serving |
 | `trusted_proxies` | `Int` | `0` | How many proxies stand before the server, whose word on the client's address and scheme is taken (see [Behind a reverse proxy](../deployment.md#behind-a-reverse-proxy)) |
+| `client_connections` | `Int` | `1000` | How many connections one public address (or IPv6 network) may have open at a time; 0 for no limit (see [What the server refuses](#what-the-server-refuses)) |
+| `page_cache` | `Duration` | none | How long a `frontend`'s page rendered for one request answers the next ones for the same address and language: `Duration.of_seconds(10)` spares a server many people ask the same pages of. Personal pages are never kept |
 | `personal_pages` | `Bool` | `false` | Whether the `frontend`'s pages are rendered for the person who is signed in (see [Ready-made HTML](browser.md#ready-made-html-for-search-engines)) |
 
 The settings are read where the server starts, so they cannot use the file's other top-level bindings: write values, or call functions such as `environment("SECRET") ?? ""`.
@@ -632,7 +634,7 @@ class Unauthorized {
 fun login(form: Form<Login>) -> SignIn<Int> ! Unauthorized {
     // A real app finds the user and its stored hash in its database.
     stored = hash_password("open sesame")
-    if form.email == "ada@example.com" && verify_password(form.password, stored) {
+    if verify_password(form.password, stored) && form.email == "ada@example.com" {
         SignIn(7)
     } else {
         fail Unauthorized("wrong email or password")
@@ -797,18 +799,18 @@ app = Server(
 )
 ```
 
-**`cors(...)`** lets pages of other sites call the API from a browser (cross-origin resource sharing). It answers browsers' preflight `OPTIONS` requests itself, and adds `access-control-allow-origin` to the answers of the sites it allows.
+**`cors(...)`** lets pages of other sites call the API from a browser (cross-origin resource sharing). It answers browsers' preflight `OPTIONS` requests itself, and adds `access-control-allow-origin` to the answers of the sites it allows. With `credentials = true`, `origins` has to name the sites: with `"*"` any site could act for the people signed in, so the program panics as it starts.
 
 | Setting | Default |
 | --- | --- |
 | `origins` | `["*"]`: every site |
 | `methods` | `["GET", "POST", "PUT", "PATCH", "DELETE"]` |
 | `headers` | `["content-type", "authorization"]`: the request headers pages may send |
-| `credentials` | `false`: whether pages may send cookies; then each site is named back, never `*` |
+| `credentials` | `false`: whether pages may send cookies; then `origins` names the sites |
 | `expose` | `[]`: the answer headers pages may read |
 | `max_age` | 10 minutes: how long browsers keep a preflight's answer |
 
-**`rate_limit(requests, per = duration)`** lets each client make at most `requests` requests per `duration`; the allowance comes back gradually over that time. A request over it gets a 429 with `retry-after`, in seconds, and every answer says what is left in `ratelimit-limit`, `ratelimit-remaining` and `ratelimit-reset`. Clients are told apart by their address; `key = function`, a `(Request) -> String`, counts by something else, such as an API key. Counts are kept in the server's memory. Files count as requests, so opening a page counts once for each of its files. Several `rate_limit`s may be listed, such as a burst limit and an hourly one.
+**`rate_limit(requests, per = duration)`** lets each client make at most `requests` requests per `duration`; the allowance comes back gradually over that time. A request over it gets a 429 with `retry-after`, in seconds, and every answer says what is left in `ratelimit-limit`, `ratelimit-remaining` and `ratelimit-reset`. Clients are told apart by their address, or for IPv6 by their network (the first 64 bits), since each client has the other half to itself and could come from another address each time; `client_network(request)` gives it. `key = function`, a `(Request) -> String`, counts by something else, such as an API key. Counts are kept in the server's memory. Files count as requests, so opening a page counts once for each of its files. Several `rate_limit`s may be listed, such as a burst limit and an hourly one.
 
 ```destrier
 from server import Server, rate_limit
@@ -886,7 +888,7 @@ print(app.test(Request.post("/invite", "\{\"addresses\": [\"ann@example.com\", \
 | Setting | Default |
 | --- | --- |
 | `name` | The route's method and path: limits of the same `name` share their counts, on several routes or in a handler |
-| `key` | `who_asks`: a `(Request) -> String` counts by something else |
+| `key` | `who_asks` (who is signed in, else the client's network): a `(Request) -> String` counts by something else |
 | `refused` | none: a `(Request) -> Response` answers a request over the limit in place of the JSON one, with a page or a `redirect` |
 | `count` | none: a `(String, Int, Duration) -> Int` that keeps the counts elsewhere |
 
@@ -1238,7 +1240,7 @@ server: listening on http://127.0.0.1:8000 (Ctrl-C to stop)
 
 Connections wait in an event loop (epoll on Linux, kqueue on macOS), so an open connection that sends nothing, or sends a request slowly, holds no thread; a request is answered on one of the server's threads once all of it has come. There is a thread per core, and when a handler waits (on a database, another service, a `sleep`) another thread stands in for it, so waiting handlers do not hold up the others. HTTP/1.1 connections are kept alive between requests, and requests may be pipelined. Request bodies may be up to `body_limit` bytes (32 MB unless the server says otherwise), and websocket messages up to 16 MB.
 
-The folders given in `files` are served as they are: `Server(files = Map("/assets" -> "public"))` answers `/assets/app.css` with `public/app.css` (a folder's `index.html` for the folder itself), with a content type from the file's extension. A path that would leave the folder (`..`) is never served. Paths that are not files go to the routes.
+The folders given in `files` are served as they are: `Server(files = Map("/assets" -> "public"))` answers `/assets/app.css` with `public/app.css` (a folder's `index.html` for the folder itself), with a content type from the file's extension. A path that would leave the folder (`..`) is never served, and neither are hidden files (`.env`, `.git`), but for those of `.well-known`. Paths that are not files go to the routes.
 
 ### Files, caches and compression
 
@@ -1246,13 +1248,29 @@ The files of `files` and of the `frontend` page are answered the same way:
 
 - **Unchanged files are not sent again.** Each answer has an `etag`, and a browser that asks with it (`If-None-Match`) gets a 304 with no body while the file is the same.
 - **`cache-control`** is `no-cache` unless the server says otherwise: browsers keep the file, and ask each time whether it changed. `cache_control` gives another value by path, the longest path that fits being the one used: `Map("/assets" -> "public, max-age=31536000, immutable")` is for files whose names change with what they hold.
+- **A part of a file may be asked for** (`Range: bytes=1000-1999`), which is how browsers seek in a video and go on with a download that stopped: the answer is a 206 with that part, or a 416 when the file is shorter. With `If-Range`, the whole file comes when it has changed since. A request for several parts gets the whole file.
 - **Compressed files are sent to those who take them.** When `app.css.gz` is beside `app.css`, and is not older, a request with `Accept-Encoding: gzip` gets it, as `text/css` with `content-encoding: gzip`. The server compresses nothing itself, so a file without a `.gz` goes as it is. `dst build --target web` writes the `.gz` files of a page's program, script and HTML, and a server that builds its page in (`frontend`) holds them; `dst dev` does without them.
 
 [Middleware](#middleware) runs for these files. A server without any sends them without running the program at all, which is faster.
 
+### What the server refuses
+
+A request that a proxy before the server and the server itself could read differently is answered with a 400 and its connection closed, never guessed at: a request hidden in another's body could otherwise pass the proxy unseen. That is a `content-length` given twice or beside `transfer-encoding`, a space before a header's colon, a header folded over two lines, a control character or a bare line break. Answers are held to the same: a line break inside a header's value never makes a second header.
+
+| Limit | Value | Past it |
+| --- | --- | --- |
+| A request's line and headers | 64 KB, 200 headers | 431 |
+| A body | `body_limit` | 413 |
+| The parts of a form | 1000 | 413 |
+| Connections of one public address | `client_connections` (1000) | closed at once |
+
+Connections from addresses that are not public have no limit, since a proxy beside the server brings everyone's, and with `trusted_proxies` none has.
+
+A form's files are written to disk when a handler first reads the form, so a request that no route takes, or that a middleware refuses, writes nothing.
+
 ## API docs
 
-`/openapi.json` is the API's OpenAPI 3.1 document, written by the compiler from the routes: paths, parameters, bodies and answers, with each class as a schema. `/docs` shows it with Swagger UI, which the browser loads from a CDN. `Server(docs = false)` turns both off.
+`/openapi.json` is the API's OpenAPI 3.1 document, written by the compiler from the routes: paths, parameters, bodies and answers, with each class as a schema. `/docs` shows it with Swagger UI, which the browser loads from a CDN: one exact version, whose files it checks against the hashes in the page. `Server(docs = false)` turns both off.
 
 `dst openapi app.dst` prints the document without running anything, for client generators or to check it into a repository.
 

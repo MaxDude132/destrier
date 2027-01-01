@@ -19,11 +19,23 @@
 
 ## The runtime
 
-`runtime/runtime.c` is linked into every program: reference counting, strings, lists, generators, maps, the console and files, atomic blocks, and the work-stealing thread pool; `runtime/regex.c`, appended to it, is the regex engine. Programs that need them also get `runtime/sql.c` (connection pools, transactions, the SQLite driver and the Postgres protocol) with `runtime/statements.c` (the reading of a schema's description and of SQL, for tables kept in Redis) and `runtime/vectors.c` (vector indexes), `runtime/server.c` (the HTTP/1.1 and websocket server), `runtime/tls.c` (TLS, hashes and AES-GCM over Mbed TLS) `runtime/security.c` with `runtime/argon2.c` (also hashes and UUIDs), and `runtime/mail.c` (the SMTP client). For the browser, the same runtime is compiled to `wasm32-wasi` with `runtime/web.h` standing in for threads and signals, and `runtime/destrier.js` is the page's script that runs it and changes the page. SQLite and Mbed TLS are compiled once by `build.rs` into an archive that `dst` carries; mimalloc (`runtime/mimalloc`), which allocates the objects of every native program, into another.
+A program's runtime is one C file put together from those of `runtime/` in a fixed order (`runtime_files!` in `src/driver.rs`), so a file sees what the ones before it define. `runtime/runtime.c` starts it with what the others need, then come reference counting and memory, texts, lists, generators, maps, the console and files, atomic blocks, the work-stealing thread pool, HTTP requests, processes and the regex engine, a file each. Programs that need them also get `runtime/sql.c` (connection pools, transactions, the SQLite driver and the Postgres protocol) with `runtime/statements.c` (the reading of a schema's description and of SQL, for tables kept in Redis) and `runtime/vectors.c` (vector indexes), `runtime/server.c` (the HTTP/1.1 and websocket server), `runtime/tls.c` (TLS, hashes and AES-GCM over Mbed TLS) `runtime/security.c` with `runtime/argon2.c` (also hashes and UUIDs), and `runtime/mail.c` (the SMTP client). Library modules written in Destrier hand several texts to these files in one (`pack_fields` and `unpack_fields`), which `runtime/fields.c` reads and writes: each field is its length in bytes, a colon and its bytes. For the browser, the same runtime is compiled to `wasm32-wasi` with `runtime/web.h` standing in for threads and signals, and `runtime/destrier.js` is the page's script that runs it and changes the page. SQLite and Mbed TLS are compiled once by `build.rs` into an archive that `dst` carries; mimalloc (`runtime/mimalloc`), which allocates the objects of every native program, into another.
 
 ## Tools
 
 `src/format.rs` is the formatter (`dst format`), printing the syntax tree back with its comments. `src/server.rs` is the language server (`dst lsp`). `src/fix.rs` is `dst fix`, which applies the fixes the compiler's diagnostics carry, such as `?` to `!` on a value that can fail. `src/frontend.rs` builds pages for the browser (`dst build --target web`, a server's `frontend`), reading their head at build time with `src/head.rs`, and `src/dev.rs` is `dst dev`. `editors/vscode` is the VS Code extension. `src/main.rs` is the command line.
+
+## Built-in functions
+
+`src/built_ins.rs` has one row for each function the compiler provides: its module, its name, the types it takes and gives, its effects and what a package needs to use it. The checker, the graph and the package rules read that table; `src/codegen/built_ins/` has the code of each, by topic.
+
+## Code written from templates
+
+The admin's API (`src/web/admin/*.dst`) and the classes of a table (`src/sql/table.dst`) are Destrier files with gaps: `//// name` starts a section, `$name` is filled in, and a gap alone on its line takes a whole block or goes away. `src/templates.rs` reads them. They hold names with `#`, which source files cannot write, so `dst check` does not take them as they are.
+
+## When the compiler crashes
+
+A panic in `dst`, or an `internal error` in a diagnostic, is a mistake of the compiler's: `src/diagnostic.rs` says so, with where it happened and where to report it, in place of Rust's own message.
 
 ## Where decisions are recorded
 

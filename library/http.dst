@@ -561,10 +561,14 @@ private fun form_name(name: String) -> String {
     name.replace("\"", "%22").replace("\r", "%0D").replace("\n", "%0A")
 }
 
+// A text inside a cookie: what would end its part, or its line, encoded.
+// (`url_escape` leaves a `;` as it is, which a URL may hold.)
 private fun cookie_text(text: String) -> String {
     fun cookie_character(character: String) -> String {
-        if character < " " || character == ";" {
+        if character < " " {
             url_escape(character)
+        } else if character == ";" {
+            "%3B"
         } else {
             character
         }
