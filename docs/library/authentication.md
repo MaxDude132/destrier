@@ -129,7 +129,7 @@ token = resets().token(ana.id)
 print(choose(token, "Password1")!)
 print(choose(token, "a+quiet+green+river")!)
 print(choose(token, "another+green+river")!)
-print(verify_password("a quiet green river", password_of(ana.id) ?? ""))
+print(verify_password("a quiet green river", password_of(ana.id)))
 ```
 
 ```text output
@@ -275,10 +275,12 @@ class Login {
 @app.post("/login")
 fun login(form: Form<Login>) -> String ! Refused {
     found = Person.filter(Person.email == form.email).first().map_failure(broken)!
-    person = found ?? fail Refused("wrong email or password")
-    if !verify_password(form.password, person.password) {
+    // Checked even with no such person, so that the time it takes does not say
+    // who has an account.
+    if !verify_password(form.password, found? { found.password }) {
         fail Refused("wrong email or password")
     }
+    person = found ?? fail Refused("wrong email or password")
     second_step().token(person.id)
 }
 

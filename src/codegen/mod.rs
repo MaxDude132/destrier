@@ -30,6 +30,7 @@
 
 mod accumulate;
 mod borrow;
+mod built_ins;
 mod calls;
 mod dynamic;
 mod fold;
@@ -1688,7 +1689,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
 
     // ----- The runtime -------------------------------------------------------
 
-    /// Declares (once) and returns a function of `runtime/runtime.c`.
+    /// Declares (once) and returns a function of the runtime.
     fn runtime(&self, name: &str) -> FunctionValue<'ctx> {
         if let Some(function) = self.module.get_function(name) {
             return function;
@@ -1827,7 +1828,9 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_system_seed" | "destrier_now" => self.context.i64_type().fn_type(&[], false),
             "destrier_local_zone" => pointer_return.fn_type(&[], false),
             "destrier_string_code" => self.context.i64_type().fn_type(&[pointer], false),
-            "destrier_json_quoted" => pointer_return.fn_type(&[pointer], false),
+            "destrier_json_quoted" | "destrier_pack_fields" => {
+                pointer_return.fn_type(&[pointer], false)
+            }
             "destrier_json_quoted_onto" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_json_tokens" | "destrier_regex_names" => {
                 pointer_return.fn_type(&[pointer, pointer], false)
@@ -2015,7 +2018,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
             "destrier_server_publish" | "destrier_browser_next" | "destrier_graphics_next" => {
                 void.fn_type(&[pointer, pointer], false)
             }
-            "destrier_server_fields" => pointer_return.fn_type(&[pointer, pointer], false),
+            "destrier_unpack_fields" => pointer_return.fn_type(&[pointer, pointer], false),
             "destrier_redis_run" => pointer_return.fn_type(&[pointer; 5], false),
             "destrier_redis_listen" => pointer_return.fn_type(&[pointer; 4], false),
             "destrier_redis_follow" => pointer_return.fn_type(&[pointer; 5], false),
@@ -2382,7 +2385,7 @@ impl<'ctx, 'program> Generator<'ctx, 'program> {
     }
 
     /// Hands the runtime the string literals longer than 8 bytes, so that
-    /// maps store these literals in place of equal keys (runtime.c,
+    /// maps store these literals in place of equal keys (collections.c,
     /// "Interned keys").
     fn intern_literals(&mut self) -> Result<()> {
         let mut long: Vec<(&String, &PointerValue<'ctx>)> = self

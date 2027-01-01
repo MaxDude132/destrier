@@ -68,8 +68,7 @@ fun file_info(path: String) -> FileInfo ! FileError {
 fun set_permissions(path: String, permissions: String) -> Unit ! FileError {
     wanted = permissions.characters()
     allowed = "rwxrwxrwx".characters()
-    fits = wanted.length() == 9 &&
-        wanted.zip(allowed).all(is_permission)
+    fits = wanted.length() == 9 && wanted.zip(allowed).all(is_permission)
     if !fits {
         fail FileError(path, "permissions are written like \"rwxr-xr-x\", not \"{permissions}\"")
     }
@@ -81,7 +80,7 @@ private fun is_permission(pair: Pair<String, String>) -> Bool {
 }
 
 private fun add_permission(mode: Int, letter: String) -> Int {
-    mode * 2 + if letter == "-" { 0 } else { 1 }
+    mode * 2 + (if letter == "-" { 0 } else { 1 })
 }
 
 // Whether there is a folder at `path`: `false` for a file, and when there

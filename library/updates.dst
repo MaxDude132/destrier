@@ -184,7 +184,7 @@ fun restart() -> Unit ! UpdateError {
 // destrier.toml, and the private one stays with the developer's other
 // secrets. Apps already installed take no update signed with another.
 fun update_keys() -> UpdateKeys {
-    found = fields(security_run("web_push_keys", ""))
+    found = unpack_fields(security_run("web_push_keys", ""))
     if found.length() < 3 {
         panic("update_keys: {found.get(1) ?? "no random bytes"}")
     }
@@ -232,7 +232,7 @@ private fun packed(
     newest = to_json(
         Newest(own.version, own.platform, archive_name, sha256(archive), names.filter(runs), notes),
     ).to_string()
-    signed = fields(security_run("web_push_sign", field(private_key) + field(newest)))
+    signed = unpack_fields(security_run("web_push_sign", pack_fields([private_key, newest])))
     if signed.get(0) != "ok" {
         fail FileError(folder, "the private key is not one of `update_keys`")
     }
@@ -441,21 +441,5 @@ private fun text_of(bytes: Bytes) -> String {
 }
 
 private fun verified(key: String, text: String, signature: String) -> Bool {
-    fields(security_run("key_verify", field(key) + field(text) + field(signature))).get(1) == "yes"
-}
-
-// A field: its length in characters, `:`, then the text.
-private fun field(text: String) -> String {
-    "{text.length()}:{text}"
-}
-
-private fun fields(text: String) -> List<String> {
-    fun from(rest: String, found: List<String>) -> List<String> {
-        colon = rest.index_of(":") ?? return found
-        size = rest.slice(0, colon).to_int() ?? return found
-        end = colon + 1 + size
-        from(rest.slice(end, rest.length()), found.append(rest.slice(colon + 1, end)))
-    }
-    none_yet: List<String> = []
-    from(text, none_yet)
+    unpack_fields(security_run("key_verify", pack_fields([key, text, signature]))).get(1) == "yes"
 }

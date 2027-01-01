@@ -1659,7 +1659,7 @@ static const double same_rem_pio2_large_PIo2[] = {
 static int same_rem_pio2_large(double *x, double *y, int e0, int nx, int prec)
 {
 	int32_t jz,jx,jv,jp,jk,carry,n,iq[20],i,j,k,m,q0,ih;
-	double z,fw,f[20],fq[20],q[20];
+	double z,fw,f[20],fq[20] = {0},q[20];
 
 	/* initialize jk*/
 	jk = same_rem_pio2_large_init_jk[prec];
@@ -2573,7 +2573,7 @@ static double same_asin(double x)
 	if (ix >= 0x3ff00000) {
 		uint32_t lx;
 		GET_LOW_WORD(lx, x);
-		if ((ix-0x3ff00000 | lx) == 0)
+		if (((ix-0x3ff00000) | lx) == 0)
 			/* asin(1) = +-pi/2 with inexact */
 			return x*same_asin_pio2_hi + 0x1p-120f;
 		return 0/(x-x);
@@ -2676,7 +2676,7 @@ static double same_acos(double x)
 		uint32_t lx;
 
 		GET_LOW_WORD(lx,x);
-		if ((ix-0x3ff00000 | lx) == 0) {
+		if (((ix-0x3ff00000) | lx) == 0) {
 			/* acos(1)=0, acos(-1)=pi */
 			if (hx >> 31)
 				return 2*same_acos_pio2_hi + 0x1p-120f;
@@ -2879,7 +2879,7 @@ static double same_atan2(double y, double x)
 		return x+y;
 	EXTRACT_WORDS(ix, lx, x);
 	EXTRACT_WORDS(iy, ly, y);
-	if ((ix-0x3ff00000 | lx) == 0)  /* x = 1.0 */
+	if (((ix-0x3ff00000) | lx) == 0)  /* x = 1.0 */
 		return same_atan(y);
 	m = ((iy>>31)&1) | ((ix>>30)&2);  /* 2*sign(x)+sign(y) */
 	ix = ix & 0x7fffffff;

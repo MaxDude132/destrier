@@ -1,0 +1,33 @@
+// What a visitor typed adds neither a header nor a setting to a cookie, and
+// makes no script of a link's address.
+from http import Request, Response
+from server import Server
+from ui import PlainPage, column, link
+
+cookie = Response(200, "OK", Map(), "".to_bytes()).with_cookie(
+    "name",
+    "a; Domain=evil\r\nx-admin: yes",
+    path = "/a;b",
+)
+print(cookie.headers.get("set-cookie") ?? "")
+
+app = Server()
+
+@app.get("/")
+fun home(site: String) -> PlainPage {
+    PlainPage(
+        column {
+            link("Their site", site)
+        },
+    )
+}
+
+for site in [
+    "https://ada.example/",
+    "javascript:alert(1)",
+    "%20JaVa%09script:alert(1)",
+    "/javascript:",
+] {
+    page = app.test(Request.get("/?site={site}")).text()!
+    print("{site} {page.contains("href=\"#\"")}")
+}

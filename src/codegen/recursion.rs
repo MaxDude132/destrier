@@ -286,7 +286,7 @@ fn callees_of(
 }
 
 fn is_built_in(name: &str) -> bool {
-    crate::modules::built_in_function(name).is_some()
+    crate::built_ins::find(name).is_some()
 }
 
 /// The strongly connected component of each node of a graph given by its

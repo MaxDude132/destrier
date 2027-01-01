@@ -1,0 +1,38 @@
+name: Dependencies
+
+# Known flaws in what dst carries: the Rust crates of Cargo.lock against the
+# RustSec advisories, and the C libraries of runtime/bundled.txt against their
+# newest versions (scripts/check-bundled.py). Every week, since flaws are
+# found while nothing here changes, and when one of the lists does. A failure
+# mails whoever watches the repository.
+
+on:
+  schedule:
+    - cron: "0 7 * * 1"
+  pull_request:
+    paths:
+      - Cargo.lock
+      - access/Cargo.lock
+      - runtime/bundled.txt
+      - scripts/check-bundled.py
+      - .github/workflows/dependencies.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  crates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+      - run: cargo audit
+      - run: cargo audit --file access/Cargo.lock
+
+  bundled:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: scripts/check-bundled.py

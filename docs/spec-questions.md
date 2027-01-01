@@ -2969,3 +2969,27 @@ Build step 5 (the thread pool) needed these.
     - A class holding others of its own (`Node(1, Node(2))` returned as a `Node<Int?>`) ended the compiler with a stack overflow. Such a copy is now made by a function, once per pair of types.
     - An absent `List<Int>?`, map or object used as a wider one (`List<Int?>?`) ended the program with a stack overflow. What an optional or a result holds is now converted only when it is there.
     - **Tests:** `recursive_class_converted.dst` and `absent_converted.dst` in `tests/cases/run`.
+457. **What the code review of 2027-01-01 found in the web server.** Fixed on 2027-01-01, asked by Maxime: every improvement of the review, in one pull request (items 457 to 466).
+    - **Requests two programs could read differently** are refused with a 400 rather than guessed at (RFC 9112): `content-length` twice or beside `transfer-encoding`, a space before a colon, folded lines, bare line breaks, control characters. An unknown transfer encoding is a 501.
+    - **Answers**: a line break in a header's value or in a cookie never makes another header. A cookie's `;` and control characters are written percent-encoded.
+    - **A form's files are written when a handler first reads the form.** They were written before the routes and the middleware were asked, so anyone could fill the disk. A form has at most 1000 parts.
+    - **`client_connections`**, 1000 for each public address. **My call:** addresses that are not public have no limit, since a proxy's connections are everyone's.
+    - **`rate_limit` and `Limit` count an IPv6 client by its network** (`/64`), since each client has 2^64 addresses. `client_network` gives it.
+    - **Hidden files** are not served, but for `.well-known`. **Parts of files** (`Range`, `If-Range`) are, and files go out without passing through the program's memory.
+    - **`cors(credentials = true)` with `"*"` panics** when the server starts, rather than giving every site what the person signed in may see. Rejected: ignoring `credentials`, which would hide the mistake.
+    - **Tests:** `requests_read_two_ways_are_refused`, `parts_of_files_and_hidden_ones` in `tests/server.rs`; `fuzz/`.
+458. **What a sealed token is for.** Built on 2027-01-01: `seal(..., purpose = "")` and `unseal(..., purpose = "")`. A token sealed by an app with the secret of its sessions could be sent as a session's cookie.
+    - **Sessions, `OneUse` and `oauth` have purposes of their own**, so people signed in before the update sign in again, once.
+    - The key is made from the secret and the purpose, so that nothing of it is in the token, and a token without one is as before.
+    - **`verify_password(password, hash: String?)`** takes as long without a hash. **`decode_jwt`** refuses an `exp` or `nbf` that is not a number, and reads fractions: a text was taken as no limit at all.
+    - **Tests:** `security_purposes.dst` in `tests/cases/run`.
+459. **Requests a program sends.** Changed on 2027-01-01: only `http` and `https`, redirects included (libcurl also reads `file://`), and a method, an address or a header with a line break or another control character is a failure. Connections are kept between requests. **Tests:** `requests_that_say_more_than_one_thing_are_refused` in `tests/http.rs`.
+460. **Packages: `programs` and `device`.** Changed on 2027-01-01. `environment` let a package run any program, which can do anything: that is now `programs`. What a device has (place, camera, microphone, notifications, clipboard) is `device`.
+    - **Every name of the library was looked at**: `stream`, `post_form`, `Command.Fetch`, `Upload` and others needed nothing. `tests/packages/library_effects.txt` lists what each needs, and a test fails when a name is added without it.
+    - A project whose package runs programs has to add `programs` to its `allow`: the error says so.
+461. **Postgres over the internet.** Changed on 2027-01-01. A password is not sent as it is without encryption, unless `sslmode=disable` says to. A connection to a public address that does not check the server's certificate says so once. **My call:** `prefer` stays the default, as libpq's: `verify-full` would stop programs that work today.
+462. **Signing in to the admin** is limited: 30 attempts in 15 minutes from one network, 300 in an hour for one name. **My call:** the second is high, so that a stranger who knows a name cannot easily keep its owner out. The limits are not settings.
+463. **Fields packed in one way.** Changed on 2027-01-01: fifteen copies, of three kinds, of the code handing several texts between the library and the runtime are one, `runtime/fields.c`.
+464. **Code written from templates.** Changed on 2027-01-01: the admin's API and a table's classes are `.dst` files with gaps instead of Rust strings. What they write is the same as before. Rejected: `{name}` for the gaps, which Destrier's own texts use.
+465. **One row for each built-in function** in `src/built_ins.rs`: its types, its effects and what a package needs to call it were in five places.
+466. **The runtime is hardened and watched.** Changed on 2027-01-01: programs are linked and compiled with the C compiler's protections, the runtime's C is free of warnings, and CI runs fuzzing and AddressSanitizer on it. Actions, downloads and libraries are pinned, and releases carry an attestation (`install.sh --verify`).

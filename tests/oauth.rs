@@ -530,6 +530,20 @@ fn signing_in_with_providers() {
     // ----- What is refused.
     let (values, cookie) = begin(&served, "/oauth/fake?next=https://evil.example/", "fake");
     let state = values["state"].clone();
+    // Other ways browsers read another site's address.
+    for (index, next) in ["//evil.example", "/%5Cevil.example", "/%09/evil.example"]
+        .into_iter()
+        .enumerate()
+    {
+        let (values, cookie) = begin(&served, &format!("/oauth/fake?next={next}"), "fake");
+        let code = format!("next{index}");
+        approve(&approvals, &code, &values, Approval::default());
+        let back = served.get(
+            &format!("/oauth/fake/callback?code={code}&state={}", values["state"]),
+            &format!("Cookie: {cookie}\r\n"),
+        );
+        assert_eq!(back.header("location"), Some("/"), "{next}");
+    }
     // A wrong state.
     approve(&approvals, "c2", &values, Approval::default());
     let wrong = served.get(

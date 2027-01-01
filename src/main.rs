@@ -209,6 +209,7 @@ fn command_help(command: &str) -> Option<String> {
 static OUTPUT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 fn main() -> ExitCode {
+    destrier::diagnostic::explain_crashes();
     // How `dst debug` builds the program it debugs.
     if std::env::var("DESTRIER_PROBES").is_ok_and(|probes| probes == "debug") {
         destrier::probes::set_mode(destrier::probes::Mode::Debug);
@@ -467,29 +468,77 @@ fn build_page(path: &str, options: destrier::frontend::StaticOptions) -> ExitCod
     }
 }
 
+/// Runs what was asked: one function for each command.
 fn run_with(mut arguments: Vec<String>) -> ExitCode {
+    if let Some(code) = help_asked(&arguments).or_else(|| take_output(&mut arguments)) {
+        return code;
+    }
+    let command = arguments.first().map_or("", String::as_str);
+    // What programs speak to, rather than people: no download on the way.
+    match command {
+        "lsp" => return ended("language server", destrier::server::run()),
+        // Commands may download the packages the program uses.
+        _ => destrier::packages::allow_downloads(true),
+    }
+    let rest = arguments.get(1..).unwrap_or_default();
+    match command {
+        "add" => package_commands::add(rest),
+        "remove" => package_commands::remove(rest),
+        "update" => package_commands::update(rest),
+        "format" => format_files(rest),
+        "fix" => fix_files(rest),
+        "build" if rest.iter().any(|argument| argument == "--target") => build_for_target(rest),
+        "admin" => admin_command(rest),
+        "dev" => dev::run(rest),
+        "new" => new_project::run(rest),
+        "repl" => repl::run(),
+        "docs" => write_docs(rest),
+        "bundle" => bundle::run(rest),
+        "coverage" => coverage_command(rest),
+        "debug" => ended("debugger", destrier::debug::run()),
+        "migrations" => make_migrations(rest),
+        _ => program_command(&arguments),
+    }
+}
+
+/// How a command that speaks with an editor ended.
+fn ended<E: std::fmt::Display>(name: &str, result: Result<(), E>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {name}: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Prints the usage of a command, when that is what was asked.
+fn help_asked(arguments: &[String]) -> Option<ExitCode> {
     // `dst build --help`, `dst help build`: the command's own usage. After
     // `dst run file.dst`, `--help` is the program's.
     let asks_help = |argument: &String| argument == "--help" || argument == "-h";
-    let wanted = match arguments.as_slice() {
+    let wanted = match arguments {
         [help, command] if help == "help" => Some(command),
         [command, first, ..] if command == "run" => asks_help(first).then_some(command),
         [command, rest @ ..] if rest.iter().any(asks_help) => Some(command),
         _ => None,
     };
-    if let Some(command) = wanted {
-        return match command_help(command) {
-            Some(text) => {
-                print!("{text}");
-                ExitCode::SUCCESS
-            }
-            None => {
-                eprintln!("error: unknown command `{command}`\n");
-                eprint!("{USAGE}");
-                ExitCode::from(2)
-            }
-        };
-    }
+    wanted.map(|command| match command_help(command) {
+        Some(text) => {
+            print!("{text}");
+            ExitCode::SUCCESS
+        }
+        None => {
+            eprintln!("error: unknown command `{command}`\n");
+            eprint!("{USAGE}");
+            ExitCode::from(2)
+        }
+    })
+}
+
+/// Keeps where `dst build` is to write the program, and takes it out of
+/// `arguments`; how `dst` ends when it is not written well.
+fn take_output(arguments: &mut Vec<String>) -> Option<ExitCode> {
     // `dst build --output bin/app app.dst` (or `-o`).
     if arguments.first().is_some_and(|command| command == "build")
         && let Some(at) = arguments
@@ -498,176 +547,123 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
     {
         let Some(value) = arguments.get(at + 1).cloned() else {
             eprintln!("error: `{}` needs a path", arguments[at]);
-            return ExitCode::from(2);
+            return Some(ExitCode::from(2));
         };
         if OUTPUT.set(value).is_err() {
             eprintln!("error: give `--output` once");
-            return ExitCode::from(2);
+            return Some(ExitCode::from(2));
         }
         arguments.drain(at..at + 2);
     }
-    if arguments.first().is_some_and(|command| command == "lsp") {
-        return match destrier::server::run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("error: language server: {error}");
-                ExitCode::FAILURE
+    None
+}
+
+/// `dst build --target web app.dst`: a page, or a program for another system.
+fn build_for_target(arguments: &[String]) -> ExitCode {
+    let mut rest: Vec<&String> = arguments.iter().collect();
+    let mut target = None;
+    if let Some(at) = rest.iter().position(|argument| *argument == "--target") {
+        target = rest.get(at + 1).map(|name| name.as_str());
+        rest.drain(at..(at + 2).min(rest.len()));
+    }
+    let options = match static_options(&mut rest, target) {
+        Ok(options) => options,
+        Err(code) => return code,
+    };
+    let native = |path: &String| program_command(&["build".to_string(), path.clone()]);
+    match (target, rest.as_slice()) {
+        (Some("web"), [path]) => build_page(path, options),
+        (Some("native"), [path]) => native(path),
+        // A Windows program built on Linux or macOS, with MinGW-w64.
+        (Some("windows"), [path]) => {
+            driver::cross_build_for_windows();
+            native(path)
+        }
+        // A program for Android phones (or, `android-x86_64`, the
+        // emulator), with the Android NDK.
+        (Some(target), [path]) if destrier::android::Abi::from_target(target).is_some() => {
+            if let Some(abi) = destrier::android::Abi::from_target(target) {
+                driver::cross_build_for_android(abi);
             }
-        };
-    }
-    // Commands may download the packages the program uses.
-    destrier::packages::allow_downloads(true);
-    match arguments.first().map(String::as_str) {
-        Some("add") => return package_commands::add(&arguments[1..]),
-        Some("remove") => return package_commands::remove(&arguments[1..]),
-        Some("update") => return package_commands::update(&arguments[1..]),
-        _ => {}
-    }
-    if arguments.first().is_some_and(|command| command == "format") {
-        return format_files(&arguments[1..]);
-    }
-    if arguments.first().is_some_and(|command| command == "fix") {
-        return fix_files(&arguments[1..]);
-    }
-    if arguments.first().is_some_and(|command| command == "build")
-        && let Some(at) = arguments.iter().position(|argument| argument == "--target")
-    {
-        let target = arguments.get(at + 1).map(String::as_str);
-        let mut rest: Vec<&String> = arguments[1..]
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| *index + 1 != at && *index + 1 != at + 1)
-            .map(|(_, argument)| argument)
-            .collect();
-        // Where the pages' fetches are answered while they are rendered.
-        let mut source = None;
-        while let Some(found) = rest
-            .iter()
-            .position(|argument| *argument == "--api" || *argument == "--data")
+            native(path)
+        }
+        // A program for iPhones and iPads (or, `ios-simulator`, the
+        // simulator), with Xcode on a Mac.
+        (Some(target), [path]) if destrier::ios::Platform::from_target(target).is_some() => {
+            if let Some(platform) = destrier::ios::Platform::from_target(target) {
+                driver::cross_build_for_ios(platform);
+            }
+            native(path)
+        }
+        (Some(other), _)
+            if !["web", "native", "windows"].contains(&other)
+                && destrier::android::Abi::from_target(other).is_none()
+                && destrier::ios::Platform::from_target(other).is_none() =>
         {
-            let Some(value) = rest.get(found + 1) else {
-                eprintln!("error: `{}` needs a value", rest[found]);
-                return ExitCode::from(2);
-            };
-            if source.is_some() {
-                eprintln!("error: give either `--api <url>` or `--data <folder>`, once");
-                return ExitCode::from(2);
-            }
-            source = Some(if rest[found] == "--api" {
-                destrier::frontend::Source::Api(value.to_string())
-            } else {
-                destrier::frontend::Source::Data(value.into())
-            });
-            rest.drain(found..found + 2);
-        }
-        let mut site = None;
-        if let Some(found) = rest.iter().position(|argument| *argument == "--site") {
-            let Some(value) = rest.get(found + 1) else {
-                eprintln!("error: `--site` needs a value");
-                return ExitCode::from(2);
-            };
-            site = Some(value.to_string());
-            rest.drain(found..found + 2);
-        }
-        let copy_data = rest.iter().any(|argument| *argument == "--copy-data");
-        rest.retain(|argument| *argument != "--copy-data");
-        if (source.is_some() || site.is_some() || copy_data) && target != Some("web") {
             eprintln!(
-                "error: `--api`, `--data`, `--copy-data` and `--site` are for `--target web`"
+                "error: unknown target `{other}`: use `web`, `native`, `windows`, `android`, \
+                 `android-x86_64`, `ios` or `ios-simulator`"
             );
-            return ExitCode::from(2);
+            ExitCode::from(2)
         }
-        let options = destrier::frontend::StaticOptions {
-            source,
-            site,
-            copy_data,
-        };
-        match (target, rest.as_slice()) {
-            (Some("web"), [path]) => return build_page(path, options),
-            (Some("native"), [path]) => {
-                let forwarded = vec!["build".to_string(), path.to_string()];
-                return run_with(forwarded);
-            }
-            // A Windows program built on Linux or macOS, with MinGW-w64.
-            (Some("windows"), [path]) => {
-                driver::cross_build_for_windows();
-                let forwarded = vec!["build".to_string(), path.to_string()];
-                return run_with(forwarded);
-            }
-            // A program for Android phones (or, `android-x86_64`, the
-            // emulator), with the Android NDK.
-            (Some(target), [path]) if destrier::android::Abi::from_target(target).is_some() => {
-                if let Some(abi) = destrier::android::Abi::from_target(target) {
-                    driver::cross_build_for_android(abi);
-                }
-                let forwarded = vec!["build".to_string(), path.to_string()];
-                return run_with(forwarded);
-            }
-            // A program for iPhones and iPads (or, `ios-simulator`, the
-            // simulator), with Xcode on a Mac.
-            (Some(target), [path]) if destrier::ios::Platform::from_target(target).is_some() => {
-                if let Some(platform) = destrier::ios::Platform::from_target(target) {
-                    driver::cross_build_for_ios(platform);
-                }
-                let forwarded = vec!["build".to_string(), path.to_string()];
-                return run_with(forwarded);
-            }
-            (Some(other), _)
-                if !["web", "native", "windows"].contains(&other)
-                    && destrier::android::Abi::from_target(other).is_none()
-                    && destrier::ios::Platform::from_target(other).is_none() =>
-            {
-                eprintln!(
-                    "error: unknown target `{other}`: use `web`, `native`, `windows`, `android`, \
-                     `android-x86_64`, `ios` or `ios-simulator`"
-                );
-                return ExitCode::from(2);
-            }
-            _ => {
-                eprint!("{USAGE}");
-                return ExitCode::from(2);
-            }
+        _ => {
+            eprint!("{USAGE}");
+            ExitCode::from(2)
         }
     }
-    if arguments.first().is_some_and(|command| command == "admin") {
-        return admin_command(&arguments[1..]);
-    }
-    if arguments.first().is_some_and(|command| command == "dev") {
-        return dev::run(&arguments[1..]);
-    }
-    if arguments.first().is_some_and(|command| command == "new") {
-        return new_project::run(&arguments[1..]);
-    }
-    if arguments.first().is_some_and(|command| command == "repl") {
-        return repl::run();
-    }
-    if arguments.first().is_some_and(|command| command == "docs") {
-        return write_docs(&arguments[1..]);
-    }
-    if arguments.first().is_some_and(|command| command == "bundle") {
-        return bundle::run(&arguments[1..]);
-    }
-    if arguments
-        .first()
-        .is_some_and(|command| command == "coverage")
+}
+
+/// Takes the settings of a static site out of a build's arguments.
+fn static_options(
+    rest: &mut Vec<&String>,
+    target: Option<&str>,
+) -> Result<destrier::frontend::StaticOptions, ExitCode> {
+    // Where the pages' fetches are answered while they are rendered.
+    let mut source = None;
+    while let Some(found) = rest
+        .iter()
+        .position(|argument| *argument == "--api" || *argument == "--data")
     {
-        return coverage_command(&arguments[1..]);
-    }
-    if arguments.first().is_some_and(|command| command == "debug") {
-        return match destrier::debug::run() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("error: debugger: {error}");
-                ExitCode::FAILURE
-            }
+        let Some(value) = rest.get(found + 1) else {
+            eprintln!("error: `{}` needs a value", rest[found]);
+            return Err(ExitCode::from(2));
         };
+        if source.is_some() {
+            eprintln!("error: give either `--api <url>` or `--data <folder>`, once");
+            return Err(ExitCode::from(2));
+        }
+        source = Some(if rest[found] == "--api" {
+            destrier::frontend::Source::Api(value.to_string())
+        } else {
+            destrier::frontend::Source::Data(value.into())
+        });
+        rest.drain(found..found + 2);
     }
-    if arguments
-        .first()
-        .is_some_and(|command| command == "migrations")
-    {
-        return make_migrations(&arguments[1..]);
+    let mut site = None;
+    if let Some(found) = rest.iter().position(|argument| *argument == "--site") {
+        let Some(value) = rest.get(found + 1) else {
+            eprintln!("error: `--site` needs a value");
+            return Err(ExitCode::from(2));
+        };
+        site = Some(value.to_string());
+        rest.drain(found..found + 2);
     }
+    let copy_data = rest.iter().any(|argument| *argument == "--copy-data");
+    rest.retain(|argument| *argument != "--copy-data");
+    if (source.is_some() || site.is_some() || copy_data) && target != Some("web") {
+        eprintln!("error: `--api`, `--data`, `--copy-data` and `--site` are for `--target web`");
+        return Err(ExitCode::from(2));
+    }
+    Ok(destrier::frontend::StaticOptions {
+        source,
+        site,
+        copy_data,
+    })
+}
+
+/// The commands on a whole program: `check`, `run`, `build`, `test` and the
+/// others that read it, and `--version`.
+fn program_command(arguments: &[String]) -> ExitCode {
     // `dst test [path] [--match words] [--jobs n]`: the program written to
     // run the tests found, from the folder they are below.
     let mut testing: Option<Testing> = None;
@@ -700,7 +696,7 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
     } else {
         test_path = String::new();
     }
-    let (command, path) = match arguments.as_slice() {
+    let (command, path) = match arguments {
         _ if testing.is_some() => (arguments[0].as_str(), test_path.as_str()),
         [flag] if flag == "--help" || flag == "-h" || flag == "help" => {
             print!("{USAGE}");
@@ -794,11 +790,12 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // The admin's page, built from the program as loaded.
-    let loaded_program = program.clone();
+    // The admin's page is built from the program as loaded.
+    let builds_admin = destrier::admin_page::builds_page(&program);
+    let loaded_program = builds_admin.then(|| program.clone());
     // Whether the server will serve files built in: the runtime starts
     // compiling before they are built.
-    let serves_files = !pages.is_empty() || destrier::admin_page::builds_page(&loaded_program);
+    let serves_files = !pages.is_empty() || builds_admin;
     let embedded =
         |loaded_sources: &destrier::source::SourceMap| -> Result<Vec<(String, Vec<u8>)>, ExitCode> {
             // `dst dev` runs servers with a page that reloads itself.
@@ -813,13 +810,13 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
                     ExitCode::FAILURE
                 })?
             };
-            let admin =
-                destrier::admin_page::embedded_files(&loaded_program, loaded_sources, reload)
-                    .map_err(|report| {
-                        eprint!("{report}");
-                        ExitCode::FAILURE
-                    })?;
-            files.extend(admin);
+            if let Some(loaded) = &loaded_program {
+                let admin = destrier::admin_page::embedded_files(loaded, loaded_sources, reload);
+                files.extend(admin.map_err(|report| {
+                    eprint!("{report}");
+                    ExitCode::FAILURE
+                })?);
+            }
             // (`dst dev` rebuilds on each save, for one browser.)
             Ok(if reload.is_some() {
                 files
@@ -907,45 +904,25 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
         }
     }
     driver::timed("program: atomic blocks checked", started);
-    let report = |error: BuildError| {
-        match error {
-            BuildError::Program(diagnostic) => eprint!("{}", render_all(&[diagnostic], &source)),
-            BuildError::Tool(message) => eprintln!("error: {message}"),
-        }
-        ExitCode::FAILURE
+    let ready = Ready {
+        program: &program,
+        checked: &checked,
+        source: &source,
+        key,
+        serves_files,
     };
     match command {
         "check" => {
-            if let Err(report) = destrier::admin_page::check(&loaded_program, &source) {
+            if let Some(loaded) = &loaded_program
+                && let Err(report) = destrier::admin_page::check(loaded, &source)
+            {
                 eprint!("{report}");
                 return ExitCode::FAILURE;
             }
             print!("{}", checked.summary);
             ExitCode::SUCCESS
         }
-        "openapi" => match program.openapi.as_slice() {
-            [] => {
-                eprintln!("error: `{path}` declares no web server (`app = Server(...)`)");
-                ExitCode::FAILURE
-            }
-            [(_, document)] => {
-                println!("{}", pretty_json(document));
-                ExitCode::SUCCESS
-            }
-            documents => {
-                // Several servers: one document each, by name.
-                let mut all = serde_json::Map::new();
-                for (name, document) in documents {
-                    let value = serde_json::from_str(document).unwrap_or(serde_json::Value::Null);
-                    all.insert(name.clone(), value);
-                }
-                println!(
-                    "{}",
-                    pretty_json(&serde_json::Value::Object(all).to_string())
-                );
-                ExitCode::SUCCESS
-            }
-        },
+        "openapi" => print_openapi(&program, path),
         "graph" => {
             let program_graph = graph::build(&program, &checked);
             print!("{}", graph::print(&program_graph, &source));
@@ -956,141 +933,225 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
                 print!("{text}");
                 ExitCode::SUCCESS
             }
-            Err(error) => report(error),
+            Err(error) => report(error, &source),
         },
-        "build" => {
-            let stem = std::path::Path::new(path)
-                .file_stem()
-                .map_or_else(|| "program".into(), |stem| stem.to_owned());
-            let mut output = match OUTPUT.get() {
-                Some(output) => output.into(),
-                None => std::env::var_os("DESTRIER_DEV_OUTPUT").unwrap_or(stem),
-            };
-            // `--output bin/app` makes `bin` when it is missing.
-            if let Some(folder) = std::path::Path::new(&output).parent()
-                && !folder.as_os_str().is_empty()
-                && let Err(error) = std::fs::create_dir_all(folder)
-            {
-                eprintln!("error: cannot create `{}`: {error}", shown_path(folder));
-                return ExitCode::FAILURE;
-            }
-            // Windows runs programs by their `.exe`.
-            if driver::for_windows() && std::path::Path::new(&output).extension().is_none() {
-                output.push(".exe");
-            }
-            let (files, compiled) =
-                pages_beside_program(&embedded, &program, &checked, &source, key, serves_files);
-            let files = match files {
-                Ok(files) => files,
-                Err(code) => return code,
-            };
-            if let Some(table) = std::env::var_os("DESTRIER_PROBES_LINES")
-                && let Err(error) =
-                    std::fs::write(&table, destrier::debug::lines_table(&program, &source))
-            {
-                eprintln!("error: cannot write the table of lines: {error}");
-                return ExitCode::FAILURE;
-            }
-            match compiled.and_then(|compiled| {
-                driver::link_program(&compiled, std::path::Path::new(&output), &files)
-            }) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => report(error),
-            }
+        "build" => ready.build(path, &embedded),
+        // `run`, `migrate` and the others.
+        _ => ready.run(
+            command,
+            arguments.get(2..).unwrap_or_default(),
+            &testing,
+            &embedded,
+        ),
+    }
+}
+
+/// Says why a build failed.
+fn report(error: BuildError, source: &SourceMap) -> ExitCode {
+    match error {
+        BuildError::Program(diagnostic) => eprint!("{}", render_all(&[diagnostic], source)),
+        BuildError::Tool(message) => eprintln!("error: {message}"),
+    }
+    ExitCode::FAILURE
+}
+
+/// `dst openapi`: the document of the program's server, or of each of them.
+fn print_openapi(program: &destrier::syntax::Program, path: &str) -> ExitCode {
+    match program.openapi.as_slice() {
+        [] => {
+            eprintln!("error: `{path}` declares no web server (`app = Server(...)`)");
+            ExitCode::FAILURE
         }
-        // `run` and `migrate`.
-        _ => {
-            let work = match driver::WorkDirectory::new() {
-                Ok(work) => work,
-                Err(error) => return report(error),
-            };
-            let executable = work.path.join(if cfg!(windows) {
-                "program.exe"
-            } else {
-                "program"
-            });
-            let (files, compiled) = if command == "admin-account" {
-                (
-                    Ok(Vec::new()),
-                    driver::compile_program(&program, &checked, Some(&source), key, false),
-                )
-            } else {
-                pages_beside_program(&embedded, &program, &checked, &source, key, serves_files)
-            };
-            let files = match files {
-                Ok(files) => files,
-                Err(code) => return code,
-            };
-            if let Err(error) =
-                compiled.and_then(|compiled| driver::link_program(&compiled, &executable, &files))
-            {
-                return report(error);
+        [(_, document)] => {
+            println!("{}", pretty_json(document));
+            ExitCode::SUCCESS
+        }
+        documents => {
+            // Several servers: one document each, by name.
+            let mut all = serde_json::Map::new();
+            for (name, document) in documents {
+                let value = serde_json::from_str(document).unwrap_or(serde_json::Value::Null);
+                all.insert(name.clone(), value);
             }
-            if let Some(asked) = &testing {
-                let tests = &asked.found.tests;
-                let passed = match &asked.measured {
-                    None => destrier::testing::run(&executable, tests, asked.jobs, &work.path),
-                    Some(options) => {
-                        match destrier::benchmarks::run(&executable, tests, options, &work.path) {
-                            Ok(ran) => ran,
-                            Err(problem) => {
-                                eprintln!("error: {problem}");
-                                false
-                            }
+            println!(
+                "{}",
+                pretty_json(&serde_json::Value::Object(all).to_string())
+            );
+            ExitCode::SUCCESS
+        }
+    }
+}
+
+/// A checked program, ready to be compiled.
+struct Ready<'a> {
+    program: &'a destrier::syntax::Program,
+    checked: &'a destrier::checker::Checked,
+    source: &'a SourceMap,
+    /// What names it in the cache, for the commands that keep it there.
+    key: Option<u64>,
+    /// Whether its server serves files built in.
+    serves_files: bool,
+}
+
+impl Ready<'_> {
+    /// `dst build`: writes the program beside where `dst` runs.
+    fn build(&self, path: &str, embedded: &Embedded) -> ExitCode {
+        let stem = std::path::Path::new(path)
+            .file_stem()
+            .map_or_else(|| "program".into(), |stem| stem.to_owned());
+        let mut output = match OUTPUT.get() {
+            Some(output) => output.into(),
+            None => std::env::var_os("DESTRIER_DEV_OUTPUT").unwrap_or(stem),
+        };
+        // `--output bin/app` makes `bin` when it is missing.
+        if let Some(folder) = std::path::Path::new(&output).parent()
+            && !folder.as_os_str().is_empty()
+            && let Err(error) = std::fs::create_dir_all(folder)
+        {
+            eprintln!("error: cannot create `{}`: {error}", shown_path(folder));
+            return ExitCode::FAILURE;
+        }
+        // Windows runs programs by their `.exe`.
+        if driver::for_windows() && std::path::Path::new(&output).extension().is_none() {
+            output.push(".exe");
+        }
+        let (files, compiled) = pages_beside_program(embedded, self);
+        let files = match files {
+            Ok(files) => files,
+            Err(code) => return code,
+        };
+        if let Some(table) = std::env::var_os("DESTRIER_PROBES_LINES")
+            && let Err(error) = std::fs::write(
+                &table,
+                destrier::debug::lines_table(self.program, self.source),
+            )
+        {
+            eprintln!("error: cannot write the table of lines: {error}");
+            return ExitCode::FAILURE;
+        }
+        match compiled.and_then(|compiled| {
+            driver::link_program(&compiled, std::path::Path::new(&output), &files)
+        }) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => report(error, self.source),
+        }
+    }
+
+    /// Compiles the program in a folder of its own, and runs it there: the
+    /// program itself, or its tests.
+    fn run(
+        &self,
+        command: &str,
+        arguments: &[String],
+        testing: &Option<Testing>,
+        embedded: &Embedded,
+    ) -> ExitCode {
+        let work = match driver::WorkDirectory::new() {
+            Ok(work) => work,
+            Err(error) => return report(error, self.source),
+        };
+        let executable = work.path.join(if cfg!(windows) {
+            "program.exe"
+        } else {
+            "program"
+        });
+        let (files, compiled) = if command == "admin-account" {
+            (
+                Ok(Vec::new()),
+                driver::compile_program(
+                    self.program,
+                    self.checked,
+                    Some(self.source),
+                    self.key,
+                    false,
+                ),
+            )
+        } else {
+            pages_beside_program(embedded, self)
+        };
+        let files = match files {
+            Ok(files) => files,
+            Err(code) => return code,
+        };
+        if let Err(error) =
+            compiled.and_then(|compiled| driver::link_program(&compiled, &executable, &files))
+        {
+            return report(error, self.source);
+        }
+        if let Some(asked) = testing {
+            let tests = &asked.found.tests;
+            let passed = match &asked.measured {
+                None => destrier::testing::run(&executable, tests, asked.jobs, &work.path),
+                Some(options) => {
+                    match destrier::benchmarks::run(&executable, tests, options, &work.path) {
+                        Ok(ran) => ran,
+                        Err(problem) => {
+                            eprintln!("error: {problem}");
+                            false
                         }
                     }
-                };
-                return if passed {
-                    ExitCode::SUCCESS
-                } else {
-                    ExitCode::FAILURE
-                };
-            }
-            let counts = work.path.join("coverage.txt");
-            let mut child = std::process::Command::new(&executable);
-            destrier::driver::libraries_beside_dst(&mut child);
-            child.args(if command == "run" {
-                &arguments[2..]
+                }
+            };
+            return if passed {
+                ExitCode::SUCCESS
             } else {
-                &[]
-            });
-            let covering = destrier::probes::mode() == Some(destrier::probes::Mode::Coverage);
-            if covering {
-                child.env("DESTRIER_COVERAGE_FILE", &counts);
-            }
-            // Ctrl-C stops the program, not `dst`: a server ends, `with`
-            // blocks close, counters are written. `dst` then reports them.
-            ignore_interrupts(&mut child);
-            let status = child.status();
-            if covering
-                && status.is_ok()
-                && let Err(error) = report_coverage(&program, &source, &counts)
-            {
-                eprintln!("error: {error}");
-                return ExitCode::FAILURE;
-            }
-            match status {
-                Ok(status) => match status.code() {
-                    // On Windows a crash ends a program with the exception's
-                    // code, such as 0xC0000005 for a bad memory access.
-                    Some(code) if !(0..=255).contains(&code) => {
-                        eprintln!(
-                            "error: the program crashed (exception {:#010x})",
-                            code as u32
-                        );
-                        ExitCode::FAILURE
-                    }
-                    Some(code) => ExitCode::from(code as u8),
-                    None if interrupted(&status) => ExitCode::from(130),
-                    None => {
-                        eprintln!("error: the program was stopped by a signal");
-                        ExitCode::FAILURE
-                    }
-                },
-                Err(error) => {
-                    eprintln!("error: cannot run the compiled program: {error}");
+                ExitCode::FAILURE
+            };
+        }
+        self.start(
+            &executable,
+            if command == "run" { arguments } else { &[] },
+            &work.path,
+        )
+    }
+
+    /// Runs the compiled program until it ends, and says how it did.
+    fn start(
+        &self,
+        executable: &std::path::Path,
+        arguments: &[String],
+        work: &std::path::Path,
+    ) -> ExitCode {
+        let counts = work.join("coverage.txt");
+        let mut child = std::process::Command::new(executable);
+        destrier::driver::libraries_beside_dst(&mut child);
+        child.args(arguments);
+        let covering = destrier::probes::mode() == Some(destrier::probes::Mode::Coverage);
+        if covering {
+            child.env("DESTRIER_COVERAGE_FILE", &counts);
+        }
+        // Ctrl-C stops the program, not `dst`: a server ends, `with`
+        // blocks close, counters are written. `dst` then reports them.
+        ignore_interrupts(&mut child);
+        let status = child.status();
+        if covering
+            && status.is_ok()
+            && let Err(error) = report_coverage(self.program, self.source, &counts)
+        {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+        match status {
+            Ok(status) => match status.code() {
+                // On Windows a crash ends a program with the exception's
+                // code, such as 0xC0000005 for a bad memory access.
+                Some(code) if !(0..=255).contains(&code) => {
+                    eprintln!(
+                        "error: the program crashed (exception {:#010x})",
+                        code as u32
+                    );
                     ExitCode::FAILURE
                 }
+                Some(code) => ExitCode::from(code as u8),
+                None if interrupted(&status) => ExitCode::from(130),
+                None => {
+                    eprintln!("error: the program was stopped by a signal");
+                    ExitCode::FAILURE
+                }
+            },
+            Err(error) => {
+                eprintln!("error: cannot run the compiled program: {error}");
+                ExitCode::FAILURE
             }
         }
     }
@@ -1100,25 +1161,30 @@ fn run_with(mut arguments: Vec<String>) -> ExitCode {
 /// building them failed (reported already).
 type PageFiles = Result<Vec<(String, Vec<u8>)>, ExitCode>;
 
+/// Builds a program's served files.
+type Embedded<'a> = dyn Fn(&SourceMap) -> PageFiles + Sync + 'a;
+
 /// Builds a server's pages (`embedded`: its frontend and admin) on a thread
 /// of their own while the program itself compiles: neither waits for the
 /// other, and only linking needs both.
 fn pages_beside_program(
-    embedded: &(dyn Fn(&SourceMap) -> PageFiles + Sync),
-    program: &destrier::syntax::Program,
-    checked: &destrier::checker::Checked,
-    source: &SourceMap,
-    key: Option<u64>,
-    serves_files: bool,
+    embedded: &Embedded,
+    ready: &Ready,
 ) -> (PageFiles, Result<driver::ProgramObject, BuildError>) {
     std::thread::scope(|scope| {
         let pages = scope.spawn(|| {
             let started = std::time::Instant::now();
-            let files = embedded(source);
+            let files = embedded(ready.source);
             driver::timed("pages (frontend and admin)", started);
             files
         });
-        let compiled = driver::compile_program(program, checked, Some(source), key, serves_files);
+        let compiled = driver::compile_program(
+            ready.program,
+            ready.checked,
+            Some(ready.source),
+            ready.key,
+            ready.serves_files,
+        );
         let files = pages.join().unwrap_or_else(|_| {
             eprintln!("error: building the pages stopped unexpectedly");
             Err(ExitCode::FAILURE)

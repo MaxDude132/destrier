@@ -16,6 +16,7 @@
 //! statements of the script are the program, checked like the body of a
 //! function returning `Unit ! E` where `E` is anything printable.
 
+use crate::built_ins::{self, BuiltIn, Gives};
 use crate::diagnostic::Diagnostic;
 use crate::source::Span;
 use crate::stable::{HashMap, HashSet};
@@ -354,8 +355,6 @@ enum Resolution {
     Done(Type),
 }
 
-/// The built-in functions of V1.
-const BUILT_IN_FUNCTIONS: [&str; 5] = ["print", "eprint", "read_line", "panic", "expect"];
 const BUILT_IN_TYPES: [&str; 15] = [
     "Int",
     "Float",
@@ -378,7 +377,7 @@ const BUILT_IN_TYPES: [&str; 15] = [
 /// declare its own: it is then the one meant in that file and in those
 /// importing it (see `modules::Module::full_name`).
 pub fn is_built_in_name(name: &str) -> bool {
-    BUILT_IN_FUNCTIONS.contains(&name)
+    built_ins::everywhere().any(|function| function == name)
         || BUILT_IN_TYPES.contains(&name)
         || crate::modules::BUILT_IN_NAMES.contains(&name)
 }
@@ -1259,13 +1258,6 @@ impl Checker {
 
     fn index_error(&self) -> Type {
         match self.declarations.get("IndexError") {
-            Some(Declaration::Class(id)) => Type::Class(*id),
-            _ => Type::Error,
-        }
-    }
-
-    fn file_error(&self) -> Type {
-        match self.declarations.get("FileError") {
             Some(Declaration::Class(id)) => Type::Class(*id),
             _ => Type::Error,
         }
@@ -3911,8 +3903,8 @@ impl Checker {
                 );
                 Type::Error
             }
-            None if let Some(short) = crate::modules::built_in_function(name)
-                && let Some((parameters, return_type)) = self.built_in_signature(short) =>
+            None if let Some(built_in) = built_ins::find(name)
+                && let Some((parameters, return_type)) = self.built_in_signature(built_in) =>
             {
                 // Passed around through a generated wrapper function.
                 self.value_requests.push(ValueRequest {
@@ -3930,7 +3922,8 @@ impl Checker {
                     return_type,
                 }))
             }
-            None if let Some(short) = crate::modules::built_in_function(name) => {
+            None if let Some(built_in) = built_ins::find(name) => {
+                let short = built_in.name;
                 self.error(
                     Diagnostic::error(
                         format!("built-in `{short}` cannot be used as a value"),
@@ -3953,14 +3946,16 @@ impl Checker {
                 candidates.extend(self.declarations.iter().filter_map(|(name, declaration)| {
                     matches!(declaration, Declaration::Function(_)).then_some(name.as_str())
                 }));
-                candidates.extend(BUILT_IN_FUNCTIONS);
+                for function in built_ins::everywhere() {
+                    candidates.push(function);
+                }
                 let mut diagnostic = Diagnostic::error(format!("unknown name `{name}`"), span)
                     .with_label("not found");
                 if name.starts_with("TODO_") {
                     diagnostic = diagnostic
                         .with_label("a value to fill in")
                         .with_help("`dst migrations make` left this for you: replace it with the value the rows that exist get");
-                } else if crate::modules::FILE_FUNCTIONS.contains(&name) {
+                } else if crate::modules::compiler_functions("files").contains(&name) {
                     diagnostic = diagnostic.with_help(format!(
                         "`{name}` is in the `files` module: add `from files import {name}`"
                     ));
@@ -6482,205 +6477,32 @@ impl Checker {
         self.call_signature(&signature, arguments, span, &format!("`{name}`"))
     }
 
+    /// A call of a function the compiler provides, checked against its row in
+    /// [`built_ins`]. Those working on values of many types have their own
+    /// rules on top.
     fn built_in_call(&mut self, name: &str, arguments: &[Argument], span: Span) -> Option<Type> {
-        let short = crate::modules::built_in_function(name)?;
-        if short == "to_json" {
-            let matched = self.match_arguments(
-                &[("value".to_string(), Type::Error)],
-                arguments,
-                span,
-                "`to_json`",
-            );
-            if let Some(Some((ty, value_span))) = matched.first() {
-                let (ty, value_span) = (ty.clone(), *value_span);
-                if self.require_json(&ty, value_span, false) {
-                    self.json_requests.push(JsonRequest {
-                        span,
-                        ty,
-                        reads: false,
-                    });
-                }
-            }
-            return Some(Type::String);
-        }
-        if short == "asset" {
-            // Read when the program is built: the path must be written out.
-            let literal = match arguments {
-                [Argument { name: None, value }] => match &value.kind {
-                    ExpressionKind::String(parts) => match parts.as_slice() {
-                        [StringPart::Text(text)] => Some(text.clone()),
-                        _ => None,
-                    },
-                    _ => None,
-                },
-                _ => None,
-            };
-            match literal {
-                Some(path) => self.asset_paths.push((span, path)),
-                None => self.error(
-                    Diagnostic::error(
-                        "`asset` takes its file's path as a string literal: the file is read when the program is built",
-                        span,
-                    )
-                    .with_label("not a string literal"),
-                ),
-            }
-        }
-        if crate::stores::FUNCTIONS.contains(&short) {
+        let built_in = built_ins::find(name)?;
+        let short = built_in.name;
+        if built_in.modules == [crate::stores::MODULE] {
             return Some(self.store_call(name, short, arguments, span));
         }
-        if crate::sql::BATCH_FUNCTIONS.contains(&short) {
+        if short.starts_with("sql_batch_") || short == "sql_column_of" {
             return Some(self.sql_batch_call(name, short, arguments, span));
         }
-        if short == "json_decode" {
-            // `json_decode(text, like)`: a list of the type `like` is,
-            // holding the text's value when the runtime reads it directly.
-            let matched = self.match_arguments(
-                &[
-                    ("text".to_string(), Type::String),
-                    ("like".to_string(), Type::Error),
-                ],
-                arguments,
-                span,
-                "`json_decode`",
-            );
-            return Some(match matched.get(1) {
-                Some(Some((ty @ Type::List(_), _))) => ty.clone(),
-                _ => Type::Error,
-            });
+        if short == "asset" {
+            self.asset_path(arguments, span);
         }
-        if let "work_apart" | "work_pack" | "work_unpack" | "work_give" | "work_take" = short {
-            // `work` (library/device.dst): `like` is a list of the type
-            // read, or of the message given.
-            let any = |name: &str| (name.to_string(), Type::Error);
-            let parameters = match short {
-                "work_apart" => vec![any("like")],
-                "work_pack" => vec![any("value")],
-                "work_unpack" => vec![("bytes".to_string(), Type::Bytes), any("like")],
-                "work_give" => vec![
-                    ("number".to_string(), Type::Int),
-                    any("away"),
-                    any("back"),
-                    any("here"),
-                ],
-                _ => vec![("number".to_string(), Type::Int), any("like")],
-            };
-            let what = format!("`{short}`");
-            let matched = self.match_arguments(&parameters, arguments, span, &what);
-            return Some(match short {
-                "work_apart" => Type::Bool,
-                "work_pack" => Type::Bytes,
-                "work_give" => Type::Unit,
-                _ => match matched.get(1) {
-                    Some(Some((ty @ Type::List(_), _))) => ty.clone(),
-                    _ => Type::Error,
-                },
-            });
-        }
-        if short == "ui_kept" {
-            // `ui_kept(app, desk, place, like, make)`: `make()`, a list of the type
-            // `like` is, or what it gave last for the same three objects.
-            let any = |name: &str| (name.to_string(), Type::Error);
-            let parameters = [
-                any("app"),
-                any("desk"),
-                any("place"),
-                any("like"),
-                any("make"),
-            ];
-            let matched = self.match_arguments(&parameters, arguments, span, "`ui_kept`");
-            return Some(match matched.get(3) {
-                Some(Some((ty @ Type::List(_), _))) => ty.clone(),
-                _ => Type::Error,
-            });
-        }
-        if short == "trace_span" {
-            // `trace_span(works, name, attributes)`: a list of the result of
-            // the one function of `works`.
-            let parameters = [
-                ("works".to_string(), Type::Error),
-                ("name".to_string(), Type::String),
-                ("attributes".to_string(), Type::String),
-            ];
-            let matched = self.match_arguments(&parameters, arguments, span, "`trace_span`");
-            return Some(match matched.first() {
-                Some(Some((Type::List(work), _))) => match &**work {
-                    Type::Function(function) => Type::List(Box::new(function.return_type.clone())),
-                    _ => Type::Error,
-                },
-                _ => Type::Error,
-            });
-        }
-        if short == "network_serve" {
-            // `network_serve(works, listener)`: the one function of `works`
-            // for each connection.
-            let parameters = [
-                ("works".to_string(), Type::Error),
-                ("listener".to_string(), Type::String),
-            ];
-            self.match_arguments(&parameters, arguments, span, "`network_serve`");
-            return Some(Type::Unit);
-        }
-        if short == "measured" {
-            // `measured(works)`: runs the one function of `works`.
-            let parameters = [("works".to_string(), Type::Error)];
-            self.match_arguments(&parameters, arguments, span, "`measured`");
-            return Some(Type::Unit);
-        }
-        if short == "first_finished" {
-            // `first_finished(works, limit)`: a list of the result of the
-            // first of `works` to finish, or an empty one past the limit.
-            let parameters = [
-                ("works".to_string(), Type::Error),
-                ("limit".to_string(), Type::Int),
-            ];
-            let matched = self.match_arguments(&parameters, arguments, span, "`first_finished`");
-            return Some(match matched.first() {
-                Some(Some((Type::List(work), _))) => match &**work {
-                    Type::Function(function) => Type::List(Box::new(function.return_type.clone())),
-                    _ => Type::Error,
-                },
-                _ => Type::Error,
-            });
-        }
-        if short == crate::expect::COMPARED {
-            // `expect(a == b)` with both sides printable, as rewritten by
-            // [`crate::expect`]: the check and the two sides as text.
-            let parameters = vec![
-                ("condition".to_string(), Type::Bool),
-                ("left".to_string(), Type::Error),
-                ("right".to_string(), Type::Error),
-            ];
-            let matched = self.match_arguments(&parameters, arguments, span, "`expect`");
-            for (ty, value_span) in matched.iter().skip(1).flatten() {
-                let (ty, value_span) = (ty.clone(), *value_span);
-                self.require_printable(&ty, value_span, "shown");
-            }
-            return Some(Type::Unit);
-        }
-        if short == crate::equality::ORDER {
-            // One field of two objects, in the body of a `compare` the
-            // compiler writes.
-            let parameters = [
-                ("left".to_string(), Type::Error),
-                ("right".to_string(), Type::Error),
-            ];
-            let matched = self.match_arguments(&parameters, arguments, span, "`compare`");
-            if let Some(Some((ty, value_span))) = matched.first() {
-                let (ty, value_span) = (ty.clone(), *value_span);
-                self.require_order(&ty, value_span);
-            }
-            return Some(Type::Int);
-        }
-        let (parameters, return_type) = self.built_in_signature(short)?;
-        if short == "print" || short == "eprint" {
+        let Some((parameters, return_type)) = self.built_in_signature(built_in) else {
+            return Some(self.shaped_call(built_in, arguments, span));
+        };
+        if matches!(short, "print" | "eprint") {
             // Check printability with the dedicated message.
             let matched = self.match_arguments(&parameters, arguments, span, &format!("`{short}`"));
             if let Some(Some((ty, value_span))) = matched.first() {
                 let (ty, value_span) = (ty.clone(), *value_span);
                 self.require_printable(&ty, value_span, "printed");
             }
-            return Some(Type::Unit);
+            return Some(return_type);
         }
         let signature = Signature {
             defaults: None,
@@ -6691,586 +6513,122 @@ impl Checker {
         Some(self.call_signature(&signature, arguments, span, &format!("`{name}`")))
     }
 
-    /// The parameters and result of a built-in function, by its short name.
-    /// `None` for `to_json`, whose parameter can be of many types.
-    fn built_in_signature(&mut self, short: &str) -> Option<(Vec<(String, Type)>, Type)> {
-        let file_error = self.file_error();
-        let fallible =
-            |success: Type| Type::Fallible(Box::new(success), Box::new(file_error.clone()));
-        let path = || ("path".to_string(), Type::String);
-        // Text or bytes: anything with `to_bytes()`.
-        let contents = || ("contents".to_string(), Type::body());
-        let (parameters, return_type) = match short {
-            "append_file" => (vec![path(), contents()], fallible(Type::Unit)),
-            "delete_file" | "create_folder" | "delete_folder" => {
-                (vec![path()], fallible(Type::Unit))
+    /// `asset(path)`: its file is read when the program is built, so the
+    /// path must be written out.
+    fn asset_path(&mut self, arguments: &[Argument], span: Span) {
+        let literal = match arguments {
+            [Argument { name: None, value }] => match &value.kind {
+                ExpressionKind::String(parts) => match parts.as_slice() {
+                    [StringPart::Text(text)] => Some(text.clone()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        match literal {
+            Some(path) => self.asset_paths.push((span, path)),
+            None => self.error(
+                Diagnostic::error(
+                    "`asset` takes its file's path as a string literal: the file is read when the program is built",
+                    span,
+                )
+                .with_label("not a string literal"),
+            ),
+        }
+    }
+
+    /// A call of a built-in function with parameters of any type (`any` in
+    /// its row), some of which are checked here.
+    fn shaped_call(
+        &mut self,
+        built_in: &'static BuiltIn,
+        arguments: &[Argument],
+        span: Span,
+    ) -> Type {
+        let shape = self.built_in_shape(built_in);
+        let shown = match built_in.name {
+            crate::expect::COMPARED => "expect",
+            crate::equality::ORDER => "compare",
+            name => name,
+        };
+        let matched =
+            self.match_arguments(&shape.parameters, arguments, span, &format!("`{shown}`"));
+        let given = |index: usize| matched.get(index).cloned().flatten();
+        match built_in.name {
+            "to_json" => {
+                if let Some((ty, value_span)) = given(0)
+                    && self.require_json(&ty, value_span, false)
+                {
+                    self.json_requests.push(JsonRequest {
+                        span,
+                        ty,
+                        reads: false,
+                    });
+                }
             }
-            "temporary_folder_path" => (Vec::new(), fallible(Type::String)),
-            "copy_file" | "move_file" => (
-                vec![path(), ("to".to_string(), Type::String)],
-                fallible(Type::Unit),
-            ),
-            "file_facts" => (vec![path()], fallible(Type::String)),
-            "file_mode" => (
-                vec![path(), ("mode".to_string(), Type::Int)],
-                fallible(Type::Unit),
-            ),
-            "input_bytes" => (vec![("count".to_string(), Type::Int)], Type::Bytes),
-            "output_bytes" => (vec![("contents".to_string(), Type::Bytes)], Type::Unit),
-            "system_fact" => (vec![("number".to_string(), Type::Int)], Type::String),
-            "file_part" => (
-                vec![
-                    path(),
-                    ("start".to_string(), Type::Int),
-                    ("count".to_string(), Type::Int),
-                ],
-                fallible(Type::Bytes),
-            ),
-            "file_exists" => (vec![path()], Type::Bool),
-            "system_seed" => (Vec::new(), Type::Int),
-            "arguments" => (Vec::new(), Type::List(Box::new(Type::String))),
-            "environment" => (
-                vec![("name".to_string(), Type::String)],
-                Type::optional(Type::String),
-            ),
-            "local_zone" => (Vec::new(), Type::String),
-            "code_of" => (vec![("character".to_string(), Type::String)], Type::Int),
-            "character_of" => (vec![("code".to_string(), Type::Int)], Type::String),
-            "json_quoted" => (vec![("text".to_string(), Type::String)], Type::String),
-            "json_quoted_onto" => (
-                vec![
-                    ("out".to_string(), Type::String),
-                    ("text".to_string(), Type::String),
-                ],
-                Type::String,
-            ),
-            "json_tokens" => (
-                vec![("text".to_string(), Type::String)],
-                Type::List(Box::new(Type::String)),
-            ),
-            "json_build" => {
-                let json = match self.declarations.get("json.Json") {
+            // `expect(a == b)` with both sides printable, as rewritten by
+            // [`crate::expect`]: the check and the two sides as text.
+            crate::expect::COMPARED => {
+                for (ty, value_span) in [given(1), given(2)].into_iter().flatten() {
+                    self.require_printable(&ty, value_span, "shown");
+                }
+            }
+            // One field of two objects, in the body of a `compare` the
+            // compiler writes.
+            crate::equality::ORDER => {
+                if let Some((ty, value_span)) = given(0) {
+                    self.require_order(&ty, value_span);
+                }
+            }
+            _ => {}
+        }
+        match shape.gives {
+            Gives::This(ty) => ty,
+            Gives::Like(index) => match given(index) {
+                Some((ty @ Type::List(_), _)) => ty,
+                _ => Type::Error,
+            },
+            Gives::ResultsOf(index) => match given(index) {
+                Some((Type::List(work), _)) => match &*work {
+                    Type::Function(function) => Type::List(Box::new(function.return_type.clone())),
+                    _ => Type::Error,
+                },
+                _ => Type::Error,
+            },
+        }
+    }
+
+    /// The parameters and result a built-in function's row gives.
+    fn built_in_shape(&mut self, built_in: &'static BuiltIn) -> built_ins::Shape {
+        built_ins::signature(
+            built_in.signature,
+            &mut |name, parts| match <[Type; 2]>::try_from(parts) {
+                Ok([first, second]) => self.pair_type(first, second),
+                Err(_) => match self.declarations.get(name) {
+                    Some(Declaration::Class(id)) => Type::Class(*id),
                     Some(Declaration::Enum(id)) => Type::Enum(*id),
                     _ => Type::Error,
-                };
-                let pair = self.pair_type(Type::String, json.clone());
-                let list = |ty: &Type| Type::List(Box::new(ty.clone()));
-                let make = Type::Function(Arc::new(Signature {
-                    defaults: None,
-                    name: "call".to_string(),
-                    parameters: vec![
-                        ("kind".to_string(), Type::Int),
-                        ("number".to_string(), Type::Float),
-                        ("text".to_string(), Type::String),
-                        ("items".to_string(), list(&json)),
-                        ("fields".to_string(), list(&pair)),
-                    ],
-                    return_type: json.clone(),
-                }));
-                let field = Type::Function(Arc::new(Signature {
-                    defaults: None,
-                    name: "call".to_string(),
-                    parameters: vec![
-                        ("key".to_string(), Type::String),
-                        ("value".to_string(), json.clone()),
-                    ],
-                    return_type: pair,
-                }));
-                (
-                    vec![
-                        ("text".to_string(), Type::String),
-                        ("make".to_string(), make),
-                        ("field".to_string(), field),
-                    ],
-                    list(&json),
-                )
-            }
-            "json_token_position" => (
-                vec![
-                    ("text".to_string(), Type::String),
-                    ("index".to_string(), Type::Int),
-                ],
-                Type::Int,
-            ),
-            "pause" => (vec![("nanoseconds".to_string(), Type::Int)], Type::Unit),
-            "zone_data" => (vec![path()], fallible(Type::List(Box::new(Type::Int)))),
-            "server_run" => {
-                let text = |name: &str| (name.to_string(), Type::String);
-                let answer = Type::Function(Arc::new(Signature {
-                    defaults: None,
-                    name: "call".to_string(),
-                    parameters: vec![text("request")],
-                    return_type: Type::String,
-                }));
-                // HTTP requests: given the runtime's request (see
-                // `server_request_*`), gives `server_reply`'s "".
-                let request = Type::Function(Arc::new(Signature {
-                    defaults: None,
-                    name: "call".to_string(),
-                    parameters: vec![("request".to_string(), Type::Int)],
-                    return_type: Type::String,
-                }));
-                (
-                    vec![
-                        text("host"),
-                        ("port".to_string(), Type::Int),
-                        text("certificate"),
-                        text("key"),
-                        text("files"),
-                        text("caches"),
-                        text("sockets"),
-                        ("body_limit".to_string(), Type::Int),
-                        ("answer".to_string(), answer),
-                        ("request".to_string(), request),
-                    ],
-                    Type::String,
-                )
-            }
-            "update_run" => (
-                vec![
-                    ("operation".to_string(), Type::String),
-                    ("path".to_string(), Type::String),
-                ],
-                Type::String,
-            ),
-            "process_run" | "process_start" => {
-                (vec![("request".to_string(), Type::String)], Type::String)
-            }
-            "process_control" => (
-                vec![
-                    ("number".to_string(), Type::Int),
-                    ("operation".to_string(), Type::String),
-                    ("text".to_string(), Type::String),
-                ],
-                Type::String,
-            ),
-            "process_lines" => (
-                vec![
-                    ("number".to_string(), Type::Int),
-                    ("which".to_string(), Type::Int),
-                ],
-                Type::Generator(Box::new(Type::String)),
-            ),
-            // The server's own fields hold any bytes (a request's body).
-            "bytes_text" => (vec![("bytes".to_string(), Type::Bytes)], Type::String),
-            "asset" => (vec![("path".to_string(), Type::String)], Type::Bytes),
-            "graphics_pick" => (
-                vec![
-                    ("list".to_string(), Type::List(Box::new(Type::Float))),
-                    ("files".to_string(), Type::List(Box::new(Type::Bytes))),
-                    ("width".to_string(), Type::Float),
-                    ("height".to_string(), Type::Float),
-                    ("x".to_string(), Type::Float),
-                    ("y".to_string(), Type::Float),
-                ],
-                Type::Int,
-            ),
-            "graphics_frame" => (
-                vec![
-                    ("list".to_string(), Type::List(Box::new(Type::Float))),
-                    ("files".to_string(), Type::List(Box::new(Type::Bytes))),
-                    ("width".to_string(), Type::Float),
-                    ("height".to_string(), Type::Float),
-                ],
-                Type::Int,
-            ),
-            "graphics_measure" => (
-                vec![
-                    ("text".to_string(), Type::String),
-                    ("font".to_string(), Type::Bytes),
-                    ("size".to_string(), Type::Float),
-                    ("width".to_string(), Type::Float),
-                    ("line_height".to_string(), Type::Float),
-                    ("spacing".to_string(), Type::Float),
-                    ("part".to_string(), Type::Int),
-                ],
-                Type::Float,
-            ),
-            "sound_kind" | "sound_shape" => (vec![("file".to_string(), Type::Bytes)], Type::Int),
-            "sound_encode_wav" => (
-                vec![
-                    ("file".to_string(), Type::Bytes),
-                    ("format".to_string(), Type::Int),
-                ],
-                Type::Bytes,
-            ),
-            "ui_target" => (Vec::new(), Type::Int),
-            "sound_ready" => (Vec::new(), Type::String),
-            "sound_record" => (vec![("seconds".to_string(), Type::Float)], Type::Bytes),
-            "sound_encode" => (
-                vec![
-                    ("samples".to_string(), Type::List(Box::new(Type::Float))),
-                    ("rate".to_string(), Type::Int),
-                    ("channels".to_string(), Type::Int),
-                    ("format".to_string(), Type::Int),
-                ],
-                Type::Bytes,
-            ),
-            "sound_run" => (
-                vec![
-                    ("numbers".to_string(), Type::List(Box::new(Type::Float))),
-                    ("files".to_string(), Type::List(Box::new(Type::Bytes))),
-                    ("names".to_string(), Type::List(Box::new(Type::String))),
-                ],
-                Type::Unit,
-            ),
-            "sound_wait" => (vec![("channel".to_string(), Type::String)], Type::Unit),
-            "graphics_requests" => (vec![("text".to_string(), Type::String)], Type::Unit),
-            "graphics_images" => (
-                vec![("images".to_string(), Type::List(Box::new(Type::Bytes)))],
-                Type::Unit,
-            ),
-            "server_fields" => (
-                vec![("text".to_string(), Type::String)],
-                Type::List(Box::new(Type::String)),
-            ),
-            "trace_id" => (Vec::new(), Type::String),
-            "server_route" => (vec![("path".to_string(), Type::String)], Type::Unit),
-            "server_request_text" => (
-                vec![
-                    ("request".to_string(), Type::Int),
-                    ("part".to_string(), Type::Int),
-                ],
-                Type::String,
-            ),
-            "server_request_connection" => (vec![("request".to_string(), Type::Int)], Type::Int),
-            "server_request_body" => (vec![("request".to_string(), Type::Int)], Type::Bytes),
-            "server_request_headers" => (
-                vec![("request".to_string(), Type::Int)],
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-            ),
-            "server_request_attributes" => (
-                vec![
-                    ("request".to_string(), Type::Int),
-                    ("languages".to_string(), Type::String),
-                ],
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-            ),
-            "server_request_query" => (
-                vec![("request".to_string(), Type::Int)],
-                Type::Map(
-                    Box::new(Type::String),
-                    Box::new(Type::List(Box::new(Type::String))),
-                ),
-            ),
-            "server_reply" => (
-                vec![
-                    ("request".to_string(), Type::Int),
-                    ("status".to_string(), Type::Int),
-                    ("reason".to_string(), Type::String),
-                    (
-                        "headers".to_string(),
-                        Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                    ),
-                    ("body".to_string(), Type::Bytes),
-                ],
-                Type::String,
-            ),
-            "regex_run" => (
-                vec![
-                    ("pattern".to_string(), Type::String),
-                    ("text".to_string(), Type::String),
-                    ("start".to_string(), Type::Int),
-                    ("mode".to_string(), Type::Int),
-                ],
-                Type::List(Box::new(Type::Int)),
-            ),
-            "regex_error" => (vec![("pattern".to_string(), Type::String)], Type::String),
-            "url_escape" | "url_unescape" => {
-                (vec![("text".to_string(), Type::String)], Type::String)
-            }
-            "hash_run" => (
-                vec![
-                    ("algorithm".to_string(), Type::String),
-                    ("secret".to_string(), Type::Bytes),
-                    ("data".to_string(), Type::Bytes),
-                ],
-                Type::String,
-            ),
-            "image_run" => (
-                vec![
-                    ("request".to_string(), Type::String),
-                    ("image".to_string(), Type::Bytes),
-                ],
-                Type::Bytes,
-            ),
-            "html_run" => (
-                vec![
-                    ("request".to_string(), Type::String),
-                    ("data".to_string(), Type::Bytes),
-                ],
-                Type::Bytes,
-            ),
-            "zip_run" => (
-                vec![
-                    ("request".to_string(), Type::String),
-                    ("data".to_string(), Type::Bytes),
-                ],
-                Type::Bytes,
-            ),
-            "regex_names" => (
-                vec![("pattern".to_string(), Type::String)],
-                Type::List(Box::new(Type::String)),
-            ),
-            "redis_run" => {
-                let text = |name: &str| (name.to_string(), Type::String);
-                (
-                    vec![
-                        text("target"),
-                        text("operation"),
-                        text("url"),
-                        ("words".to_string(), Type::List(Box::new(Type::String))),
-                    ],
-                    Type::List(Box::new(Type::String)),
-                )
-            }
-            "redis_listen" => {
-                let text = |name: &str| (name.to_string(), Type::String);
-                (
-                    vec![text("target"), text("url"), text("key")],
-                    Type::Generator(Box::new(Type::String)),
-                )
-            }
-            "redis_follow" => {
-                let text = |name: &str| (name.to_string(), Type::String);
-                (
-                    vec![text("target"), text("url"), text("key"), text("after")],
-                    Type::Generator(Box::new(Type::String)),
-                )
-            }
-            "redis_subscribe" => {
-                let text = |name: &str| (name.to_string(), Type::String);
-                let handler = Type::Function(Arc::new(Signature {
-                    defaults: None,
-                    name: "call".to_string(),
-                    parameters: vec![text("message")],
-                    return_type: Type::String,
-                }));
-                (
-                    vec![
-                        text("target"),
-                        text("url"),
-                        text("key"),
-                        ("handler".to_string(), handler),
-                    ],
-                    Type::Unit,
-                )
-            }
-            "network_run" => (
-                vec![
-                    ("operation".to_string(), Type::String),
-                    ("arguments".to_string(), Type::String),
-                    ("bytes".to_string(), Type::Bytes),
-                ],
-                Type::Bytes,
-            ),
-            "network_coming" => (
-                vec![
-                    ("kind".to_string(), Type::String),
-                    ("number".to_string(), Type::String),
-                ],
-                Type::Generator(Box::new(Type::Bytes)),
-            ),
-            "socket_messages" => (
-                vec![("arguments".to_string(), Type::String)],
-                Type::Generator(Box::new(Type::String)),
-            ),
-            "server_state" | "security_run" | "mail_run" | "metrics_run" | "log_run"
-            | "socket_run" => (
-                vec![
-                    ("operation".to_string(), Type::String),
-                    ("arguments".to_string(), Type::String),
-                ],
-                Type::String,
-            ),
-            "graphics_run" | "graphics_next" => {
-                let handler = Type::Function(Arc::new(Signature {
-                    defaults: None,
-                    name: "call".to_string(),
-                    parameters: vec![("event".to_string(), Type::String)],
-                    return_type: Type::List(Box::new(Type::Float)),
-                }));
-                let mut parameters = vec![("handler".to_string(), handler)];
-                if short == "graphics_run" {
-                    parameters.insert(0, ("settings".to_string(), Type::String));
-                }
-                (parameters, Type::Unit)
-            }
-            "browser_next" => {
-                let handler = Type::Function(Arc::new(Signature {
-                    defaults: None,
-                    name: "call".to_string(),
-                    parameters: vec![("event".to_string(), Type::String)],
-                    return_type: Type::String,
-                }));
-                (vec![("handler".to_string(), handler)], Type::Unit)
-            }
-            "server_publish" => (
-                vec![
-                    ("topic".to_string(), Type::String),
-                    ("text".to_string(), Type::String),
-                ],
-                Type::Unit,
-            ),
-            "server_stream" => (
-                vec![
-                    ("connection".to_string(), Type::Int),
-                    ("text".to_string(), Type::String),
-                ],
-                Type::Bool,
-            ),
-            "sql_run" => {
-                let text = |name: &str| (name.to_string(), Type::String);
-                (
-                    vec![
-                        text("name"),
-                        text("driver"),
-                        text("address"),
-                        text("schema"),
-                        text("tables"),
-                        text("statement"),
-                        ("parameters".to_string(), Type::List(Box::new(Type::String))),
-                    ],
-                    fallible(Type::List(Box::new(Type::String))),
-                )
-            }
-            "sql_version" => (
-                vec![
-                    ("name".to_string(), Type::String),
-                    ("tables".to_string(), Type::String),
-                ],
-                Type::Int,
-            ),
-            // The text with each `?` numbered from `start` on.
-            "sql_numbered" => (
-                vec![
-                    ("text".to_string(), Type::String),
-                    ("start".to_string(), Type::Int),
-                ],
-                Type::String,
-            ),
-            // `$first, $first + 1, ...`.
-            "sql_places" => (
-                vec![
-                    ("first".to_string(), Type::Int),
-                    ("count".to_string(), Type::Int),
-                ],
-                Type::String,
-            ),
-            // A cell of a statement's result (`sql.Rows`).
-            "sql_int" => (
-                vec![
-                    ("cells".to_string(), Type::List(Box::new(Type::String))),
-                    ("index".to_string(), Type::Int),
-                ],
-                Type::Optional(Box::new(Type::Int)),
-            ),
-            "sql_float" => (
-                vec![
-                    ("cells".to_string(), Type::List(Box::new(Type::String))),
-                    ("index".to_string(), Type::Int),
-                ],
-                Type::Optional(Box::new(Type::Float)),
-            ),
-            "sql_text" => (
-                vec![
-                    ("cells".to_string(), Type::List(Box::new(Type::String))),
-                    ("index".to_string(), Type::Int),
-                ],
-                Type::Optional(Box::new(Type::String)),
-            ),
-            "http_open" => (Vec::new(), Type::Int),
-            "http_stream" => {
-                let text = |name: &str| (name.to_string(), Type::String);
-                (
-                    vec![
-                        text("method"),
-                        text("url"),
-                        text("headers"),
-                        ("body".to_string(), Type::Bytes),
-                        ("milliseconds".to_string(), Type::Int),
-                    ],
-                    Type::Generator(Box::new(Type::Bytes)),
-                )
-            }
-            "http_head" => (
-                vec![
-                    ("url".to_string(), Type::String),
-                    ("stream".to_string(), Type::Generator(Box::new(Type::Bytes))),
-                ],
-                fallible(Type::Bytes),
-            ),
-            "http_download" => {
-                let text = |name: &str| (name.to_string(), Type::String);
-                (
-                    vec![
-                        text("method"),
-                        text("url"),
-                        text("headers"),
-                        ("body".to_string(), Type::Bytes),
-                        ("milliseconds".to_string(), Type::Int),
-                        text("path"),
-                    ],
-                    fallible(Type::Bytes),
-                )
-            }
-            "piece_lines" => (
-                vec![("source".to_string(), Type::Generator(Box::new(Type::Bytes)))],
-                Type::Generator(Box::new(Type::Bytes)),
-            ),
-            "http_close" => (vec![("client".to_string(), Type::Int)], Type::Unit),
-            "client_read" | "client_write" => {
-                let text = |name: &str| (name.to_string(), Type::String);
-                (
-                    vec![
-                        ("client".to_string(), Type::Int),
-                        text("method"),
-                        text("url"),
-                        text("headers"),
-                        ("body".to_string(), Type::Bytes),
-                        ("milliseconds".to_string(), Type::Int),
-                    ],
-                    fallible(Type::Bytes),
-                )
-            }
-            // Bytes over the network; text from a page.
-            "http_read" | "http_write" | "browser_fetch" => {
-                let text = |name: &str| (name.to_string(), Type::String);
-                let body = if short == "browser_fetch" {
-                    Type::String
-                } else {
-                    Type::Bytes
-                };
-                (
-                    vec![
-                        text("method"),
-                        text("url"),
-                        text("headers"),
-                        ("body".to_string(), body.clone()),
-                        ("milliseconds".to_string(), Type::Int),
-                    ],
-                    fallible(body),
-                )
-            }
-            "now" => {
-                let instant = match self.declarations.get("time.Instant") {
-                    Some(Declaration::Class(id)) => Type::Class(*id),
-                    _ => Type::Error,
-                };
-                (Vec::new(), instant)
-            }
-            "list_folder" => (vec![path()], fallible(Type::List(Box::new(Type::String)))),
-            "print" | "eprint" => (vec![("value".to_string(), Type::printable())], Type::Unit),
-            "read_line" => (Vec::new(), Type::optional(Type::String)),
-            "read_file" => (vec![path()], fallible(Type::String)),
-            "read_bytes" => (vec![path()], fallible(Type::Bytes)),
-            "write_file" => (vec![path(), contents()], fallible(Type::Unit)),
-            "panic" => (vec![("message".to_string(), Type::String)], Type::Never),
-            "exit" => (vec![("code".to_string(), Type::Int)], Type::Never),
-            "expect" => (vec![("condition".to_string(), Type::Bool)], Type::Unit),
-            _ => return None,
-        };
-        Some((parameters, return_type))
+                },
+            },
+        )
+    }
+
+    /// The parameters and result of a built-in function, for those with a
+    /// single signature: none for `to_json`, whose parameter can be of many
+    /// types.
+    fn built_in_signature(
+        &mut self,
+        built_in: &'static BuiltIn,
+    ) -> Option<(Vec<(String, Type)>, Type)> {
+        if built_in.takes_any() {
+            return None;
+        }
+        let shape = self.built_in_shape(built_in);
+        match shape.gives {
+            Gives::This(ty) => Some((shape.parameters, ty)),
+            _ => None,
+        }
     }
 
     /// `with` on classes and the generic list methods `map`, `filter` and `fold`.

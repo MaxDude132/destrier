@@ -30,6 +30,7 @@
 //! checks what each package file imports from them. A `foreign` block, which
 //! calls C code that can do anything, needs `allow = ["foreign"]`.
 
+use crate::built_ins;
 use crate::diagnostic::Diagnostic;
 use crate::source::{SourceFile, SourceMap, Span};
 use crate::stable::HashMap;
@@ -69,18 +70,25 @@ pub enum Effect {
     Database,
     Mail,
     Environment,
+    /// Other programs of the machine, which can do anything.
+    Programs,
+    /// What the person's device has: where it is, its camera and microphone,
+    /// its notifications and clipboard.
+    Device,
     /// `foreign` blocks: C code, which can do anything.
     Foreign,
 }
 
 impl Effect {
-    pub const ALL: [Effect; 7] = [
+    pub const ALL: [Effect; 9] = [
         Effect::Console,
         Effect::Files,
         Effect::Network,
         Effect::Database,
         Effect::Mail,
         Effect::Environment,
+        Effect::Programs,
+        Effect::Device,
         Effect::Foreign,
     ];
 
@@ -93,6 +101,8 @@ impl Effect {
             Effect::Database => "database",
             Effect::Mail => "mail",
             Effect::Environment => "environment",
+            Effect::Programs => "programs",
+            Effect::Device => "device",
             Effect::Foreign => "foreign",
         }
     }
@@ -109,6 +119,8 @@ impl Effect {
             Effect::Database => "databases",
             Effect::Mail => "mail",
             Effect::Environment => "the environment (variables and arguments)",
+            Effect::Programs => "other programs, which can do anything",
+            Effect::Device => "the person's device (place, camera, microphone, notifications)",
             Effect::Foreign => "C code (`foreign` blocks), which can do anything",
         }
     }
@@ -118,35 +130,97 @@ impl Effect {
 /// the network. Most library declarations give none: they compute, or act
 /// on a value (a connection, a mailer) that only exists once something with
 /// an effect made it.
+///
+/// The functions the compiler provides say it in their row (`built_ins`);
+/// those written in Destrier are here. A name added to the library must be
+/// looked at: the test `every_library_name_has_its_effects` keeps what each
+/// needs, and what it reaches without needing it, in
+/// tests/packages/library_effects.txt.
 pub fn library_effects(module: &str, name: &str) -> &'static [Effect] {
+    if let Some(built_in) = built_ins::of_module(module).find(|built_in| built_in.name == name) {
+        return built_in.needs;
+    }
     match (module, name) {
+        ("files", "FileInfo") => &[],
         ("files", _) => &[Effect::Files],
         ("i18n", "read_translations") => &[Effect::Files],
         ("http", "get" | "post" | "put" | "delete" | "send" | "Client") => &[Effect::Network],
-        ("http", "post_form" | "stream" | "download" | "WebSocket") => &[Effect::Network],
+        ("http", "post_form" | "stream" | "WebSocket") => &[Effect::Network],
+        ("http", "download") => &[Effect::Files, Effect::Network],
+        ("network", "NetworkError") => &[],
         ("network", _) | ("push", "Pusher") => &[Effect::Network],
+        ("updates", "install" | "restart") => &[Effect::Files, Effect::Network, Effect::Programs],
         ("updates", _) => &[Effect::Files, Effect::Network],
         ("mail", "Mailer" | "MailSession") => &[Effect::Mail],
-        ("server", "Server") => &[Effect::Network],
+        ("server", "Server" | "App") => &[Effect::Network],
+        // (Made by hand, each gives the file at any path.)
+        ("server", "Upload" | "Image") => &[Effect::Files],
         ("admin", "Admin") => &[Effect::Network, Effect::Database],
-        ("sql", "connect" | "sqlite" | "postgres") => &[Effect::Database],
+        ("sql", "connect" | "sqlite" | "postgres") | ("redis", "redis") => &[Effect::Database],
         ("storage", "Folder") => &[Effect::Files],
         ("storage", "Bucket") => &[Effect::Network],
+        // (Each reads the app's id and secret when they are not given.)
+        ("oauth", "google" | "github" | "oidc") => &[Effect::Environment, Effect::Network],
+        ("oauth", "oauth" | "Provider") => &[Effect::Network],
         ("system", "read_input" | "write_output") => &[Effect::Console],
+        ("system", "run" | "run_all" | "start" | "Command" | "Process") => &[Effect::Programs],
+        ("system", "Output" | "RunError" | "Writable") => &[],
         ("system", _) => &[Effect::Environment],
         ("log", _) => &[Effect::Console],
-        ("browser", "fetch" | "upload") => &[Effect::Network],
-        ("browser", "save" | "load" | "remove") => &[Effect::Files],
+        ("sound", "record") => &[Effect::Device],
+        ("browser" | "graphics", name) => page_effects(name),
+        _ => &[],
+    }
+}
+
+/// The effects of what a page or an app asks for: the functions giving a
+/// command, and the command itself written out (`Command.Fetch`), where one
+/// not named here needs the most there is.
+fn page_effects(name: &str) -> &'static [Effect] {
+    if let Some(command) = name.strip_prefix("Command.") {
+        return match command {
+            "Fetch" | "Upload" | "Download" | "Open" | "OpenSocket" | "SendSocket"
+            | "CloseSocket" | "Media" => &[Effect::Network],
+            "Save" | "Load" | "Remove" | "Persist" | "OpenFiles" | "SaveFile" | "SaveSecret"
+            | "LoadSecret" | "RemoveSecret" => &[Effect::Files],
+            "Locate" | "PickPhoto" | "Record" | "StopRecording" | "Notify" | "Unnotify"
+            | "Notifications" | "AskPush" | "Share" | "Copy" | "CopyText" | "Paste" => {
+                &[Effect::Device]
+            }
+            "Quit" | "Title" | "Send" | "Sound" | "Apart" | "Clock" | "After" | "TextArea"
+            | "Access" | "Icon" | "Fullscreen" | "LockPointer" | "Prefer" | "Frames" | "Feel"
+            | "ShareFiles" | "MenuBar" | "Glide" | "Focus" | "Go" | "Replace" | "Back" | "Meta"
+            | "Status" | "Language" | "Font" | "Rumble" | "ScrollTo" => &[],
+            _ => &[Effect::Foreign],
+        };
+    }
+    match name {
+        "fetch" | "upload" | "download" | "open_socket" | "send_socket" | "close_socket"
+        | "open_url" | "play_media" => &[Effect::Network],
+        // (A script of the package's own, or of another site, in the page.)
+        "script" | "inline_script" => &[Effect::Network],
+        "save" | "load" | "remove" | "persist" | "persisted" | "open_files" | "save_file"
+        | "save_secret" | "load_secret" | "remove_secret" => &[Effect::Files],
+        "position"
+        | "take_photo"
+        | "pick_photo"
+        | "record"
+        | "stop_recording"
+        | "notify_at"
+        | "cancel_notification"
+        | "ask_notifications"
+        | "ask_push"
+        | "share"
+        | "copy"
+        | "copy_text"
+        | "paste" => &[Effect::Device],
         _ => &[],
     }
 }
 
 /// The effects of a built-in function used without an import.
 pub fn built_in_effects(name: &str) -> &'static [Effect] {
-    match name {
-        "print" | "eprint" | "read_line" => &[Effect::Console],
-        _ => &[],
-    }
+    built_ins::find(name).map_or(&[], |built_in| built_in.needs)
 }
 
 /// A version, `1.2.0`; tags are written `v1.2.0` or `1.2.0`.

@@ -18,20 +18,42 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Once;
 
-/// The runtime's source, compiled and linked into every program.
-const RUNTIME: &str = concat!(
-    include_str!("../runtime/runtime.c"),
-    "\n",
+/// Files of the runtime one after the other, each under its own name in what
+/// the C compiler says.
+macro_rules! runtime_files {
+    ($($file:literal),* $(,)?) => {
+        concat!($("#line 1 \"", $file, "\"\n", include_str!(concat!("../runtime/", $file)), "\n"),*)
+    };
+}
+
+/// The runtime's source, compiled and linked into every program: one source,
+/// in an order where each file finds what it uses above it.
+const RUNTIME: &str = runtime_files!(
+    "runtime.c",
+    "strings.c",
+    "integers.c",
+    "stores.c",
+    "files.c",
+    "values.c",
+    "library.c",
+    "fields.c",
+    "json.c",
+    "http.c",
+    "collections.c",
+    "generators.c",
+    "pool.c",
+    "pages.c",
+    "programs.c",
+    "probes.c",
+    "apps.c",
     // Regular expressions (spec item 147), in every program and page.
-    include_str!("../runtime/regex.c"),
-    "\n",
+    "regex.c",
     // The fewest digits of a Float, for `to_string` and every Float written
     // as text (adapted from Ryu, Boost Software License).
-    include_str!("../runtime/ryu.c"),
-    "\n",
+    "ryu.c",
     // Sine, exponential and the others, the same digits on every system
     // and in pages (adapted from musl, MIT).
-    include_str!("../runtime/math.c")
+    "math.c",
 );
 
 /// The runtime's stand-ins for threads and signals in a browser.
@@ -215,7 +237,12 @@ pub enum BuildError {
 fn program_error(error: codegen::CodegenError) -> BuildError {
     // Code the compiler wrote stands for the program's own.
     let span = crate::items::source_of(error.span);
-    let mut diagnostic = Diagnostic::error(error.message, span).with_label("not supported yet");
+    let label = if error.message.starts_with(crate::diagnostic::INTERNAL) {
+        "at this code"
+    } else {
+        "not supported yet"
+    };
+    let mut diagnostic = Diagnostic::error(error.message, span).with_label(label);
     if let Some(help) = error.help {
         diagnostic = diagnostic.with_help(help);
     }
@@ -971,7 +998,6 @@ impl Uses {
                 "destrier_server_run",
                 "destrier_server_publish",
                 "destrier_server_stream",
-                "destrier_server_fields",
                 "destrier_server_reply",
                 "destrier_server_state",
             ]
@@ -1340,6 +1366,39 @@ pub fn windows_resource_compiler() -> String {
     }
 }
 
+/// Calls of functions never declared, and values of another type: mistakes
+/// that some C compilers let through and others refuse.
+const DECLARED_FLAGS: [&str; 3] = [
+    "-Werror=implicit-function-declaration",
+    "-Werror=int-conversion",
+    "-Werror=incompatible-pointer-types",
+];
+
+/// What stops a program rather than let it write past a buffer: a mark on
+/// the stack of functions with arrays, and the C library's checked copies.
+/// As the libraries `dst` carries are compiled (build.rs).
+const HARDENING_FLAGS: [&str; 3] = [
+    "-fstack-protector-strong",
+    "-U_FORTIFY_SOURCE",
+    "-D_FORTIFY_SOURCE=2",
+];
+
+/// The flags of `DESTRIER_RUNTIME_FLAGS`: scripts/check-runtime.sh asks for
+/// every warning with them.
+fn asked_flags() -> Vec<std::ffi::OsString> {
+    let flags = std::env::var("DESTRIER_RUNTIME_FLAGS").unwrap_or_default();
+    flags.split_whitespace().map(|flag| flag.into()).collect()
+}
+
+/// The sanitizer the runtime is checked with, `DESTRIER_SANITIZE=address`:
+/// for the tests of the runtime itself (scripts/sanitize.sh). Memory then
+/// comes from the system's allocator, which the sanitizer watches.
+fn sanitizer() -> Option<String> {
+    std::env::var("DESTRIER_SANITIZE")
+        .ok()
+        .filter(|sanitizer| !sanitizer.is_empty())
+}
+
 /// The runtime a program is linked with: its source, the parts that source
 /// includes, and the C compiler's flags. It depends on what the program
 /// uses, and on whether a server serves files built in (`frontend`).
@@ -1371,6 +1430,10 @@ impl RuntimeSource {
             "-falign-functions=64".into(),
             "-ffp-contract=off".into(),
         ];
+        flags.extend(DECLARED_FLAGS.iter().map(|flag| flag.into()));
+        if !for_windows() {
+            flags.extend(HARDENING_FLAGS.iter().map(|flag| flag.into()));
+        }
         let mut source = RUNTIME.to_string();
         let mut parts = Vec::new();
         // On Windows: MinGW-w64's C library under win32.h, and its own
@@ -1403,7 +1466,9 @@ impl RuntimeSource {
                 flags.push("-DDESTRIER_IOS_APP".into());
             }
         } else {
-            flags.push("-DDESTRIER_MIMALLOC".into());
+            if sanitizer().is_none() {
+                flags.push("-DDESTRIER_MIMALLOC".into());
+            }
             // What a rendered page asks its own server.
             flags.push("-DDESTRIER_HTTP_OWN".into());
             parts.push(("http_native.c", HTTP_NATIVE_RUNTIME));
@@ -1514,6 +1579,11 @@ impl RuntimeSource {
         if keep_frame_pointers() {
             flags.extend(C_FRAME_POINTER_FLAGS.iter().map(|flag| flag.into()));
         }
+        if let Some(sanitizer) = sanitizer() {
+            flags.extend([format!("-fsanitize={sanitizer}").into(), "-g".into()]);
+        }
+        // Last, so that they win.
+        flags.extend(asked_flags());
         RuntimeSource {
             compiler: c_compiler(),
             flags,
@@ -1661,7 +1731,7 @@ pub fn link_program(
     }
     let allocator_bytes = match android {
         Some(abi) => android_allocator(abi),
-        None if windows || ios.is_some() => &[],
+        None if windows || ios.is_some() || sanitizer().is_some() => &[],
         None => ALLOCATOR_LIBRARY,
     };
     if !allocator_bytes.is_empty() {
@@ -1722,6 +1792,9 @@ pub fn link_program(
         .args(&extra)
         .arg("-lm")
         .arg("-pthread");
+    if let Some(sanitizer) = sanitizer() {
+        link.arg(format!("-fsanitize={sanitizer}"));
+    }
     if windows {
         // MinGW's own libraries inside the program, so that it runs alone;
         // a bundled app opens no console (DESTRIER_WINDOWS_GUI).
@@ -1896,6 +1969,7 @@ fn compiled_runtime(
         .filter(|version| version.status.success());
     let in_parts = in_parts
         && std::env::var_os("DESTRIER_RUNTIME_WHOLE").is_none()
+        && sanitizer().is_none()
         && version
             .as_ref()
             .is_some_and(|version| is_gcc(&version.stdout));
@@ -2877,6 +2951,8 @@ fn web_runtime(compiler: &str, folder: &Path, parts: WebParts) -> Result<PathBuf
     if sound_player {
         flags.push("-DDESTRIER_SOUND_PLAYER".into());
     }
+    flags.extend(DECLARED_FLAGS.iter().map(|flag| flag.into()));
+    flags.extend(asked_flags());
     compiled_runtime(compiler, &flags, &source, folder, false)
 }
 

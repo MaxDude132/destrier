@@ -94,6 +94,16 @@ class Server {
     // are answered with `cache-control: private, no-store`. With `false`,
     // only the language goes along, and everyone gets the signed-out page.
     personal_pages: Bool = false
+    // How long a frontend's page rendered for one request answers the next
+    // ones for the same address and language: none, so each is rendered anew,
+    // unless given (`Duration.of_seconds(10)`), which spares a server many
+    // people ask the same pages of. Personal pages are never kept.
+    page_cache: Duration = Duration.of_seconds(0)
+    // How many connections one client (an address, or an IPv6 network) may
+    // have open at a time; more are closed at once. Addresses that are not
+    // public, such as a proxy's beside the server, have no limit, and neither
+    // has any behind `trusted_proxies`. 0 for no limit.
+    client_connections: Int = 1000
 }
 
 // A group of routes declared in a file of its own:
@@ -549,7 +559,7 @@ class App {
         folder = media_folder(self.settings.media)
         media = if folder.is_empty() { no_media } else { Map("/media" -> folder) }
         mounts = media.with_all(self.settings.files).entries().map(mount).join("")
-        socket_paths = self.sockets.map(socket_path).join("")
+        socket_paths = pack_fields(self.sockets.map(socket_path))
         // A schedule that cannot say when it runs stops the server at once.
         fun schedule_problem(scheduled: Scheduled) -> String? {
             match scheduled.next(now()) {
@@ -564,17 +574,26 @@ class App {
         if !self.jobs.is_empty() || !self.schedules.is_empty() {
             server_state(
                 "job_start",
-                field("{if self.jobs.is_empty() { 0 } else { self.settings.job_workers }}") +
-                    field(if self.schedules.is_empty() { "" } else { "1" }),
+                pack_fields(
+                    [
+                        "{if self.jobs.is_empty() { 0 } else { self.settings.job_workers }}",
+                        if self.schedules.is_empty() { "" } else { "1" },
+                    ],
+                ),
             )
         }
         if !self.layers().is_empty() {
             // Files are then answered through the middleware too.
             server_state("layered", "")
         }
-        server_state("proxies", field("{self.settings.trusted_proxies}"))
+        server_state("proxies", pack_fields(["{self.settings.trusted_proxies}"]))
         if self.settings.personal_pages {
             server_state("personal", "")
+        }
+        server_state("connections", pack_fields(["{self.settings.client_connections}"]))
+        kept = self.settings.page_cache.nanoseconds / 1000000
+        if kept > 0 {
+            server_state("page_cache", pack_fields(["{kept}"]))
         }
         use_for_requests(self.settings.logger)
         problem = server_run(
@@ -612,13 +631,17 @@ class App {
         called = request.attributes.get("scheme") ?? "http"
         // Who the trusted proxies say it is, as over the network.
         behind = if self.settings.trusted_proxies > 0 {
-            told = fields(
+            told = unpack_fields(
                 server_state(
                     "behind",
-                    field("{self.settings.trusted_proxies}") +
-                        field(headers.get("x-forwarded-for") ?? "") +
-                        field(headers.get("x-forwarded-proto") ?? "") +
-                        field(called),
+                    pack_fields(
+                        [
+                            "{self.settings.trusted_proxies}",
+                            headers.get("x-forwarded-for") ?? "",
+                            headers.get("x-forwarded-proto") ?? "",
+                            called,
+                        ],
+                    ),
                 ),
             )
             Pair(told.first() ?? "", told.last() ?? called)
@@ -633,7 +656,7 @@ class App {
         media_type = headers.get("content-type") ?? ""
         multipart = media_type.lowercase().starts_with("multipart/form-data")
         parts = if multipart {
-            server_state("multipart", field(media_type) + field_bytes(request.body))
+            server_state("multipart", pack_fields([media_type, bytes_text(request.body)]))
         } else {
             ""
         }
@@ -816,13 +839,13 @@ class App {
     // What the runtime calls with each websocket event, job or schedule
     // step ("schedule"), written as length-prefixed fields.
     fun answer_raw(text: String) -> String {
-        given = fields(text)
+        given = unpack_fields(text)
         kind = given.get(0) ?? ""
         if kind == "socket" {
             return self.socket_raw(given)
         }
         if kind == "job" {
-            return field("{self.step_job()}")
+            return pack_fields(["{self.step_job()}"])
         }
         self.step_schedules(given.get(1) ?? "")
     }
@@ -851,7 +874,7 @@ class App {
             return taken.wait
         }
         // While serving, another runner may start for the jobs after it.
-        server_state("job_running", field("job {taken.name}"))
+        server_state("job_running", pack_fields(["job {taken.name}"]))
         fun named(job: Job) -> Bool {
             job.name == taken.name
         }
@@ -888,7 +911,7 @@ class App {
     // wait, then the new state.
     fun step_schedules(state: String) -> String {
         at = due_now()
-        known = fields(state)
+        known = unpack_fields(state)
         fun next_after(scheduled: Scheduled, time: Int) -> Int {
             match scheduled.next(Instant(nanoseconds = time * 1000000)) {
                 Failure(error) => {
@@ -906,7 +929,7 @@ class App {
             }
             next = next_after(scheduled, at)
             if self.store.claim(scheduled.name, due, next) {
-                server_state("schedule_running", field("schedule {scheduled.name}"))
+                server_state("schedule_running", pack_fields(["schedule {scheduled.name}"]))
                 failure = scheduled.run()
                 if !failure.is_empty() {
                     job_log(
@@ -924,23 +947,17 @@ class App {
         }
         soonest = nexts.fold(at + 60000, sooner)
         fun number(next: Int) -> String {
-            field("{next}")
+            "{next}"
         }
-        field("{(soonest - at).maximum(1)}") + nexts.map(number).join("")
+        pack_fields(["{(soonest - at).maximum(1)}"] + nexts.map(number))
     }
 
     fun socket_raw(given: List<String>) -> String {
         index = (given.get(2) ?? "0").to_int() ?? 0
         match self.sockets.get(index) {
-            none => field("") +
-                field("1") +
-                field("") +
-                field("") +
-                field("") +
-                field("") +
-                field("")
+            none => pack_fields(["", "1", "", "", "", "", ""])
             socket => {
-                opening = context_of(fields(given.get(7) ?? ""))
+                opening = context_of(unpack_fields(given.get(7) ?? ""))
                 values = path_values(socket.path.split("/"), opening.path.split("/")) ?? Map()
                 event = SocketEvent(
                     given.get(3) ?? "",
@@ -1239,7 +1256,7 @@ fun milliseconds(instant: Instant) -> Int {
 // Jobs kept in the server's memory: lost when it stops.
 fun memory_jobs() -> JobStore {
     fun take(at: Int) -> Taken {
-        given = fields(server_state("job_take", field("{at}")))
+        given = unpack_fields(server_state("job_take", pack_fields(["{at}"])))
         Taken(
             given.get(1) ?? "",
             given.get(2) ?? "",
@@ -1252,20 +1269,17 @@ fun memory_jobs() -> JobStore {
         if !failure.is_empty() && again >= 0 {
             server_state(
                 "job_push",
-                field(taken.name) +
-                    field(taken.arguments) +
-                    field("{again}") +
-                    field("{taken.attempts + 1}"),
+                pack_fields([taken.name, taken.arguments, "{again}", "{taken.attempts + 1}"]),
             )
         } else if !failure.is_empty() {
-            server_state("job_failed", field(taken.name) + field(taken.arguments) + field(failure))
+            server_state("job_failed", pack_fields([taken.name, taken.arguments, failure]))
         }
     }
     fun claim(name: String, due: Int, next: Int) -> Bool {
         true
     }
     fun failed() -> List<FailedJob> {
-        given = fields(server_state("job_failures", ""))
+        given = unpack_fields(server_state("job_failures", ""))
         fun job(index: Int) -> FailedJob {
             FailedJob(
                 given.get(index * 3) ?? "",
@@ -1281,7 +1295,7 @@ fun memory_jobs() -> JobStore {
 // What `job.later(...)` does with the server's memory: the job waits there
 // until it is due, from when the atomic block it is in (a handler) ends well.
 fun queue_in_memory(name: String, arguments: String, due: Int) {
-    server_state("job_push", field(name) + field(arguments) + field("{due}") + field("0"))
+    server_state("job_push", pack_fields([name, arguments, "{due}", "0"]))
 }
 
 // Wakes this process's job runners, once the atomic block it is in ends
@@ -1293,7 +1307,7 @@ fun wake_jobs() {
 // `failed` names what failed for good, and `why`: they are reported too
 // (`SENTRY_DSN`).
 fun job_log(text: String, failed: String = "", why: String = "") {
-    server_state("job_log", field(text) + field(failed) + field(why))
+    server_state("job_log", pack_fields([text, failed, why]))
 }
 
 // The time a job queued now with a delay is due.
@@ -1435,7 +1449,7 @@ fun stream(
     head = if context.connection == 0 {
         ""
     } else {
-        server_stream(context.connection, field("{status}") + field(media_type))
+        server_stream(context.connection, pack_fields(["{status}", media_type]))
         ""
     }
     body = chunks.fold(head, send)
@@ -1692,7 +1706,7 @@ fun sessions(
                 store.save(id, signed, now().unix_seconds() + seconds)
                 id
             } else {
-                seal(signed, secret, expires_in = max_age)
+                seal(signed, secret, expires_in = max_age, purpose = "session")
             }
             wants_token = response.headers.get("x-destrier-sign-in-token") ?? "" == "1"
             headers = response
@@ -1739,24 +1753,25 @@ private fun end_sessions(store: SessionStore?, value: String) {
 // between processes.
 fun memory_store() -> SessionStore {
     fun load(id: String) -> String? {
-        fields(server_state("store_get", field(id))).get(0)
+        unpack_fields(server_state("store_get", pack_fields([id]))).get(0)
     }
     fun save(id: String, value: String, expires: Int) {
-        server_state("store_put", field(id) + field(value) + field("{expires}"))
+        server_state("store_put", pack_fields([id, value, "{expires}"]))
     }
     fun forget(id: String) {
-        server_state("store_delete", field(id))
+        server_state("store_delete", pack_fields([id]))
     }
     fun forget_all(value: String) {
-        server_state("store_delete_all", field(value))
+        server_state("store_delete_all", pack_fields([value]))
     }
     SessionStore(load, save, forget, forget_all)
 }
 
 // Cross-origin requests (CORS): lets pages of the `origins` sites call the
 // API from a browser ("*" for any site). Answers browsers' preflight
-// `OPTIONS` requests itself. `credentials = true` lets them send cookies,
-// and then each origin is named back rather than "*".
+// `OPTIONS` requests itself. `credentials = true` lets them send cookies:
+// the origins are then named, since with "*" any site could act for the
+// people signed in (a panic when the server starts).
 fun cors(
     origins: List<String> = ["*"],
     methods: List<String> = ["GET", "POST", "PUT", "PATCH", "DELETE"],
@@ -1765,12 +1780,17 @@ fun cors(
     expose: List<String> = [],
     max_age: Duration = Duration.of_minutes(10),
 ) -> (Request, (Request) -> Response) -> Response {
+    if credentials && origins.contains("*") {
+        panic(
+            "server: cors with `credentials = true` needs the origins by name: with \"*\" any site could act for the people signed in",
+        )
+    }
     fun layer(request: Request, next: (Request) -> Response) -> Response {
         origin = request.headers.get("origin") ?? return next(request)
         if !origins.contains("*") && !origins.contains(origin) {
             return next(request)
         }
-        allowed = if credentials || !origins.contains("*") { origin } else { "*" }
+        allowed = if !origins.contains("*") { origin } else { "*" }
         fun allow(response: Response) -> Response {
             base = response.headers.with("access-control-allow-origin", allowed)
             varied = response.headers.get("vary")
@@ -1869,10 +1889,10 @@ class LimitReached {
 }
 
 // Who a request is from: who is signed in (as `sessions(...)` tells), else
-// the client's address. `Limit`'s key.
+// the client's network (see `client_network`). `Limit`'s key.
 fun who_asks(request: Request) -> String {
     signed = request.attributes.get("signed_in")
-    signed? { "user {signed}" } else { "client {request.client}" }
+    signed? { "user {signed}" } else { "client {client_network(request)}" }
 }
 
 // What a limit has for someone.
@@ -1904,11 +1924,8 @@ private fun allowance(limit: Limit, request: Request, amount: Int) -> Allowance 
         allowed = taken <= limit.requests
         return Allowance(allowed, (limit.requests - taken).maximum(0), again, again)
     }
-    state = fields(
-        server_state(
-            "rate",
-            field(key) + field("{limit.requests}") + field("{window}") + field("{amount}"),
-        ),
+    state = unpack_fields(
+        server_state("rate", pack_fields([key, "{limit.requests}", "{window}", "{amount}"])),
     )
     fun number(index: Int) -> Int {
         (state.get(index) ?? "0").to_int() ?? 0
@@ -1940,7 +1957,7 @@ fun limited(context: Context, limit: Limit, route: String) -> () ! Failed {
 fun rate_limit(
     requests: Int,
     per: Duration,
-    key: (Request) -> String = client_address,
+    key: (Request) -> String = client_network,
     refused: ((Request) -> Response)? = none,
     count: ((String, Int, Duration) -> Int)? = none,
 ) -> (Request, (Request) -> Response) -> Response {
@@ -1970,9 +1987,17 @@ fun rate_limit(
     layer
 }
 
-// The address of the client that sent a request: `rate_limit`'s key.
+// The address of the client that sent a request.
 fun client_address(request: Request) -> String {
     request.client
+}
+
+// The network of the client that sent a request, `rate_limit`'s key: an IPv4
+// address itself, and the first half of an IPv6 one (`2001:db8:1:2::/64`),
+// since each client has the whole other half to itself and could ask from
+// another address each time.
+fun client_network(request: Request) -> String {
+    server_state("network", pack_fields([request.client]))
 }
 
 // Headers that make browsers safer with the app's pages: no guessing of
@@ -2010,7 +2035,7 @@ fun security_headers(
         policy = if url == "/docs" || for_apis {
             ""
         } else if is_page(response) {
-            with_scripts(content_security_policy, server_state("scripts", field(url)))
+            with_scripts(content_security_policy, server_state("scripts", pack_fields([url])))
         } else {
             content_security_policy
         }
@@ -2190,7 +2215,7 @@ fun form_json(context: Context, kinds: String) -> String {
     // Texts and files, by name.
     texts = form_texts(request)
     no_files: Map<String, List<String>> = Map()
-    files = multipart? { part_texts(fields(multipart), "file") } else { no_files }
+    files = multipart? { part_texts(form_parts(multipart), "file") } else { no_files }
     fun entry(kind_of: String) -> String {
         colon = kind_of.index_of(":") ?? return ""
         name = kind_of.slice(0, colon)
@@ -2236,13 +2261,25 @@ fun form_json(context: Context, kinds: String) -> String {
     "\{{kinds.split(",").map(entry).filter(not_empty).join(",")}}"
 }
 
+// A multipart form's parts, each as three fields: its name, its kind and what
+// it holds. Over the network the request's attribute names the runtime's call
+// (`@` and its number), which reads the parts and writes the files the first
+// time a handler asks for them: a request no handler takes writes none.
+private fun form_parts(form: String) -> List<String> {
+    if form.starts_with("@") {
+        unpack_fields(server_state("parts", pack_fields([form.slice(1, form.length())])))
+    } else {
+        unpack_fields(form)
+    }
+}
+
 // A form's texts, by the name of their input.
 private fun form_texts(request: Request) -> Map<String, List<String>> {
     multipart = request.attributes.get("form")
     multipart? {
-        part_texts(fields(multipart), "text")
+        part_texts(form_parts(multipart), "text")
     } else {
-        pairs_of(fields(server_state("form", field_bytes(request.body))))
+        pairs_of(unpack_fields(server_state("form", pack_fields([bytes_text(request.body)]))))
     }
 }
 
@@ -2299,7 +2336,7 @@ private fun upload_json(
     bucket: Bucket?,
     image: Bool,
 ) -> String {
-    parts = fields(text)
+    parts = unpack_fields(text)
     size = (parts.get(2) ?? "0").to_int() ?? 0
     file_name = parts.get(0) ?? ""
     path = parts.get(3) ?? ""
@@ -2319,7 +2356,7 @@ private fun upload_json(
 // image or has more than `image_pixels` pixels.
 fun form_problems(context: Context, kinds: String) -> List<Problem> {
     multipart = context.request.attributes.get("form") ?? return []
-    files = part_texts(fields(multipart), "file")
+    files = part_texts(form_parts(multipart), "file")
     fun of_field(kind_of: String) -> List<Problem> {
         colon = kind_of.index_of(":") ?? return []
         name = kind_of.slice(0, colon)
@@ -2329,7 +2366,7 @@ fun form_problems(context: Context, kinds: String) -> List<Problem> {
         }
         image = kind == "image" || kind == "images"
         fun add(found_problems: List<Problem>, text: String) -> List<Problem> {
-            parts = fields(text)
+            parts = unpack_fields(text)
             size = (parts.get(2) ?? "0").to_int() ?? 0
             found = parts.get(4) ?? ""
             width = (parts.get(6) ?? "0").to_int() ?? 0
@@ -2559,7 +2596,9 @@ private fun from_bucket(bucket: Bucket, path: String, request: Request, kept: St
 // sends in its place while the response keeps the status and the
 // `x-destrier-file` header.
 private fun file_at(call: Int, pages: Bool) -> Response? {
-    given = fields(server_state("file", field("{call}") + field(if pages { "1" } else { "" })))
+    given = unpack_fields(
+        server_state("file", pack_fields(["{call}", if pages { "1" } else { "" }])),
+    )
     status = (given.get(0) ?? return none).to_int() ?? return none
     headers = header_map(given.slice(2, given.length())).with("x-destrier-file", "1")
     Response.of(status, given.get(1) ?? "", headers, "")
@@ -2641,9 +2680,9 @@ private fun basic_of(request: Request) -> Basic? {
     if !header.lowercase().starts_with("basic ") {
         return none
     }
-    decoded = fields(server_state("unbase64", field(header.slice(6, header.length()).trim()))).get(
-        0,
-    ) ??
+    decoded = unpack_fields(
+        server_state("unbase64", pack_fields([header.slice(6, header.length()).trim()])),
+    ).get(0) ??
         return none
     colon = decoded.index_of(":") ?? return none
     Basic(decoded.slice(0, colon), decoded.slice(colon + 1, decoded.length()))
@@ -2690,7 +2729,7 @@ private fun session_value(token: String, secret: String, store: SessionStore?) -
     store? {
         store.load(token)
     } else {
-        match unseal(token, secret) {
+        match unseal(token, secret, purpose = "session") {
             Failure(_) => none
             found => found
         }
@@ -2721,7 +2760,7 @@ private fun is_cross_site(request: Request) -> Bool {
 // For middleware, which sees the request but not its context: the values
 // of the query, by name (`query_values(request).get("next")`).
 fun query_values(request: Request) -> Map<String, List<String>> {
-    pairs_of(fields(request.attributes.get("query") ?? ""))
+    pairs_of(unpack_fields(request.attributes.get("query") ?? ""))
 }
 
 // For middleware: the request's cookies, by name.
@@ -2733,7 +2772,7 @@ private fun query_fields(query: Map<String, List<String>>) -> String {
     fun entry(pair: Pair<String, List<String>>) -> String {
         name = pair.first
         fun one(value: String) -> String {
-            field(name) + field(value)
+            pack_fields([name, value])
         }
         pair.second.map(one).join("")
     }
@@ -2899,31 +2938,15 @@ private fun header_map(items: List<String>) -> Map<String, String> {
 
 // ----- The runtime's encoding -----------------------------------------------
 
-// A field: its length in characters, `:`, then the text.
-private fun field(text: String) -> String {
-    "{text.to_bytes().length()}:{text}"
-}
-
-// A field holding any bytes: a body.
-private fun field_bytes(bytes: Bytes) -> String {
-    "{bytes.length()}:" + bytes_text(bytes)
-}
-
-// The fields of a text made of fields (read by the runtime, in one pass).
-private fun fields(text: String) -> List<String> {
-    server_fields(text)
-}
-
 // A request as the runtime writes it: "request", the connection, the
 // method, the path, the query's names and values, the headers, the body,
-// the client's address, the scheme, and whether the body is a parsed form
-// (then the form's parts).
+// the client's address and the scheme.
 private fun context_of(given: List<String>) -> Context {
     connection = (given.get(1) ?? "0").to_int() ?? 0
     method = given.get(2) ?? "GET"
     path = given.get(3) ?? "/"
-    query = pairs_of(fields(given.get(4) ?? ""))
-    headers = header_map(fields(given.get(5) ?? ""))
+    query = pairs_of(unpack_fields(given.get(4) ?? ""))
+    headers = header_map(unpack_fields(given.get(5) ?? ""))
     body = (given.get(6) ?? "").to_bytes()
     client = given.get(7) ?? ""
     scheme = given.get(8) ?? "http"
@@ -2935,11 +2958,7 @@ private fun context_of(given: List<String>) -> Context {
         body,
         Duration.of_seconds(30),
         client = client,
-        attributes = if given.get(9) ?? "" == "1" {
-            attributes.with("form", given.get(10) ?? "")
-        } else {
-            attributes
-        },
+        attributes = attributes,
     )
     Context(connection, request, path, Map(), query)
 }
@@ -2952,40 +2971,41 @@ fun refusal_of(failed: Failed) -> String {
 // What a socket's handler gave, for the runtime.
 private fun encode_step(step: SocketStep) -> String {
     fun publication(pair: Pair<String, String>) -> String {
-        field(pair.first) + field(pair.second)
+        pack_fields([pair.first, pair.second])
     }
-    [
-        field(step.state),
-        field(if step.close { "1" } else { "" }),
-        field(step.send.map(field).join("")),
-        field(step.join.map(field).join("")),
-        field(step.leave.map(field).join("")),
-        field(step.publish.map(publication).join("")),
-        field(step.refusal),
-    ].join("")
+    pack_fields(
+        [
+            step.state,
+            if step.close { "1" } else { "" },
+            pack_fields(step.send),
+            pack_fields(step.join),
+            pack_fields(step.leave),
+            step.publish.map(publication).join(""),
+            step.refusal,
+        ],
+    )
 }
 
 private fun encode_response(response: Response) -> String {
     fun line(header: Pair<String, String>) -> String {
-        field(header.first) + field(header.second)
+        pack_fields([header.first, header.second])
     }
-    // The body is joined as it is, after its length: a large one is copied
-    // once.
-    [
-        field("{response.status}"),
-        field(response.reason),
-        field(response.headers.entries().map(line).join("")),
-        "{response.body.length()}:",
-        bytes_text(response.body),
-    ].join("")
+    pack_fields(
+        [
+            "{response.status}",
+            response.reason,
+            response.headers.entries().map(line).join(""),
+            bytes_text(response.body),
+        ],
+    )
 }
 
 private fun mount(entry: Pair<String, String>) -> String {
-    field(entry.first) + field(entry.second)
+    pack_fields([entry.first, entry.second])
 }
 
 private fun socket_path(socket: Socket) -> String {
-    field(socket.path)
+    socket.path
 }
 
 // A JSON answer with a `detail` message.
@@ -3026,18 +3046,20 @@ fun reason_for(status: Int) -> String {
     }
 }
 
-// The /docs page: Swagger UI, loaded by the browser from a CDN.
+// The /docs page: Swagger UI, loaded by the browser from a CDN. Its version
+// is exact and its files have their hashes (`integrity`): a browser runs
+// these and no others, whatever the CDN gives.
 private fun docs_page(title: String) -> String {
     "<!DOCTYPE html>
 <html>
 <head>
 <meta charset=\"utf-8\">
-<title>{title}</title>
-<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui.css\">
+<title>{title.replace("&", "&amp;").replace("<", "&lt;")}</title>
+<link rel=\"stylesheet\" href=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.36.0/swagger-ui.css\" integrity=\"sha384-z/AtSaOHGn5MJ5auAHXUypohywlIWLBZo1jeGmhdpVIbCnFhxAH92cwdV41oyINc\" crossorigin=\"anonymous\">
 </head>
 <body>
 <div id=\"swagger-ui\"></div>
-<script src=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5/swagger-ui-bundle.js\"></script>
+<script src=\"https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.36.0/swagger-ui-bundle.js\" integrity=\"sha384-fUpRgC19yPykTqzdrUbdAg8NTiu16NEKf9U12J+IJWCg8/1mEI8f2+PEIz60Wyd+\" crossorigin=\"anonymous\"></script>
 <script>
 window.ui = SwaggerUIBundle(\{ url: \"/openapi.json\", dom_id: \"#swagger-ui\" })
 </script>

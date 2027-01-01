@@ -380,7 +380,7 @@ private fun reason_of(given: Bytes) -> String {
 // The SHA-256 of the bytes in hex. They go whole, not as a field, since a
 // body need not be UTF-8.
 private fun sha256_hex(data: Body) -> String {
-    results = parts(security_run("sha256_hex", bytes_text(data.to_bytes())))
+    results = unpack_fields(security_run("sha256_hex", bytes_text(data.to_bytes())))
     results.get(1) ?? panic("storage: no SHA-256")
 }
 
@@ -390,20 +390,9 @@ private fun uri_encode(text: String, keep_slash: Bool) -> String {
 
 // Runs an operation of the runtime's security part.
 private fun security_op(operation: String, arguments: List<String>) -> String {
-    fun field(text: String) -> String {
-        "{text.length()}:{text}"
-    }
-    results = parts(security_run(operation, arguments.map(field).join("")))
+    results = unpack_fields(security_run(operation, pack_fields(arguments)))
     if results.get(0) ?? "" != "ok" {
         panic("storage: {results.get(1) ?? "unknown error"}")
     }
     results.get(1) ?? ""
-}
-
-// Length-prefixed fields read back.
-private fun parts(text: String) -> List<String> {
-    colon = text.index_of(":") ?? return []
-    count = text.slice(0, colon).to_int() ?? return []
-    value = text.slice(colon + 1, colon + 1 + count)
-    [value].append_all(parts(text.slice(colon + 1 + count, text.length())))
 }

@@ -1589,63 +1589,38 @@ static cgltf_size cgltf_calc_index_bound(cgltf_buffer_view* buffer_view, cgltf_s
 #define CGLTF_ASSERT_IF(cond, result) if (cond) return result;
 #endif
 
+/* Destrier: whether `count` things `stride` apart, the last taking `last` bytes, go past
+ * `size` from `offset`, whatever the numbers (CVE-2026-32845, CVE-2026-75148: their sums
+ * and products could wrap around and seem to fit). */
+static cgltf_bool cgltf_past_end(cgltf_size size, cgltf_size offset, cgltf_size stride, cgltf_size count, cgltf_size last)
+{
+	if (count == 0)
+	{
+		return offset > size;
+	}
+	if (offset > size || last > size - offset)
+	{
+		return 1;
+	}
+	return stride != 0 && count - 1 > (size - offset - last) / stride;
+}
+
 cgltf_result cgltf_validate(cgltf_data* data)
 {
-	for (cgltf_size i = 0; i < data->accessors_count; ++i)
-	{
-		cgltf_accessor* accessor = &data->accessors[i];
-
-		CGLTF_ASSERT_IF(data->accessors[i].component_type == cgltf_component_type_invalid, cgltf_result_invalid_gltf);
-		CGLTF_ASSERT_IF(data->accessors[i].type == cgltf_type_invalid, cgltf_result_invalid_gltf);
-
-		cgltf_size element_size = cgltf_calc_size(accessor->type, accessor->component_type);
-
-		if (accessor->buffer_view)
-		{
-			cgltf_size req_size = accessor->offset + accessor->stride * (accessor->count - 1) + element_size;
-
-			CGLTF_ASSERT_IF(accessor->buffer_view->size < req_size, cgltf_result_data_too_short);
-		}
-
-		if (accessor->is_sparse)
-		{
-			cgltf_accessor_sparse* sparse = &accessor->sparse;
-
-			cgltf_size indices_component_size = cgltf_component_size(sparse->indices_component_type);
-			cgltf_size indices_req_size = sparse->indices_byte_offset + indices_component_size * sparse->count;
-			cgltf_size values_req_size = sparse->values_byte_offset + element_size * sparse->count;
-
-			CGLTF_ASSERT_IF(sparse->indices_buffer_view->size < indices_req_size ||
-							sparse->values_buffer_view->size < values_req_size, cgltf_result_data_too_short);
-
-			CGLTF_ASSERT_IF(sparse->indices_component_type != cgltf_component_type_r_8u &&
-							sparse->indices_component_type != cgltf_component_type_r_16u &&
-							sparse->indices_component_type != cgltf_component_type_r_32u, cgltf_result_invalid_gltf);
-
-			if (sparse->indices_buffer_view->buffer->data)
-			{
-				cgltf_size index_bound = cgltf_calc_index_bound(sparse->indices_buffer_view, sparse->indices_byte_offset, sparse->indices_component_type, sparse->count);
-
-				CGLTF_ASSERT_IF(index_bound >= accessor->count, cgltf_result_data_too_short);
-			}
-		}
-	}
-
+	/* Destrier: the views first, since what follows reads through them. */
 	for (cgltf_size i = 0; i < data->buffer_views_count; ++i)
 	{
-		cgltf_size req_size = data->buffer_views[i].offset + data->buffer_views[i].size;
-
-		CGLTF_ASSERT_IF(data->buffer_views[i].buffer && data->buffer_views[i].buffer->size < req_size, cgltf_result_data_too_short);
+		CGLTF_ASSERT_IF(data->buffer_views[i].buffer && cgltf_past_end(data->buffer_views[i].buffer->size, data->buffer_views[i].offset, 0, 1, data->buffer_views[i].size), cgltf_result_data_too_short);
 
 		if (data->buffer_views[i].has_meshopt_compression)
 		{
 			cgltf_meshopt_compression* mc = &data->buffer_views[i].meshopt_compression;
 
-			CGLTF_ASSERT_IF(mc->buffer == NULL || mc->buffer->size < mc->offset + mc->size, cgltf_result_data_too_short);
+			CGLTF_ASSERT_IF(mc->buffer == NULL || cgltf_past_end(mc->buffer->size, mc->offset, 0, 1, mc->size), cgltf_result_data_too_short);
 
 			CGLTF_ASSERT_IF(data->buffer_views[i].stride && mc->stride != data->buffer_views[i].stride, cgltf_result_invalid_gltf);
 
-			CGLTF_ASSERT_IF(data->buffer_views[i].size != mc->stride * mc->count, cgltf_result_invalid_gltf);
+			CGLTF_ASSERT_IF(data->buffer_views[i].size != mc->stride * mc->count || (mc->stride != 0 && mc->count > (cgltf_size)-1 / mc->stride), cgltf_result_invalid_gltf);
 
 			CGLTF_ASSERT_IF(mc->mode == cgltf_meshopt_compression_mode_invalid, cgltf_result_invalid_gltf);
 
@@ -1660,6 +1635,42 @@ cgltf_result cgltf_validate(cgltf_data* data)
 			CGLTF_ASSERT_IF(mc->filter == cgltf_meshopt_compression_filter_octahedral && mc->stride != 4 && mc->stride != 8, cgltf_result_invalid_gltf);
 
 			CGLTF_ASSERT_IF(mc->filter == cgltf_meshopt_compression_filter_quaternion && mc->stride != 8, cgltf_result_invalid_gltf);
+		}
+	}
+
+	for (cgltf_size i = 0; i < data->accessors_count; ++i)
+	{
+		cgltf_accessor* accessor = &data->accessors[i];
+
+		CGLTF_ASSERT_IF(data->accessors[i].component_type == cgltf_component_type_invalid, cgltf_result_invalid_gltf);
+		CGLTF_ASSERT_IF(data->accessors[i].type == cgltf_type_invalid, cgltf_result_invalid_gltf);
+
+		cgltf_size element_size = cgltf_calc_size(accessor->type, accessor->component_type);
+
+		if (accessor->buffer_view)
+		{
+			CGLTF_ASSERT_IF(cgltf_past_end(accessor->buffer_view->size, accessor->offset, accessor->stride, accessor->count, element_size), cgltf_result_data_too_short);
+		}
+
+		if (accessor->is_sparse)
+		{
+			cgltf_accessor_sparse* sparse = &accessor->sparse;
+
+			cgltf_size indices_component_size = cgltf_component_size(sparse->indices_component_type);
+
+			CGLTF_ASSERT_IF(cgltf_past_end(sparse->indices_buffer_view->size, sparse->indices_byte_offset, indices_component_size, sparse->count, indices_component_size) ||
+							cgltf_past_end(sparse->values_buffer_view->size, sparse->values_byte_offset, element_size, sparse->count, element_size), cgltf_result_data_too_short);
+
+			CGLTF_ASSERT_IF(sparse->indices_component_type != cgltf_component_type_r_8u &&
+							sparse->indices_component_type != cgltf_component_type_r_16u &&
+							sparse->indices_component_type != cgltf_component_type_r_32u, cgltf_result_invalid_gltf);
+
+			if (sparse->indices_buffer_view->buffer->data)
+			{
+				cgltf_size index_bound = cgltf_calc_index_bound(sparse->indices_buffer_view, sparse->indices_byte_offset, sparse->indices_component_type, sparse->count);
+
+				CGLTF_ASSERT_IF(index_bound >= accessor->count, cgltf_result_data_too_short);
+			}
 		}
 	}
 

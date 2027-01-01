@@ -1,5 +1,5 @@
 // String keys are compared by an 8-byte prefix and the length kept in each
-// tree node before the strings themselves (runtime.c, compare_to_node). The
+// tree node before the strings themselves (collections.c, compare_to_node). The
 // keys here sit on every edge of that shortcut: empty, shorter than 8 bytes,
 // exactly 8, longer with the same first 8 bytes, a key that starts another,
 // and multi-byte characters. The map's key order must stay the strings' own

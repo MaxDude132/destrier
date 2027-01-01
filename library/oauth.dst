@@ -278,7 +278,12 @@ private fun start(
     all = with_nonce.append_all(provider.parameters.entries())
     joiner = if endpoints.authorize.contains("?") { "&" } else { "?" }
     location = "{endpoints.authorize}{joiner}{form(all)}"
-    sealed = seal(to_json(pending), secret, expires_in = Duration.of_minutes(10))
+    sealed = seal(
+        to_json(pending),
+        secret,
+        expires_in = Duration.of_minutes(10),
+        purpose = "sign-in with a provider",
+    )
     https = request.attributes.get("scheme") ?? "http" == "https"
     Response
         .of(303, "See Other", Map("location" -> location, "cache-control" -> "no-store"), "")
@@ -324,7 +329,7 @@ private fun finish(
             "expired",
             "this sign-in was not started here, or took longer than 10 minutes: start again",
         )
-    pending = match unseal(sealed, secret) {
+    pending = match unseal(sealed, secret, purpose = "sign-in with a provider") {
         Failure(_) => fail Refused(400, "expired", "this sign-in has expired: start again")
         text => match parse<Pending>(text) {
             Failure(_) => fail Refused(400, "expired", "this sign-in has expired: start again")
@@ -424,8 +429,8 @@ private fun id_user(
     if !ours {
         fail Refused(400, "token", "the ID token is for another app")
     }
-    expires = claims.get("exp").as_int() ?? 0
-    if expires <= now().unix_seconds() {
+    expires = claims.get("exp").as_number() ?? 0.0
+    if expires <= now().unix_seconds().to_float() {
         fail Refused(400, "token", "the ID token has expired")
     }
     if claims.get("nonce").as_text() ?? "" != nonce {
@@ -503,6 +508,13 @@ private fun endpoints_of(provider: Provider) -> Endpoints ! Refused {
     if !provider.authorize_url.is_empty() && !provider.token_url.is_empty() {
         return Endpoints(provider.authorize_url, provider.token_url, provider.issuer)
     }
+    if !is_private_enough(provider.issuer) {
+        fail Refused(
+            502,
+            "provider",
+            "{provider.name}'s issuer, {provider.issuer}, must be an https:// address",
+        )
+    }
     url = "{without_slash(provider.issuer)}/.well-known/openid-configuration"
     answer = match get(url) {
         Failure(error) => fail unreachable(provider, error)
@@ -520,7 +532,38 @@ private fun endpoints_of(provider: Provider) -> Endpoints ! Refused {
         fail Refused(502, "provider", "{url} names no authorization endpoint")
     token = found.get("token_endpoint").as_text() ??
         fail Refused(502, "provider", "{url} names no token endpoint")
-    Endpoints(authorize, token, found.get("issuer").as_text() ?? provider.issuer)
+    // It names an issuer of the same site, so that one provider cannot speak
+    // for another. (Microsoft's names the tenant by its id, whatever the app
+    // wrote, so the rest may differ.)
+    issuer = found.get("issuer").as_text() ?? provider.issuer
+    if site_part(issuer) != site_part(provider.issuer) {
+        fail Refused(502, "provider", "{url} is the document of {issuer}, not {provider.issuer}")
+    }
+    if !is_private_enough(token) {
+        fail Refused(502, "provider", "{url} names a token endpoint that is not https://")
+    }
+    Endpoints(authorize, token, issuer)
+}
+
+// The scheme, host and port of an address.
+private fun site_part(url: String) -> String {
+    url.lowercase().split("/").take(3).join("/")
+}
+
+// Whether what is sent to `url`, the app's secret among it, stays between the
+// two: over HTTPS, or to this machine (a provider run for trying things out).
+private fun is_private_enough(url: String) -> Bool {
+    fun starts(start: String) -> Bool {
+        url.lowercase().starts_with(start)
+    }
+    [
+        "https://",
+        "http://localhost:",
+        "http://localhost/",
+        "http://127.0.0.1:",
+        "http://127.0.0.1/",
+        "http://[::1]",
+    ].any(starts)
 }
 
 private fun unreachable(provider: Provider, error: HttpError) -> Refused {
@@ -545,7 +588,13 @@ private fun site_of(request: Request) -> String {
 // `next` when it is a path of this site; "/" otherwise, so that a link
 // cannot send the user to another site once signed in.
 private fun local_path(next: String) -> String {
-    if next.starts_with("/") && !next.starts_with("//") && !next.contains("\\") {
+    // (Browsers pass over tabs and line breaks: `/<tab>/example.com` is
+    // another site's address.)
+    fun control(character: String) -> Bool {
+        character < " "
+    }
+    plain = !next.contains("\\") && !next.characters().any(control)
+    if next.starts_with("/") && !next.starts_with("//") && plain {
         next
     } else {
         "/"
@@ -595,22 +644,11 @@ private fun run(operation: String, arguments: List<String>) -> String {
 }
 
 private fun run_checked(operation: String, arguments: List<String>) -> String ! String {
-    fun field(text: String) -> String {
-        "{text.length()}:{text}"
-    }
-    results = parts(security_run(operation, arguments.map(field).join("")))
+    results = unpack_fields(security_run(operation, pack_fields(arguments)))
     if results.get(0) ?? "" != "ok" {
         fail results.get(1) ?? "unknown error"
     }
     results.get(1) ?? ""
-}
-
-// Length-prefixed fields read back.
-private fun parts(text: String) -> List<String> {
-    colon = text.index_of(":") ?? return []
-    count = text.slice(0, colon).to_int() ?? return []
-    value = text.slice(colon + 1, colon + 1 + count)
-    [value].append_all(parts(text.slice(colon + 1 + count, text.length())))
 }
 
 // A body as text: "" when it is not UTF-8, which no JSON reads.

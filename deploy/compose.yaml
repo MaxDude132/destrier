@@ -9,6 +9,9 @@ services:
     build:
       context: example
       dockerfile: ../Dockerfile
+      # Set in the environment to install another dst than the Dockerfile's.
+      args:
+        - DST_VERSION
     ports:
       - "8000:8000"
     environment:

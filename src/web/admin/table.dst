@@ -1,0 +1,428 @@
+// What the admin's API has for each table, as `dst` adds it to a program.
+// `$table` stands for the table's prefix (`admin#posts`), `$class` for its
+// class, and `#` keeps these names apart from a program's own. The other
+// gaps are filled by `src/web/admin/writer.rs` (see `src/templates.rs`).
+//
+// Who may do what is decided here: every route starts with `admin#who`, and
+// every row comes from `$table#find` or `$table#found`, which ask `can_view`.
+
+//// values
+class $table#Row {
+    row: $class
+    label: String
+    labels: Map<String, String>
+    can_edit: Bool
+    can_delete: Bool
+    many: Map<String, List<admin#Choice>> = Map()
+    computed: Map<String, String> = Map()
+}
+
+class $table#Page {
+    rows: List<$table#Row>
+    total: Int
+    page: Int
+    pages: Int
+    can_add: Bool
+}
+
+class $table#Input {
+    $inputs
+}
+
+//// label
+fun $table#label(row: $class) -> String {
+    $label
+}
+
+//// permission
+fun $table#$permission(who: $administrator, row: $class) -> Bool {
+    $call
+}
+
+//// can_add
+fun $table#can_add(who: $administrator) -> Bool {
+    $call
+}
+
+//// shown
+fun $table#shown(who: $administrator, row: $class) -> $table#Row ! $sql_error {
+    labels#0: Map<String, String> = Map()
+    $labels
+    computed#0: Map<String, String> = Map()
+    $computed
+    $table#Row(row, $table#label(row), labels#$references, $table#can_edit(who, row), $table#can_delete(who, row), computed = computed#$columns)
+}
+
+//// optional_reference_label
+found#$count = row.$reference!
+labels#$next = found#$count ? labels#$count.with("$field", $target#label(found#$count)) : labels#$count
+
+//// reference_label
+found#$count = row.$reference!
+labels#$next = labels#$count.with("$field", $target#label(found#$count))
+
+//// detailed
+fun $table#detailed(who: $administrator, row: $class) -> $table#Row ! admin#Problem {
+    shown = $table#shown(who, row)!
+    many#0: Map<String, List<admin#Choice>> = Map()
+    $choices
+    shown.with(many = many#$count)
+}
+
+//// choice
+fun choice#$index(linked: $target_class) -> admin#Choice {
+    admin#Choice(linked.id, $target#label(linked))
+}
+many#$next = many#$index.with("$field", row.$field.all()!.map(choice#$index))
+
+//// link
+fun $table#link(who: $administrator, row: $class, input: $table#Input) -> () ! admin#Problem {
+    $links
+}
+
+//// link_one
+ids#$index = input.$field
+ids#$index? {
+    fun one#$index(id: Int) -> $target_class ! admin#Problem {
+        $target#find(who, id)
+    }
+    rows#$index = ids#$index.map(one#$index).all_or_failure()!
+    row.$field.set(rows#$index)!
+}
+
+//// filter_bool
+q#$next = match where_$field {
+    "true" => q#$step.filter($class.$field == true)
+    "false" => q#$step.filter($class.$field == false)
+    $none
+    _ => q#$step
+}
+
+//// filter_enum
+q#$next = match where_$field {
+    $variants
+    _ => q#$step
+}
+
+//// filter_reference
+picked#$next = where_$field.to_int()
+q#$next = ${none}picked#$next ? q#$step.filter($class.$field == picked#$next) : q#$step$close
+
+//// filter_date
+from#$next = match $date.parse(where_${field}_from) {
+    Failure(error) => q#$step
+    day => q#$step.filter($class.$field >= day)
+}
+q#$next = match $date.parse(where_${field}_to) {
+    Failure(error) => from#$next
+    day => from#$next.filter($class.$field <= day)
+}
+
+//// filter_instant
+days#$next = where_$field.to_int()
+q#$next = days#$next ? q#$step.filter($class.$field >= $now().minus($duration.of_days(days#$next))) : q#$step
+
+//// sorted
+sorted# = match sort {
+    $orders
+    _ => q#$step.order_by($order)
+}
+
+//// visible
+fun visible(row: $class) -> Bool {
+    $table#can_view(who, row)
+}
+
+//// found_visible
+$visible
+seen = sorted#.all()!.filter(visible)
+$table#Found(seen.skip(skip).take(count), seen.length())
+
+//// found_all
+total = sorted#.count()!
+$table#Found(sorted#.skip(skip).limit(count).all()!, total)
+
+//// found
+class $table#Found {
+    rows: List<$class>
+    total: Int
+}
+
+fun $table#found(who: $administrator, search: String, sort: String, skip: Int, count: Int$parameters) -> $table#Found ! $sql_error {
+    $query
+    $read
+}
+
+//// list
+@$server.get("/admin/api/$slug", docs = false)
+fun $table#list(session: $signed_in<admin#Session>, search: String = "", sort: String = "", page: Int = 1$parameters) -> $table#Page ! admin#Problem {
+    who = admin#who(session)!
+    at = if page < 1 { 1 } else { page }
+    found = $table#found(who, search, sort, (at - 1) * $per_page, $per_page$given)!
+    fun shown(row: $class) -> $table#Row ! $sql_error {
+        $table#shown(who, row)
+    }
+    rows = found.rows.map(shown).all_or_failure()!
+    $table#Page(rows, found.total, at, (found.total + $per_page - 1) / $per_page, $table#can_add(who))
+}
+
+@$server.get("/admin/api/$slug/ids", docs = false)
+fun $table#ids(session: $signed_in<admin#Session>, search: String = ""$parameters) -> admin#Ids ! admin#Problem {
+    who = admin#who(session)!
+    fun id_of(row: $class) -> Int {
+        row.id
+    }
+    admin#Ids($table#found(who, search, "", 0, 1000$given)!.rows.map(id_of))
+}
+
+//// counted
+fun $table#counted(who: $administrator) -> admin#Count ! $sql_error {
+    $total
+    admin#Count("$slug", total, $table#can_add(who))
+}
+
+//// variant_names
+fun $table#name#$field(value: $enumeration) -> String {
+    match value {
+        $variants
+    }
+}
+
+//// export
+fun $table#cells(shown: $table#Row) -> List<String> {
+    row = shown.row
+    fun named(choice: admin#Choice) -> String {
+        choice.label
+    }
+    [$cells]
+}
+
+@$server.get("/admin/api/$slug/export", docs = false)
+fun $table#export(session: $signed_in<admin#Session>, search: String = "", sort: String = "", ids: String = ""$parameters) -> $response ! admin#Problem {
+    who = admin#who(session)!
+    fun picked(id: String) -> $class ! admin#Problem {
+        $table#find(who, id.to_int() ?? 0)
+    }
+    fun detailed(row: $class) -> $table#Row ! admin#Problem {
+        $table#detailed(who, row)
+    }
+    rows = if ids.is_empty() { $table#found(who, search, sort, 0, $all$given)!.rows } else { ids.split(",").map(picked).all_or_failure()! }
+    titles: List<String> = [$titles]
+    lines = [titles] + rows.map(detailed).all_or_failure()!.map($table#cells)
+    $response.of(200, "OK", Map("content-type" -> "text/csv; charset=utf-8", "content-disposition" -> "attachment; filename=\"$slug.csv\"", "cache-control" -> "no-store"), $spreadsheet(lines))
+}
+
+//// hits
+fun $table#hits(who: $administrator, q: String) -> List<admin#Hit> ! $sql_error {
+    $visible
+    found = $class.filter($conditions).order_by($order)$first
+    fun hit(row: $class) -> admin#Hit {
+        admin#Hit("$slug", row.id, $table#label(row))
+    }
+    found.map(hit)
+}
+
+//// choices
+@$server.get("/admin/api/$slug/choices", docs = false)
+fun $table#choices(session: $signed_in<admin#Session>, search: String = "") -> List<admin#Choice> ! admin#Problem {
+    who = admin#who(session)!
+    $visible
+    picked = $search_choice
+    found = picked.order_by($order)$first
+    fun choice(row: $class) -> admin#Choice {
+        admin#Choice(row.id, $table#label(row))
+    }
+    found.map(choice)
+}
+
+//// find
+fun $table#find(who: $administrator, id: Int) -> $class ! admin#Problem {
+    found = $class.filter($class.id == id).first()!
+    row = found ?? fail admin#Problem("no $short {id}", "", 404)
+    if !$table#can_view(who, row) {
+        fail admin#Problem("no $short {id}", "", 404)
+    }
+    row
+}
+
+@$server.get("/admin/api/$slug/{id}", docs = false)
+fun $table#get(session: $signed_in<admin#Session>, id: Int) -> $table#Row ! admin#Problem {
+    who = admin#who(session)!
+    row = $table#find(who, id)!
+    $table#detailed(who, row)!
+}
+
+//// validate
+match $call {
+    Failure(problem) => fail admin#Problem(problem.message, problem.field, 422)
+    checked => checked
+}
+
+//// checked
+fun $table#checked(row: $class) -> $class ! admin#Problem {
+    $validate
+}
+
+//// required
+if row.$value.trim().is_empty()$new {
+    fail admin#Problem("$label is required", "$field", 422)
+}
+
+//// complete
+fun $table#complete(row: $class) -> () ! admin#Problem {
+    $required
+    ()
+}
+
+fun $table#still_complete(row: $class, before: $class) -> () ! admin#Problem {
+    $still_required
+    ()
+}
+
+//// note
+admin#note(who, "$slug", $row.id, $table#label($row), "$done", $fields)!
+
+//// compared
+names#0: List<String> = []
+$fields
+changed# = names#$count.join(", ")
+if !changed#.is_empty() {
+    $note
+}
+
+//// compare
+names#$next = if $same { names#$index } else { names#$index.append("$label") }
+
+//// linked
+fun $table#linked#$at(row: $class) -> List<Int> ! $sql_error {
+    fun id_of(linked: $target) -> Int {
+        linked.id
+    }
+    row.$field.all()!.map(id_of).sorted()
+}
+
+//// create
+@$server.post("/admin/api/$slug", status = 201, docs = false)
+fun $table#create(session: $signed_in<admin#Session>, input: $table#Input) -> $table#Row ! admin#Problem {
+    who = admin#who(session)!
+    row = $class(id = 0, $all)
+    if !$table#can_add(who) {
+        fail admin#Problem("you may not add rows here", "", 403)
+    }
+    checked = $table#checked(row)!
+    if !$table#can_edit(who, checked) {
+        fail admin#Problem("you may not add this", "", 403)
+    }
+    $table#complete(checked)!
+    atomic {
+        made = $class.create($created).map_failure(admin#refused)!
+        $table#link(who, made, input)!
+        $added
+        $table#detailed(who, made)!
+    }
+}
+
+//// update
+@$server.put("/admin/api/$slug/{id}", docs = false)
+fun $table#update(session: $signed_in<admin#Session>, id: Int, input: $table#Input) -> $table#Row ! admin#Problem {
+    who = admin#who(session)!
+    found = $table#find(who, id)!
+    if !$table#can_edit(who, found) {
+        fail admin#Problem("you may not change this", "", 403)
+    }
+    checked = $table#checked($changed)!
+    $table#still_complete(checked, found)!
+    atomic {
+        $linked
+        saved = checked.save().map_failure(admin#refused)!
+        $table#link(who, saved, input)!
+        $compared
+        $table#detailed(who, saved)!
+    }
+}
+
+//// delete
+@$server.delete("/admin/api/$slug/{id}", docs = false)
+fun $table#delete(session: $signed_in<admin#Session>, id: Int) -> admin#Deleted ! admin#Problem {
+    who = admin#who(session)!
+    found = $table#find(who, id)!
+    if !$table#can_delete(who, found) {
+        fail admin#Problem("you may not delete this", "", 403)
+    }
+    atomic {
+        gone = found.delete().map_failure(admin#kept)!
+        $deleted
+        admin#Deleted(gone)
+    }
+}
+
+//// delete_picked
+@$server.post("/admin/api/$slug/delete", status = 200, docs = false)
+fun $table#delete_picked(session: $signed_in<admin#Session>, picked: admin#Ids) -> admin#Deleted ! admin#Problem {
+    who = admin#who(session)!
+    fun one(id: Int) -> $class ! admin#Problem {
+        $table#find(who, id)
+    }
+    rows = picked.ids.map(one).all_or_failure()!
+    for row in rows {
+        if !$table#can_delete(who, row) {
+            fail admin#Problem("you may not delete {$table#label(row)}", "", 403)
+        }
+    }
+    atomic {
+        for row in rows {
+            row.delete().map_failure(admin#kept)!
+            $gone
+        }
+    }
+    admin#Deleted(rows.length())
+}
+
+//// changes
+@$server.get("/admin/api/$slug/{id}/changes", docs = false)
+fun $table#changes(session: $signed_in<admin#Session>, id: Int) -> List<admin#Change> ! admin#Problem {
+    who = admin#who(session)!
+    $table#find(who, id)!
+    $changes.filter($changes.table_name == "$slug" && $changes.row_id == id).order_by($changes.id.descending()).limit(50).all()!.map(admin#change)
+}
+
+//// file
+class $table#File#$field {
+    file: $kind
+}
+
+@$server.post("/admin/api/$slug/files/$field", status = 200, docs = false)
+fun $table#file#$field(session: $signed_in<admin#Session>, form: $form<$table#File#$field>) -> admin#Stored ! admin#Problem {
+    admin#who(session)!
+    stored = match form.file.store("$slug") {
+        Failure(error) => fail admin#Problem(error.message, "$field", 500)
+        done => done
+    }
+    admin#Stored(stored)
+}
+
+//// fallible_action
+message = match $call {
+    Failure(problem) => fail admin#Problem(problem.message, problem.field, 422)
+    done => done
+}
+
+//// action
+@$server.post("/admin/api/$slug/actions/$action", status = 200, docs = false)
+fun $table#action#$action(session: $signed_in<admin#Session>, picked: admin#Ids) -> admin#Done ! admin#Problem {
+    who = admin#who(session)!
+    fun one(id: Int) -> $class ! admin#Problem {
+        $table#find(who, id)
+    }
+    rows = picked.ids.map(one).all_or_failure()!
+    $run
+    $noted
+    admin#Done(message)
+}
+
+//// action_notes
+atomic {
+    for row in rows {
+        $note
+    }
+}

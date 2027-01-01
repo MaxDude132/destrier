@@ -129,9 +129,9 @@ class Logger {
         if self.writes(level) {
             written = log_run(
                 "write",
-                (self.settings(level) + [message] + flat(self.fields.append_all(fields)))
-                    .map(field)
-                    .join(""),
+                pack_fields(
+                    self.settings(level) + [message] + flat(self.fields.append_all(fields)),
+                ),
             )
         }
     }
@@ -156,7 +156,7 @@ class Logger {
 // what the compiler's code calls before serving.
 fun use_for_requests(logger: Logger?) -> Unit {
     settings = logger? {
-        (logger.settings(logger.chosen_level()) + flat(logger.fields)).map(field).join("")
+        pack_fields(logger.settings(logger.chosen_level()) + flat(logger.fields))
     } else {
         ""
     }
@@ -177,9 +177,4 @@ private fun flat(fields: List<Pair<String, String>>) -> List<String> {
     }
     empty: List<String> = []
     fields.fold(empty, add)
-}
-
-// A field: its length in characters, `:`, then the text.
-private fun field(text: String) -> String {
-    "{text.length()}:{text}"
 }

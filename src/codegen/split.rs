@@ -578,7 +578,7 @@ impl Splitter<'_> {
         }
         let work = match &callee.kind {
             ExpressionKind::Name(name) => {
-                let built_in = crate::modules::built_in_function(name).is_some();
+                let built_in = crate::built_ins::find(name).is_some();
                 if self.classes.contains(name) || built_in {
                     false
                 } else {

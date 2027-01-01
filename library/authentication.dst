@@ -66,12 +66,12 @@ class OneUse {
     fun token(account: Int, value: String = "") -> String {
         until = now().unix_seconds() + self.expires_in.nanoseconds / 1000000000
         held = Held(self.purpose, account, value, stamp(self.current(account) ?? ""), until)
-        seal(to_json(held), self.secret)
+        seal(to_json(held), self.secret, purpose = "one use")
     }
 
     // What `token` was made for, when it still works.
     fun check(token: String) -> Granted ! LinkError {
-        text = match unseal(token, self.secret) {
+        text = match unseal(token, self.secret, purpose = "one use") {
             Failure(_) => fail LinkError.Wrong
             text => text
         }

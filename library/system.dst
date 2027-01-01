@@ -90,7 +90,7 @@ fun run(
     timeout: Duration? = none,
 ) -> Output ! RunError {
     command = Command(program, arguments, input, folder, environment, timeout)
-    answers = fields(process_run(field(request_of(command))))
+    answers = unpack_fields(process_run(pack_fields([request_of(command)])))
     result_of(command, answers.get(0) ?? "")
 }
 
@@ -108,7 +108,7 @@ class Command {
 // their outputs in the order of `commands`, or, when any failed, the
 // first failure in that order. As a whole it is one barrier, like `run`.
 fun run_all(commands: List<Command>) -> List<Output> ! RunError {
-    answers = fields(process_run(commands.map(request_of).map(field).join("")))
+    answers = unpack_fields(process_run(pack_fields(commands.map(request_of))))
     if answers.length() != commands.length() {
         fail RunError((commands.first() ?? Command("")).program, "programs cannot run here")
     }
@@ -197,7 +197,7 @@ fun start(
 ) -> Process ! RunError {
     command = Command(program, arguments, "", folder, environment, none)
     raw = process_start(request_of(command))
-    answer = fields(raw)
+    answer = unpack_fields(raw)
     if answer.get(0) ?? "" != "running" {
         result_of(command, raw)!
         fail RunError(program, "{program}: programs cannot run here")
@@ -231,12 +231,12 @@ private fun request_of(command: Command) -> String {
         command.arguments +
         variables.map(name_of) +
         variables.map(value_of)
-    request.map(field).join("")
+    pack_fields(request)
 }
 
 // What one program's answer from the runtime means.
 private fun result_of(command: Command, answer: String) -> Output ! RunError {
-    results = fields(answer)
+    results = unpack_fields(answer)
     status = results.get(0) ?? "start"
     output = results.get(2) ?? ""
     errors = results.get(3) ?? ""
@@ -254,24 +254,6 @@ private fun name_of(entry: Pair<String, String>) -> String {
 
 private fun value_of(entry: Pair<String, String>) -> String {
     entry.second
-}
-
-// A field: its length in characters, `:`, then the text.
-private fun field(text: String) -> String {
-    "{text.length()}:{text}"
-}
-
-private fun fields(text: String) -> List<String> {
-    fun from(rest: String, found: List<String>) -> List<String> {
-        if rest.is_empty() {
-            return found
-        }
-        colon = rest.index_of(":") ?? return found
-        size = rest.slice(0, colon).to_int() ?? return found
-        end = colon + 1 + size
-        from(rest.slice(end, rest.length()), found.append(rest.slice(colon + 1, end)))
-    }
-    from(text, [])
 }
 
 // Calls `work` and lets go of what it gives. What `dst bench` measures with:

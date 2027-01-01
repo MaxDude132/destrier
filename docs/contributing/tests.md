@@ -68,6 +68,20 @@ cargo test --test cases -- match           # run only the cases whose path conta
 
 Benchmarks live in `benchmarks/`, with their own README.
 
+## Warnings, sanitizers and fuzzing
+
+The runtime reads what strangers send, in C. Three scripts look for mistakes there:
+
+| Script | What it does |
+| --- | --- |
+| `scripts/check-runtime.sh` | Compiles the runtime with the C compilers' warnings as errors (`dst` shows none when it compiles a program) |
+| `scripts/sanitize.sh` | Runs the cases and the tests of servers, HTTP, mail and sound with the runtime under AddressSanitizer |
+| `fuzz/run.sh [seconds] [target...]` | Gives random bytes to what reads requests, websocket frames, forms, JSON, HTML, pictures, archives and regular expressions; `fuzz/fuzz.c` has the targets and `fuzz/seeds` what each starts from |
+
+The first is part of CI. The last two run every Saturday (`.github/workflows/sanitize.yml`), and a pull request that changes `runtime/` or `fuzz/` gets 20 seconds of each fuzzing target. An input that breaks a target is kept as `fuzz/work/<target>-crash-...`: add it to `fuzz/seeds` with the fix.
+
+Two variables change how `dst` compiles the runtime: `DESTRIER_SANITIZE=address` builds programs with that sanitizer, and `DESTRIER_RUNTIME_FLAGS` adds flags to the C compiler's. `DESTRIER_DENY_WARNINGS=1` makes warnings in the runtime parts `build.rs` compiles errors.
+
 ## Benchmark guard on main
 
 After every push to `main`, the Benchmarks workflow (`.github/workflows/benchmarks.yml`) builds `dst` from the commit before the push and from the new one, and times every benchmark in `benchmarks/` and `benchmarks/versus_python/` with both, in turn on the same runner. The job fails when a benchmark got more than 15% slower (and more than 5 ms slower), on 1 thread or on all of the runner's cores, and still is when it is timed again with twice the runs. It does not run on pull requests or other branches.

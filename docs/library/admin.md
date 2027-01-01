@@ -59,6 +59,8 @@ It asks for the password twice (8 characters or more), or reads it from `DESTRIE
 ./blog admin user add max
 ```
 
+Signing in allows 30 attempts in 15 minutes from one address (or IPv6 network), and 300 in an hour for one name from anywhere; past that it answers 429 for a while. Counts are kept in the server's memory.
+
 Every account may see and change everything; a table's admin class narrows that (below). Sign-in sessions last as long as the server's sessions.
 
 ## The page

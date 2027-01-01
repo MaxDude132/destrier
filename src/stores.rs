@@ -5,7 +5,7 @@
 //! program is checked, this pass turns each `store` item into ordinary
 //! Destrier: a class of the store's name whose functions need no object
 //! (`Visits.get(key)`, `put`, `change`, `forget`), and a class holding one
-//! value, which is what the runtime keeps (runtime.c, "Stores"):
+//! value, which is what the runtime keeps (runtime/stores.c):
 //!
 //! ```text
 //! class Visits {
@@ -35,9 +35,6 @@ pub const GENERATED_FILE: &str = "<stores>";
 
 /// The pseudo-module of the runtime functions stores use.
 pub const MODULE: &str = "#store";
-
-/// The functions of the pseudo-module [`MODULE`].
-pub const FUNCTIONS: [&str; 4] = ["store_get", "store_put", "store_swap", "store_forget"];
 
 /// The suffix of the class holding a store's value: `Visits#Entry`.
 pub const ENTRY: &str = "#Entry";
@@ -110,7 +107,8 @@ pub fn expand(program: &mut Program, sources: &mut SourceMap) -> Vec<Diagnostic>
     let mut source = String::new();
     let mut names: HashMap<String, String> = HashMap::default();
     names.insert("Duration#".to_string(), "time.Duration".to_string());
-    for function in FUNCTIONS {
+    for function in crate::built_ins::of_module(MODULE) {
+        let function = function.name;
         names.insert(format!("{function}#"), format!("{MODULE}.{function}"));
     }
     let mut locations: HashMap<String, Expression> = HashMap::default();

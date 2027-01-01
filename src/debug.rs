@@ -8,7 +8,7 @@
 //! and every binding kept until its scope ends so that it can be shown. The
 //! program then runs with `DESTRIER_DEBUG` naming a Unix socket where this
 //! adapter listens (on Windows `tcp:<port>`, on the loopback address); the runtime's side of the protocol is described in
-//! `runtime/runtime.c` (Probes). What the program prints comes to the
+//! `runtime/probes.c`. What the program prints comes to the
 //! editor as output events.
 //!
 //! Supported: line breakpoints, with a condition, a hit count or a message

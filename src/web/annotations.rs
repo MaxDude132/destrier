@@ -160,6 +160,9 @@ pub fn has_pack(function: &Function) -> bool {
 
 /// The type parameters of a function used as packs (`...Arguments`).
 fn pack_names(function: &Function) -> Vec<String> {
+    if function.type_parameters.is_empty() {
+        return Vec::new();
+    }
     struct Finder(HashSet<String>);
     impl Visitor for Finder {
         fn type_expression(&mut self, type_expression: &mut TypeExpression) {

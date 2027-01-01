@@ -37,6 +37,7 @@
 #include <stdio_ext.h>
 #endif
 #if defined(__linux__)
+#include <sys/sendfile.h>
 #include <sys/syscall.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
@@ -100,6 +101,7 @@ typedef struct DestrierTlsServer DestrierTlsServer;
 DestrierTlsServer *destrier_tls_server_new(const char *certificate, const char *key, char **error);
 void destrier_tls_server_end(DestrierTlsServer *server);
 DestrierTls *destrier_tls_accept(DestrierTlsServer *server, int socket);
+int destrier_tls_shake(DestrierTls *tls);
 int destrier_tls_send(DestrierTls *tls, const unsigned char *bytes, size_t length);
 long destrier_tls_receive(DestrierTls *tls, unsigned char *bytes, size_t length);
 long destrier_tls_pending(DestrierTls *tls);
@@ -113,6 +115,11 @@ void destrier_base64(const unsigned char *input, size_t length, char *out, size_
 #define WEB_IDLE_MILLISECONDS 60000
 #define WEB_READ_MILLISECONDS 30000
 #define WEB_DRAIN_SECONDS 10
+// A request must arrive at this rate at least, past WEB_READ_MILLISECONDS: a
+// client sending a byte now and then does not keep its connection.
+#define WEB_READ_BYTES_PER_SECOND 1000
+#define WEB_MULTIPART_PARTS 1000       // a form of more parts gets a 413
+#define WEB_QUEUE_LIMIT (16 << 20)     // bytes of topic messages waiting for a websocket
 #define WEB_PING_MILLISECONDS 30000  // a quiet websocket is pinged
 
 // What a connection's server thread must look at (WebConnection.wanted).
@@ -334,88 +341,6 @@ static void web_field_c(WebText *text, const char *bytes) {
     web_field(text, bytes, strlen(bytes));
 }
 
-// Reads the field at `*at` (before `end`): sets its bytes and length and
-// moves past it. False when the text is not a field.
-static bool web_read_field(const char **at, const char *end, const char **bytes,
-                           size_t *length) {
-    const char *cursor = *at;
-    size_t size = 0;
-    if (cursor >= end || !isdigit((unsigned char)*cursor)) {
-        return false;
-    }
-    while (cursor < end && isdigit((unsigned char)*cursor)) {
-        size = size * 10 + (size_t)(*cursor - '0');
-        cursor++;
-    }
-    if (cursor >= end || *cursor != ':') {
-        return false;
-    }
-    cursor++;
-    const char *start = cursor;
-    if ((size_t)(end - cursor) < size) {
-        return false;
-    }
-    cursor += size;
-    *bytes = start;
-    *length = (size_t)(cursor - start);
-    *at = cursor;
-    return true;
-}
-
-// `server_fields(text)`: the fields of a text made of fields, as a list of
-// strings (library/server.dst reads requests with it). Stops at the first
-// part that is not a field.
-List *destrier_server_fields(String *text, const TypeInfo *info) {
-    Pieces pieces = {0};
-    const char *at = text->bytes;
-    const char *end = text->bytes + text->length;
-    const char *item;
-    size_t item_length;
-    while (web_read_field(&at, end, &item, &item_length)) {
-        pieces_add(&pieces, info, item, (int64_t)item_length);
-    }
-    return pieces_finish(&pieces, info);
-}
-
-// The fields of a text, as copies.
-typedef struct WebFields {
-    char **items;
-    size_t *lengths;
-    size_t count;
-} WebFields;
-
-static WebFields web_fields(const char *bytes, size_t length) {
-    WebFields fields = {0};
-    const char *at = bytes;
-    const char *end = bytes + length;
-    const char *item;
-    size_t item_length;
-    while (web_read_field(&at, end, &item, &item_length)) {
-        fields.items = realloc(fields.items, (fields.count + 1) * sizeof(char *));
-        fields.lengths = realloc(fields.lengths, (fields.count + 1) * sizeof(size_t));
-        if (fields.items == NULL || fields.lengths == NULL) {
-            out_of_memory();
-        }
-        fields.items[fields.count] = web_copy(item, item_length);
-        fields.lengths[fields.count] = item_length;
-        fields.count++;
-    }
-    return fields;
-}
-
-static void web_fields_free(WebFields *fields) {
-    for (size_t index = 0; index < fields->count; index++) {
-        free(fields->items[index]);
-    }
-    free(fields->items);
-    free(fields->lengths);
-    *fields = (WebFields){0};
-}
-
-static const char *web_field_at(WebFields *fields, size_t index) {
-    return index < fields->count ? fields->items[index] : "";
-}
-
 // ----- The server's state ------------------------------------------------------------
 
 // One server runs at a time.
@@ -429,11 +354,11 @@ static Closure *web_request_answer;
 static Adapter1 web_request_adapter;
 static DestrierTlsServer *web_tls;
 static int web_stop[2] = {-1, -1};
-static WebFields web_mounts;   // alternating: path, folder
+static Fields web_mounts;   // alternating: path, folder
 // Whether the app has middleware: its files then go through it.
 static bool web_layered = false;
-static WebFields web_caches;   // alternating: path, `cache-control`
-static WebFields web_sockets;  // websocket paths, by index
+static Fields web_caches;   // alternating: path, `cache-control`
+static Fields web_sockets;  // websocket paths, by index
 static size_t web_body_limit = WEB_BODY_LIMIT;
 
 // Connections still open, so that stopping waits for them.
@@ -470,6 +395,7 @@ typedef struct WebConnection {
     DestrierTls *tls;
     int64_t id;
     char address[64];
+    bool counted;  // among its address's (web_client_count)
     // The client of the request being answered and whether it came over
     // HTTPS, as the trusted proxies before the server say (web_behind).
     char client[64];
@@ -499,14 +425,27 @@ typedef struct WebConnection {
     bool in_message;
     WebMessage *messages;
     WebMessage *last_message;
+    size_t message_bytes;
+    bool flooded;  // more waited than WEB_QUEUE_LIMIT: it closes
+    struct WebMember *topics;  // the topics it joined, under `web_topics_lock`
     // The event loop (see there). `lock` guards the fields below it, and
     // `messages`.
     bool incomplete;  // the bytes buffered end inside a request or frame
     bool parsing;     // reading from the buffer only
     bool continued;   // "100 Continue" was sent for the request buffered
+    // The request that is arriving: when its first bytes came (0 for none),
+    // where the search for the end of its head goes on, how many bytes it
+    // has in all once its head told, and its chunked body read so far (up
+    // to `chunks_read`), all counted from `start`.
+    int64_t arriving_since;
+    size_t head_searched;
+    size_t request_length;
+    size_t chunks_read;
+    WebText chunks;
     bool ended;       // the client closed its side
     bool handshaken;  // TLS
     bool unread;      // `web_take` stopped with the buffer full: bytes may wait in the socket
+    bool pinged;      // the websocket's last ping has had no answer
     int64_t deadline; // when a quiet connection is closed (or pinged)
     pthread_mutex_t lock;
     uint32_t slot;
@@ -763,44 +702,122 @@ static void server_turn_done(void) {
 
 // ----- Topics -------------------------------------------------------------------------
 
+// A connection's membership of a topic: in the topic's list and in the
+// connection's.
 typedef struct WebMember {
-    char *topic;
+    struct WebTopic *topic;
     WebConnection *connection;
-    struct WebMember *next;
+    struct WebMember *next;  // of the topic
+    struct WebMember *previous;
+    struct WebMember *next_topic;  // of the connection
 } WebMember;
 
-static pthread_mutex_t web_topics_lock = PTHREAD_MUTEX_INITIALIZER;
-static WebMember *web_members = NULL;
+// A topic that has members, in the chain of its bucket.
+typedef struct WebTopic {
+    char *name;
+    uint64_t hash;
+    WebMember *members;
+    struct WebTopic *next;
+} WebTopic;
 
-static void web_join(WebConnection *connection, const char *topic) {
+static pthread_mutex_t web_topics_lock = PTHREAD_MUTEX_INITIALIZER;
+static WebTopic **web_topics = NULL;  // grown to keep the chains short
+static size_t web_topic_buckets = 0;
+static size_t web_topic_count = 0;
+
+static uint64_t web_text_hash(const char *text) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (const unsigned char *at = (const unsigned char *)text; *at != '\0'; at++) {
+        hash = (hash ^ *at) * 1099511628211ULL;
+    }
+    return hash;
+}
+
+// The link to the topic of this name, or to the end of its chain. Called
+// with the lock held and buckets made.
+static WebTopic **web_topic_link(const char *name, uint64_t hash) {
+    WebTopic **link = &web_topics[hash % web_topic_buckets];
+    while (*link != NULL && ((*link)->hash != hash || strcmp((*link)->name, name) != 0)) {
+        link = &(*link)->next;
+    }
+    return link;
+}
+
+static void web_topics_grow(void) {
+    size_t count = web_topic_buckets == 0 ? 64 : web_topic_buckets * 2;
+    WebTopic **buckets = calloc(count, sizeof(WebTopic *));
+    if (buckets == NULL) {
+        out_of_memory();
+    }
+    for (size_t index = 0; index < web_topic_buckets; index++) {
+        for (WebTopic *topic = web_topics[index]; topic != NULL;) {
+            WebTopic *next = topic->next;
+            topic->next = buckets[topic->hash % count];
+            buckets[topic->hash % count] = topic;
+            topic = next;
+        }
+    }
+    free(web_topics);
+    web_topics = buckets;
+    web_topic_buckets = count;
+}
+
+static void web_join(WebConnection *connection, const char *name) {
     pthread_mutex_lock(&web_topics_lock);
-    bool found = false;
-    for (WebMember *member = web_members; member != NULL && !found; member = member->next) {
-        found = member->connection == connection && strcmp(member->topic, topic) == 0;
+    for (WebMember *member = connection->topics; member != NULL; member = member->next_topic) {
+        if (strcmp(member->topic->name, name) == 0) {
+            pthread_mutex_unlock(&web_topics_lock);
+            return;
+        }
     }
-    if (!found) {
-        WebMember *member = allocate_bytes(sizeof(WebMember));
-        member->topic = copy_text(topic);
-        member->connection = connection;
-        member->next = web_members;
-        web_members = member;
+    if (web_topic_count >= web_topic_buckets) {
+        web_topics_grow();
     }
+    uint64_t hash = web_text_hash(name);
+    WebTopic **link = web_topic_link(name, hash);
+    WebTopic *topic = *link;
+    if (topic == NULL) {
+        topic = allocate_bytes(sizeof(WebTopic));
+        *topic = (WebTopic){copy_text(name), hash, NULL, NULL};
+        *link = topic;
+        web_topic_count++;
+    }
+    WebMember *member = allocate_bytes(sizeof(WebMember));
+    *member = (WebMember){topic, connection, topic->members, NULL, connection->topics};
+    if (topic->members != NULL) {
+        topic->members->previous = member;
+    }
+    topic->members = member;
+    connection->topics = member;
     pthread_mutex_unlock(&web_topics_lock);
 }
 
-// Leaves `topic`, or every topic when it is NULL.
-static void web_leave(WebConnection *connection, const char *topic) {
+// Leaves `name`, or every topic when it is NULL.
+static void web_leave(WebConnection *connection, const char *name) {
     pthread_mutex_lock(&web_topics_lock);
-    WebMember **slot = &web_members;
-    while (*slot != NULL) {
-        WebMember *member = *slot;
-        if (member->connection == connection &&
-            (topic == NULL || strcmp(member->topic, topic) == 0)) {
-            *slot = member->next;
-            free(member->topic);
-            free(member);
+    WebMember **link = &connection->topics;
+    while (*link != NULL) {
+        WebMember *member = *link;
+        WebTopic *topic = member->topic;
+        if (name != NULL && strcmp(topic->name, name) != 0) {
+            link = &member->next_topic;
+            continue;
+        }
+        *link = member->next_topic;
+        if (member->previous != NULL) {
+            member->previous->next = member->next;
         } else {
-            slot = &member->next;
+            topic->members = member->next;
+        }
+        if (member->next != NULL) {
+            member->next->previous = member->previous;
+        }
+        free(member);
+        if (topic->members == NULL) {
+            *web_topic_link(topic->name, topic->hash) = topic->next;
+            web_topic_count--;
+            free(topic->name);
+            free(topic);
         }
     }
     pthread_mutex_unlock(&web_topics_lock);
@@ -808,24 +825,32 @@ static void web_leave(WebConnection *connection, const char *topic) {
 
 static void web_want(WebConnection *connection, unsigned wanted);
 
-static void web_deliver(const char *topic, const char *text) {
+static void web_deliver(const char *name, const char *text) {
+    size_t size = strlen(name) + strlen(text) + sizeof(WebMessage);
     pthread_mutex_lock(&web_topics_lock);
-    for (WebMember *member = web_members; member != NULL; member = member->next) {
-        if (strcmp(member->topic, topic) != 0) {
-            continue;
-        }
+    WebTopic *topic =
+        web_topic_buckets == 0 ? NULL : *web_topic_link(name, web_text_hash(name));
+    for (WebMember *member = topic == NULL ? NULL : topic->members; member != NULL;
+         member = member->next) {
         WebConnection *connection = member->connection;
-        WebMessage *message = allocate_bytes(sizeof(WebMessage));
-        message->topic = copy_text(topic);
-        message->text = copy_text(text);
-        message->next = NULL;
         pthread_mutex_lock(&connection->lock);
-        if (connection->last_message == NULL) {
-            connection->messages = message;
+        if (connection->flooded || connection->message_bytes + size > WEB_QUEUE_LIMIT) {
+            // It reads too slowly for what its topics say: it is closed
+            // rather than left to fill the memory.
+            connection->flooded = true;
         } else {
-            connection->last_message->next = message;
+            WebMessage *message = allocate_bytes(sizeof(WebMessage));
+            message->topic = copy_text(name);
+            message->text = copy_text(text);
+            message->next = NULL;
+            if (connection->last_message == NULL) {
+                connection->messages = message;
+            } else {
+                connection->last_message->next = message;
+            }
+            connection->last_message = message;
+            connection->message_bytes += size;
         }
-        connection->last_message = message;
         pthread_mutex_unlock(&connection->lock);
         web_want(connection, WEB_WANT_TOPIC);
     }
@@ -922,16 +947,6 @@ static bool web_send_text(WebConnection *connection, WebText *text) {
     return web_send(connection, text->bytes, text->length);
 }
 
-// Whether the socket has bytes to read now.
-static bool web_readable_now(WebConnection *connection) {
-    struct pollfd watch = {connection->socket, POLLIN, 0};
-    int ready;
-    do {
-        ready = poll(&watch, 1, 0);
-    } while (ready < 0 && errno == EINTR);
-    return ready > 0;
-}
-
 // The most a connection's buffer holds: enough for the largest request
 // allowed. What is beyond waits in the socket until the buffer is read.
 static size_t web_buffer_most(void) {
@@ -973,14 +988,12 @@ static bool web_take(WebConnection *connection) {
         size_t room = connection->capacity - connection->end;
         long received;
         if (connection->tls != NULL) {
-            // Mbed TLS reads a whole record, waiting (SO_RCVTIMEO at most)
-            // for the rest of one that has started to arrive.
-            if (destrier_tls_pending(connection->tls) == 0 && !web_readable_now(connection)) {
-                break;
-            }
             received = destrier_tls_receive(connection->tls,
                                           (unsigned char *)connection->buffer + connection->end,
                                           room);
+            if (received == -2) {
+                break;  // the rest of a record has not come
+            }
         } else {
             do {
                 received = (long)recv(connection->socket, connection->buffer + connection->end,
@@ -1069,6 +1082,14 @@ static const char *web_header(WebRequest *request, const char *name) {
         }
     }
     return NULL;
+}
+
+static int web_header_count(WebRequest *request, const char *name) {
+    int count = 0;
+    for (size_t index = 0; index < request->header_count; index++) {
+        count += strcmp(request->names[index], name) == 0;
+    }
+    return count;
 }
 
 // Item `from_last` (1 for the last) of a comma-separated list, or the first
@@ -1239,51 +1260,65 @@ static void web_refuse(WebConnection *connection, int status, const char *reason
     free(text.bytes);
 }
 
-// Reads a chunked body.
-static bool web_read_chunks(WebConnection *connection, WebText *body, int *status) {
+// Reads what has come of a chunked body, from where the last call stopped:
+// the chunks that are whole go to `connection->chunks`, so a body that
+// comes in many pieces is read once. True once the body is whole.
+static bool web_read_chunks(WebConnection *connection, size_t request_start, int *status) {
+    WebText *body = &connection->chunks;
     for (;;) {
-        char *line_end;
-        for (;;) {
-            line_end = memmem(connection->buffer + connection->start, web_buffered(connection),
-                              "\r\n", 2);
-            if (line_end != NULL) {
-                break;
-            }
-            if (web_buffered(connection) > 1024 || !web_fill(connection)) {
-                *status = 400;
-                return false;
-            }
-        }
+        connection->chunks_read = connection->start - request_start;
         char *line = connection->buffer + connection->start;
+        char *line_end = memmem(line, web_buffered(connection), "\r\n", 2);
+        if (line_end == NULL) {
+            if (web_buffered(connection) > 1024) {
+                *status = 400;
+            } else {
+                web_fill(connection);
+            }
+            return false;
+        }
         size_t size = 0;
-        bool digits = false;
-        for (char *at = line; at < line_end && web_hex(*at) >= 0; at++) {
+        char *at = line;
+        for (; at < line_end && web_hex(*at) >= 0; at++) {
             size = size * 16 + (size_t)web_hex(*at);
-            digits = true;
             if (size > web_body_limit) {
                 *status = 413;
                 return false;
             }
         }
-        if (!digits) {
+        // After the size, only an extension (`;name=value`).
+        char *after = at;
+        while (after < line_end && (*after == ' ' || *after == '\t')) {
+            after++;
+        }
+        if (at == line || (after < line_end && *after != ';') ||
+            memchr(line, '\n', (size_t)(line_end - line)) != NULL) {
             *status = 400;
             return false;
         }
-        connection->start += (size_t)(line_end - line) + 2;
+        size_t head = (size_t)(line_end - line) + 2;
         if (size == 0) {
             // Trailers, up to the empty line.
+            size_t trailers = 0;
             for (;;) {
-                char *end;
-                while ((end = memmem(connection->buffer + connection->start,
-                                     web_buffered(connection), "\r\n", 2)) == NULL) {
-                    if (web_buffered(connection) > WEB_HEAD_LIMIT || !web_fill(connection)) {
+                char *from = connection->buffer + connection->start + head;
+                char *end = memmem(from, web_buffered(connection) - head, "\r\n", 2);
+                if (end == NULL) {
+                    if (web_buffered(connection) > WEB_HEAD_LIMIT) {
                         *status = 400;
-                        return false;
+                    } else {
+                        web_fill(connection);
                     }
+                    return false;
                 }
-                bool empty = end == connection->buffer + connection->start;
-                connection->start = (size_t)(end - connection->buffer) + 2;
-                if (empty) {
+                head += (size_t)(end - from) + 2;
+                trailers += (size_t)(end - from);
+                if (trailers > WEB_HEAD_LIMIT) {
+                    *status = 400;
+                    return false;
+                }
+                if (end == from) {
+                    connection->start += head;
                     return true;
                 }
             }
@@ -1292,46 +1327,96 @@ static bool web_read_chunks(WebConnection *connection, WebText *body, int *statu
             *status = 413;
             return false;
         }
-        if (!web_need(connection, size + 2)) {
+        if (!web_need(connection, head + size + 2)) {
+            return false;
+        }
+        if (memcmp(line + head + size, "\r\n", 2) != 0) {
             *status = 400;
             return false;
         }
-        web_add(body, connection->buffer + connection->start, size);
-        connection->start += size + 2;
+        web_add(body, line + head, size);
+        connection->start += head + size + 2;
     }
+}
+
+// Whether the bytes are a token, as HTTP names methods and headers: letters,
+// digits and some signs, no spaces.
+static bool web_is_token(const char *bytes, size_t length) {
+    for (size_t index = 0; index < length; index++) {
+        unsigned char byte = (unsigned char)bytes[index];
+        bool word = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') ||
+                    (byte >= '0' && byte <= '9');
+        if (!word && (byte == '\0' || strchr("!#$%&'*+-.^_`|~", byte) == NULL)) {
+            return false;
+        }
+    }
+    return length > 0;
+}
+
+// Whether a header's value or a request's target holds no control characters
+// (a tab may stand in a value).
+static bool web_is_plain(const char *bytes, size_t length, bool tabs) {
+    for (size_t index = 0; index < length; index++) {
+        unsigned char byte = (unsigned char)bytes[index];
+        if ((byte < 0x20 && !(tabs && byte == '\t')) || byte == 0x7F) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Reads the next request from the buffer. Returns 1, 0 when the buffer
 // does not hold all of it yet, or an HTTP status to refuse it with.
+//
+// What two programs could read differently (a proxy before the server, and
+// the server) is refused, never guessed at: a request hidden in another's
+// body would otherwise pass the proxy unseen. So: one `content-length` or
+// one `transfer-encoding: chunked`, never both, no space before a colon, no
+// bare line breaks.
 static int web_parse_request(WebConnection *connection, WebRequest *request) {
     char *head_end;
+    if (connection->request_length > web_buffered(connection)) {
+        // The head said how long it is: nothing to read again until then.
+        web_fill(connection);
+        return 0;
+    }
     for (;;) {
         // Empty lines before a request are allowed.
         while (web_buffered(connection) >= 2 &&
                memcmp(connection->buffer + connection->start, "\r\n", 2) == 0) {
             connection->start += 2;
+            connection->head_searched = 0;
         }
-        head_end = web_buffered(connection) == 0
+        size_t searched = connection->head_searched;
+        head_end = web_buffered(connection) <= searched
                        ? NULL
-                       : memmem(connection->buffer + connection->start, web_buffered(connection),
-                                "\r\n\r\n", 4);
+                       : memmem(connection->buffer + connection->start + searched,
+                                web_buffered(connection) - searched, "\r\n\r\n", 4);
         if (head_end != NULL) {
             break;
         }
         if (web_buffered(connection) > WEB_HEAD_LIMIT) {
             return 431;
         }
+        connection->head_searched =
+            web_buffered(connection) > 3 ? web_buffered(connection) - 3 : 0;
         web_fill(connection);
         return 0;
     }
     char *head = connection->buffer + connection->start;
     size_t head_length = (size_t)(head_end - head) + 4;
+    size_t request_start = connection->start;
+    if (head_length > WEB_HEAD_LIMIT) {
+        return 431;
+    }
     // The request line.
     char *line_end = memmem(head, head_length, "\r\n", 2);
     char *first_space = memchr(head, ' ', (size_t)(line_end - head));
     char *second_space =
         first_space == NULL ? NULL : memchr(first_space + 1, ' ', (size_t)(line_end - first_space - 1));
-    if (first_space == NULL || second_space == NULL || first_space == head) {
+    if (first_space == NULL || second_space == NULL ||
+        !web_is_token(head, (size_t)(first_space - head)) ||
+        !web_is_plain(first_space, (size_t)(line_end - first_space), false)) {
         return 400;
     }
     request->method = web_copy(head, (size_t)(first_space - head));
@@ -1391,6 +1476,10 @@ static int web_parse_request(WebConnection *connection, WebRequest *request) {
         if (request->names == NULL || request->values == NULL) {
             out_of_memory();
         }
+        if (!web_is_token(at, (size_t)(colon - at)) ||
+            !web_is_plain(value, (size_t)(value_end - value), true)) {
+            return 400;
+        }
         char *name = web_copy(at, (size_t)(colon - at));
         for (char *letter = name; *letter != '\0'; letter++) {
             *letter = (char)tolower((unsigned char)*letter);
@@ -1408,7 +1497,15 @@ static int web_parse_request(WebConnection *connection, WebRequest *request) {
     // The body.
     const char *encoding = web_header(request, "transfer-encoding");
     const char *length_text = web_header(request, "content-length");
-    bool chunked = encoding != NULL && web_has_token(encoding, "chunked");
+    if (web_header_count(request, "content-length") + web_header_count(request, "transfer-encoding") >
+            1 ||
+        web_header_count(request, "host") > 1 || (encoding != NULL && connection->http10)) {
+        return 400;
+    }
+    if (encoding != NULL && strcasecmp(encoding, "chunked") != 0) {
+        return 501;
+    }
+    bool chunked = encoding != NULL;
     size_t length = 0;
     if (!chunked && length_text != NULL) {
         char *end;
@@ -1429,17 +1526,21 @@ static int web_parse_request(WebConnection *connection, WebRequest *request) {
         connection->continued = true;
     }
     if (chunked) {
-        WebText body = {0};
         int status = 0;
-        if (!web_read_chunks(connection, &body, &status)) {
-            free(body.bytes);
+        if (connection->chunks_read > 0) {
+            connection->start = request_start + connection->chunks_read;
+        }
+        if (!web_read_chunks(connection, request_start, &status)) {
             return status;
         }
+        WebText body = connection->chunks;
+        connection->chunks = (WebText){0};
         request->body = body.bytes == NULL ? copy_text("") : body.bytes;
         request->body_length = body.length;
     } else {
         if (!web_need(connection, length)) {
-            return 400;
+            connection->request_length = head_length + length;
+            return 0;
         }
         // Read where it is: the buffer moves only once the request has
         // been answered.
@@ -1463,9 +1564,11 @@ static int web_read_request(WebConnection *connection, WebRequest *request) {
         memset(request, 0, sizeof *request);
         return 0;
     }
-    if (read == 1) {
-        connection->continued = false;
-    }
+    connection->continued = false;
+    connection->arriving_since = 0;
+    connection->head_searched = 0;
+    connection->request_length = 0;
+    connection->chunks_read = 0;
     return read;
 }
 
@@ -1473,6 +1576,11 @@ static int web_read_request(WebConnection *connection, WebRequest *request) {
 
 // Gives `text` to the program's answer function; NULL when it panicked.
 static String *web_call_string(String *argument);
+static void web_client_network(const char *address, char network[64]);
+static int web_client_most = 1000;  // 0 for no limit
+// How long a page rendered for everyone is kept (`Server(page_cache = ...)`),
+// in nanoseconds: 0 for not at all.
+static int64_t web_page_cache_time = 0;
 
 static String *web_call(WebText *text) {
     return web_call_string(destrier_string_new(text->bytes == NULL ? "" : text->bytes,
@@ -1538,6 +1646,7 @@ static const char *web_reason(int status) {
     case 413: return "Content Too Large";
     case 431: return "Request Header Fields Too Large";
     case 500: return "Internal Server Error";
+    case 501: return "Not Implemented";
     case 505: return "HTTP Version Not Supported";
     default: return "Error";
     }
@@ -1611,7 +1720,9 @@ static bool web_send_two(WebConnection *connection, const char *first, size_t fi
     return true;
 }
 
-// Adds a header line, leaving out line breaks a value could smuggle in.
+// Adds a header line. A line break in the value, which could start another
+// header, is written as a space (left out, it could join what it parted:
+// `/\r/evil.com` must not become `//evil.com`).
 static void web_add_header(WebText *text, const char *name, size_t name_length,
                            const char *value, size_t value_length) {
     // The usual case: nothing to leave out.
@@ -1633,9 +1744,7 @@ static void web_add_header(WebText *text, const char *name, size_t name_length,
     web_add(text, ": ", 2);
     for (size_t index = 0; index < value_length; index++) {
         char letter = value[index];
-        if (letter != '\r' && letter != '\n') {
-            web_add(text, &letter, 1);
-        }
+        web_add(text, letter == '\r' || letter == '\n' ? " " : &letter, 1);
     }
     web_add(text, "\r\n", 2);
 }
@@ -1674,12 +1783,16 @@ static void web_head_start(WebHead *head, int64_t status, const char *reason,
     status_line[10] = (char)('0' + status / 10 % 10);
     status_line[11] = (char)('0' + status % 10);
     web_add(&head->text, status_line, sizeof status_line - 1);
-    web_add(&head->text, reason, reason_length);
+    if (web_is_plain(reason, reason_length, true)) {
+        web_add(&head->text, reason, reason_length);
+    }
     web_add(&head->text, "\r\n", 2);
 }
 
 // Adds a header the app gave, but not those the server writes itself.
-// Several values of one header (cookies) come joined by newlines.
+// Several cookies come joined by newlines (`with_cookie`, which takes line
+// breaks out of their values); in any other header a newline is no more than
+// a space.
 static void web_head_header(WebHead *head, const char *name, size_t name_length,
                             const char *value, size_t value_length) {
     if ((name_length == 14 && strncasecmp(name, "content-length", 14) == 0) ||
@@ -1690,6 +1803,10 @@ static void web_head_header(WebHead *head, const char *name, size_t name_length,
     }
     if (name_length == 6 && strncasecmp(name, "server", 6) == 0) {
         head->has_server = true;
+    }
+    if (name_length != 10 || strncasecmp(name, "set-cookie", 10) != 0) {
+        web_add_header(&head->text, name, name_length, value, value_length);
+        return;
     }
     const char *piece = value;
     const char *value_end = value + value_length;
@@ -1744,10 +1861,10 @@ static int web_send_response(WebConnection *connection, String *response, bool k
     const char *end = response->bytes + response->length;
     const char *status_text, *reason, *headers, *body;
     size_t status_length, reason_length, headers_length, body_length;
-    if (!web_read_field(&at, end, &status_text, &status_length) ||
-        !web_read_field(&at, end, &reason, &reason_length) ||
-        !web_read_field(&at, end, &headers, &headers_length) ||
-        !web_read_field(&at, end, &body, &body_length)) {
+    if (!field_next(&at, end, &status_text, &status_length) ||
+        !field_next(&at, end, &reason, &reason_length) ||
+        !field_next(&at, end, &headers, &headers_length) ||
+        !field_next(&at, end, &body, &body_length)) {
         web_refuse(connection, 500, "Internal Server Error");
         return 500;
     }
@@ -1759,15 +1876,12 @@ static int web_send_response(WebConnection *connection, String *response, bool k
     const char *headers_end = headers + headers_length;
     const char *name, *value;
     size_t name_length, value_length;
-    while (web_read_field(&header_at, headers_end, &name, &name_length) &&
-           web_read_field(&header_at, headers_end, &value, &value_length)) {
+    while (field_next(&header_at, headers_end, &name, &name_length) &&
+           field_next(&header_at, headers_end, &value, &value_length)) {
         web_head_header(&head, name, name_length, value, value_length);
     }
     return web_head_send(connection, &head, body, body_length, keep_alive);
 }
-
-static bool web_multipart(const char *type, const char *body, size_t length, WebText *parts,
-                          char ***files, size_t *file_count);
 
 // The request as fields, for a websocket's "open" event.
 static void web_request_text(WebConnection *connection, WebRequest *request, WebText *text) {
@@ -1811,23 +1925,9 @@ static void web_request_text(WebConnection *connection, WebRequest *request, Web
     }
     web_field(text, headers.bytes == NULL ? "" : headers.bytes, headers.length);
     free(headers.bytes);
-    // A multipart form is read here, where its files' bytes are still
-    // bytes: its fields go apart, its files to temporary files.
-    WebText parts = {0};
-    const char *type = web_header(request, "content-type");
-    bool multipart = type != NULL && strncasecmp(type, "multipart/form-data", 19) == 0 &&
-                     web_multipart(type, request->body, request->body_length, &parts,
-                                   &connection->uploads, &connection->upload_count);
-    if (multipart) {
-        web_field(text, "", 0);
-    } else {
-        web_field_bytes(text, request->body, request->body_length);
-    }
+    web_field_bytes(text, request->body, request->body_length);
     web_field_c(text, connection->client);
     web_field_c(text, connection->secure ? "https" : "http");
-    web_field_c(text, multipart ? "1" : "");
-    web_field(text, parts.bytes == NULL ? "" : parts.bytes, parts.length);
-    free(parts.bytes);
 }
 
 static void web_delete_uploads(WebConnection *connection) {
@@ -2173,6 +2273,25 @@ static WebSniffed web_sniff(const unsigned char *bytes, size_t length) {
     return found;
 }
 
+// How many parts a multipart/form-data body seems to have, without reading
+// them.
+static size_t web_multipart_count(const char *type, const char *body, size_t length) {
+    char *boundary = web_parameter(type, strlen(type), "boundary");
+    size_t count = 0;
+    if (boundary != NULL && boundary[0] != '\0' && strlen(boundary) <= 200) {
+        char delimiter[256];
+        int delimiter_length = snprintf(delimiter, sizeof delimiter, "\r\n--%s", boundary);
+        const char *end = body + length;
+        const char *at = body;
+        while ((at = memmem(at, (size_t)(end - at), delimiter, (size_t)delimiter_length)) != NULL) {
+            count++;
+            at += delimiter_length;
+        }
+    }
+    free(boundary);
+    return count;
+}
+
 // Reads a multipart/form-data body into fields: for each part its name,
 // "text" or "file", and its text, or for a file its name, media type, size,
 // the temporary file holding it (added to `files`), and what its bytes say:
@@ -2376,7 +2495,7 @@ static size_t web_state_arguments(String *text, char **items, size_t *lengths, s
     size_t count = 0;
     const char *bytes;
     size_t length;
-    while (count < room && web_read_field(&at, end, &bytes, &length)) {
+    while (count < room && field_next(&at, end, &bytes, &length)) {
         items[count] = web_copy(bytes, length);
         lengths[count] = length;
         count++;
@@ -2617,6 +2736,7 @@ static void web_delete_test_uploads(void) {
 // the memory session store, and reading forms and basic auth for `app.test`.
 // Arguments and results are fields.
 static void web_state_file(char *call, bool pages, WebText *out);
+static void web_state_parts(const char *call_text, WebText *out);
 #ifdef DESTRIER_FRONTEND
 static const WebEmbedded *web_embedded(const char *path);
 #endif
@@ -2633,7 +2753,9 @@ String *destrier_server_state(String *operation, String *arguments) {
         }
         return web_jobs_state(name, arguments);
     }
-    if (strcmp(name, "file") == 0) {
+    if (strcmp(name, "parts") == 0) {
+        web_state_parts(items[0], &out);
+    } else if (strcmp(name, "file") == 0) {
         web_state_file(items[0], items[1][0] == '1', &out);
     } else if (strcmp(name, "scripts") == 0) {
 #ifdef DESTRIER_FRONTEND
@@ -2653,6 +2775,15 @@ String *destrier_server_state(String *operation, String *arguments) {
         web_layered = true;
     } else if (strcmp(name, "personal") == 0) {
         web_personal_pages = true;
+    } else if (strcmp(name, "network") == 0) {
+        // What limits count an address as.
+        char network[64];
+        web_client_network(items[0], network);
+        web_add_c(&out, network);
+    } else if (strcmp(name, "connections") == 0) {
+        web_client_most = atoi(items[0]);
+    } else if (strcmp(name, "page_cache") == 0) {
+        web_page_cache_time = atoll(items[0]) * 1000000;
     } else if (strcmp(name, "proxies") == 0) {
         web_proxies = atoi(items[0]);
     } else if (strcmp(name, "behind") == 0) {
@@ -2844,7 +2975,7 @@ String *destrier_server_state(String *operation, String *arguments) {
                 decoded[written++] = (unsigned char)(group >> bits);
             }
         }
-        if (fits) {
+        if (fits && destrier_utf8_valid((const char *)decoded, written)) {
             web_field(&out, (const char *)decoded, written);
         }
         free(decoded);
@@ -2930,6 +3061,9 @@ typedef struct WebFile {
     bool varies;        // whether it is sent compressed depends on the client
     bool guarded;       // the browser takes it for what its name says
     bool picture;       // it runs no script
+    bool ranges;        // parts of it may be asked for
+    long long from;     // where the part sent (206) starts
+    long long whole;    // the file's length, when `length` is a part's
 } WebFile;
 
 // Whether the client takes gzip (`accept-encoding`).
@@ -3011,13 +3145,25 @@ static bool web_send_file_head(WebConnection *connection, WebRequest *request, W
         // Another tag: a cache tells the two apart.
         snprintf(file->tag + strlen(file->tag), sizeof file->tag - strlen(file->tag), "-gzip");
     }
-    if (file->status == 200 && web_has_file(request, file->tag, file->modified)) {
+    if ((file->status == 200 || file->status == 206) && web_has_file(request, file->tag, file->modified)) {
         file->status = 304;
     }
     WebText head = {0};
-    web_add_format(&head, "HTTP/1.1 %d %s\r\n", file->status, file->status == 200 ? "OK"
-                                                       : file->status == 304 ? "Not Modified"
-                                                                             : "Not Found");
+    web_add_format(&head, "HTTP/1.1 %d %s\r\n", file->status,
+                   file->status == 200   ? "OK"
+                   : file->status == 206 ? "Partial Content"
+                   : file->status == 304 ? "Not Modified"
+                   : file->status == 416 ? "Range Not Satisfiable"
+                                         : "Not Found");
+    if (file->status == 206) {
+        web_add_format(&head, "content-range: bytes %lld-%lld/%lld\r\n", file->from,
+                       file->from + file->length - 1, file->whole);
+    } else if (file->status == 416) {
+        web_add_format(&head, "content-range: bytes */%lld\r\n", file->whole);
+    }
+    if (file->ranges && file->status != 304) {
+        web_add_c(&head, "accept-ranges: bytes\r\n");
+    }
     if (file->status != 304) {
         web_add_format(&head, "content-type: %s\r\ncontent-length: %lld\r\n", file->media,
                        file->length);
@@ -3025,7 +3171,7 @@ static bool web_send_file_head(WebConnection *connection, WebRequest *request, W
             web_add_c(&head, "content-encoding: gzip\r\n");
         }
     }
-    if (file->status == 200 || file->status == 304) {
+    if (file->status == 200 || file->status == 206 || file->status == 304) {
         web_add_format(&head, "etag: \"%s\"\r\n", file->tag);
     }
     const char *rule = web_cache_rule(request->path);
@@ -3571,6 +3717,82 @@ static int web_renderer_ask(WebRenderer *renderer, const char *path, const WebTe
     }
 }
 
+// Pages rendered a moment ago, for who asks for the same one in the same
+// language (`Server(page_cache = ...)`). Never used for personal pages.
+typedef struct WebKeptPage {
+    char *key;
+    uint64_t hash;
+    char *text;
+    size_t length;
+    int64_t until;
+    struct WebKeptPage *next;
+} WebKeptPage;
+
+#define WEB_PAGE_BUCKETS 256
+#define WEB_PAGE_CACHE_BYTES (64 << 20)
+static pthread_mutex_t web_pages_lock = PTHREAD_MUTEX_INITIALIZER;
+static WebKeptPage *web_kept_pages[WEB_PAGE_BUCKETS];
+static size_t web_kept_bytes = 0;
+
+// A copy of the page kept under `key`, or NULL.
+static char *web_page_kept(const char *key, size_t *length) {
+    uint64_t hash = web_text_hash(key);
+    char *copy = NULL;
+    pthread_mutex_lock(&web_pages_lock);
+    for (WebKeptPage *page = web_kept_pages[hash % WEB_PAGE_BUCKETS]; page != NULL;
+         page = page->next) {
+        if (page->hash == hash && strcmp(page->key, key) == 0 && page->until > now()) {
+            copy = allocate_bytes(page->length + 1);
+            memcpy(copy, page->text, page->length);
+            copy[page->length] = '\0';
+            *length = page->length;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&web_pages_lock);
+    return copy;
+}
+
+// Keeps a page, and forgets those whose time passed. Once the cache is full of
+// pages still in their time, others are not kept.
+static void web_page_keep(const char *key, const char *text, size_t length) {
+    uint64_t hash = web_text_hash(key);
+    int64_t moment = now();
+    size_t size = length + strlen(key) + sizeof(WebKeptPage);
+    pthread_mutex_lock(&web_pages_lock);
+    static int64_t swept = 0;
+    bool all = moment - swept > web_page_cache_time;
+    for (size_t index = 0; index < WEB_PAGE_BUCKETS; index++) {
+        if (!all && index != hash % WEB_PAGE_BUCKETS) {
+            continue;
+        }
+        WebKeptPage **link = &web_kept_pages[index];
+        while (*link != NULL) {
+            WebKeptPage *page = *link;
+            if (page->until <= moment || (page->hash == hash && strcmp(page->key, key) == 0)) {
+                *link = page->next;
+                web_kept_bytes -= page->length + strlen(page->key) + sizeof(WebKeptPage);
+                free(page->key);
+                free(page->text);
+                free(page);
+            } else {
+                link = &page->next;
+            }
+        }
+    }
+    if (all) {
+        swept = moment;
+    }
+    if (web_kept_bytes + size <= WEB_PAGE_CACHE_BYTES) {
+        WebKeptPage *page = allocate_bytes(sizeof(WebKeptPage));
+        *page = (WebKeptPage){copy_text(key), hash, web_copy(text, length), length,
+                              moment + web_page_cache_time, web_kept_pages[hash % WEB_PAGE_BUCKETS]};
+        web_kept_pages[hash % WEB_PAGE_BUCKETS] = page;
+        web_kept_bytes += size;
+    }
+    pthread_mutex_unlock(&web_pages_lock);
+}
+
 // Runs the renderer for `path`, as `request` asked for it; its output, or
 // NULL when it failed or took too long. The page's fetches to this server
 // carry the request's `accept-language` and `language` cookie, which the
@@ -3599,6 +3821,19 @@ static char *web_render(const char *path, WebRequest *request, size_t *length) {
         web_add(&forwarded, cookie, cookie_length);
         web_add(&forwarded, "\n", 1);
     }
+    WebText key = {0};
+    bool keep = web_page_cache_time > 0 && !web_personal_pages;
+    if (keep) {
+        web_add_format(&key, "%s\n", path);
+        web_add(&key, forwarded.bytes == NULL ? "" : forwarded.bytes, forwarded.length);
+        web_add(&key, "", 1);
+        char *kept = web_page_kept(key.bytes, length);
+        if (kept != NULL) {
+            free(key.bytes);
+            free(forwarded.bytes);
+            return kept;
+        }
+    }
     struct timespec started;
     clock_gettime(CLOCK_MONOTONIC, &started);
     long long deadline =
@@ -3623,7 +3858,12 @@ static char *web_render(const char *path, WebRequest *request, size_t *length) {
         fprintf(stderr, "server: rendering %s failed%s: served as built\n", path,
                 at >= deadline ? " (it took too long)" : "");
         free(output.bytes);
+        free(key.bytes);
         return NULL;
+    }
+    if (keep) {
+        web_page_keep(key.bytes, output.bytes == NULL ? "" : output.bytes, output.length);
+        free(key.bytes);
     }
     if (output.bytes == NULL) {
         output.bytes = calloc(1, 1);
@@ -4050,18 +4290,117 @@ static int web_frontend_file(WebConnection *connection, WebRequest *request, boo
 }
 #endif
 
-// Sends what is left of an open file.
-static void web_send_open_file(WebConnection *connection, int descriptor) {
+// Sends `length` bytes of an open file, from where it stands. A file that got
+// shorter ends the connection: its head promised more.
+static void web_send_open_file(WebConnection *connection, int descriptor, long long length) {
+#ifdef __linux__
+    // From the file to the socket without coming through here.
+    while (connection->tls == NULL && !connection->failed && length > 0) {
+        size_t most = length > (1 << 30) ? (size_t)1 << 30 : (size_t)length;
+        ssize_t sent = sendfile(connection->socket, descriptor, NULL, most);
+        if (sent < 0 && errno == EINTR) {
+            continue;
+        }
+        if (sent < 0 && (errno == EINVAL || errno == ENOSYS)) {
+            break;  // not from this kind of file
+        }
+        if (sent <= 0) {
+            connection->failed = true;
+            return;
+        }
+        length -= sent;
+    }
+#endif
     char chunk[65536];
-    for (;;) {
-        ssize_t got = read(descriptor, chunk, sizeof chunk);
+    while (length > 0 && !connection->failed) {
+        size_t most = length > (long long)sizeof chunk ? sizeof chunk : (size_t)length;
+        ssize_t got = read(descriptor, chunk, most);
         if (got < 0 && errno == EINTR) {
             continue;
         }
-        if (got <= 0 || !web_send(connection, chunk, (size_t)got)) {
-            break;
+        if (got <= 0) {
+            connection->failed = true;
+            return;
+        }
+        web_send(connection, chunk, (size_t)got);
+        length -= got;
+    }
+}
+
+// Whether `path` is in `folder` once their links are followed: a link out of
+// a served folder serves nothing.
+static bool web_inside(const char *folder, const char *path) {
+#ifdef DESTRIER_WINDOWS
+    (void)folder;
+    (void)path;
+    return true;
+#else
+    char *root = realpath(folder, NULL);
+    char *real = realpath(path, NULL);
+    bool inside = false;
+    if (root != NULL && real != NULL) {
+        size_t length = strlen(root);
+        while (length > 0 && root[length - 1] == '/') {
+            length--;
+        }
+        inside = strncmp(real, root, length) == 0 && real[length] == '/';
+    }
+    free(root);
+    free(real);
+    return inside;
+#endif
+}
+
+// What a request's `range` asks of a file (RFC 9110): one range of bytes,
+// which sets `from` and `length`. 206 then, 416 when the file has none of it,
+// and 200 for the whole file: without the header, for several ranges, or
+// when `if-range` names another version of the file.
+static int web_range(WebRequest *request, const WebFile *file, long long *from,
+                     long long *length) {
+    const char *range = web_header(request, "range");
+    if (range == NULL || strncasecmp(range, "bytes=", 6) != 0 || strchr(range, ',') != NULL) {
+        return 200;
+    }
+    const char *version = web_header(request, "if-range");
+    if (version != NULL) {
+        size_t tag_length = strlen(file->tag);
+        bool same = version[0] == '"' ? strncmp(version + 1, file->tag, tag_length) == 0 &&
+                                            strcmp(version + 1 + tag_length, "\"") == 0
+                                      : strcmp(version, file->modified) == 0;
+        if (!same) {
+            return 200;
         }
     }
+    const char *at = range + 6;
+    size_t first_digits = strspn(at, "0123456789");
+    const char *dash = at + first_digits;
+    size_t last_digits = *dash == '-' ? strspn(dash + 1, "0123456789") : 0;
+    if (*dash != '-' || dash[1 + last_digits] != '\0' || first_digits + last_digits == 0 ||
+        first_digits > 18 || last_digits > 18) {
+        return 200;
+    }
+    long long size = file->length;
+    long long first = first_digits > 0 ? strtoll(at, NULL, 10) : 0;
+    long long last = last_digits > 0 ? strtoll(dash + 1, NULL, 10) : size - 1;
+    if (first_digits == 0) {
+        // The last bytes of the file.
+        if (last == 0) {
+            return 416;
+        }
+        first = last < size ? size - last : 0;
+        last = size - 1;
+    } else if (last_digits > 0 && last < first) {
+        return 200;
+    }
+    if (first >= size) {
+        return 416;
+    }
+    if (last >= size) {
+        last = size - 1;
+    }
+    *from = first;
+    *length = last - first + 1;
+    return 206;
 }
 
 // Serves a file from a folder given in `files`, when the path is under one
@@ -4104,7 +4443,11 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
         }
         const char *end = strchr(at, '/');
         size_t length = end == NULL ? strlen(at) : (size_t)(end - at);
-        if ((length == 2 && strncmp(at, "..", 2) == 0) || memchr(at, '\\', length) != NULL) {
+        // Nor hidden files (`.env`, `.git`), but for the folder where the
+        // web keeps what others look for (RFC 8615).
+        bool hidden = length > 0 && at[0] == '.' &&
+                      !(length == 11 && strncmp(at, ".well-known", 11) == 0);
+        if (hidden || memchr(at, '\\', length) != NULL) {
             return false;
         }
         at += length;
@@ -4123,6 +4466,11 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
         if (descriptor >= 0) {
             close(descriptor);
         }
+        free(file.bytes);
+        return false;
+    }
+    if (!web_inside(web_mounts.items[best + 1], file.bytes)) {
+        close(descriptor);
         free(file.bytes);
         return false;
     }
@@ -4149,7 +4497,7 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
         S_ISREG(packed_information.st_mode) &&
         packed_information.st_mtime >= information.st_mtime) {
         sending.varies = true;
-        if (web_accepts_gzip(request)) {
+        if (web_accepts_gzip(request) && web_header(request, "range") == NULL) {
             sending.packed = true;
             sending.length = (long long)packed_information.st_size;
             int plain = descriptor;
@@ -4160,8 +4508,19 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
     if (packed >= 0) {
         close(packed);
     }
+    long long from = 0;
+    sending.whole = sending.length;
+    sending.ranges = true;
+    sending.status = web_range(request, &sending, &from, &sending.length);
+    sending.from = from;
+    if (sending.status == 416) {
+        sending.length = 0;
+    } else if (sending.status == 206 && lseek(descriptor, (off_t)from, SEEK_SET) < 0) {
+        sending.status = 200;
+        sending.length = sending.whole;
+    }
     bool sent = web_send_file_head(connection, request, &sending, keep_alive) &&
-                sending.status != 304;
+                sending.status != 304 && sending.status != 416;
     free(file.bytes);
     if (connection->holding != NULL) {
         connection->holding->descriptor = descriptor;
@@ -4170,7 +4529,7 @@ static bool web_static(WebConnection *connection, WebRequest *request, bool keep
         return true;
     }
     if (sent && !connection->head_only) {
-        web_send_open_file(connection, descriptor);
+        web_send_open_file(connection, descriptor, sending.length);
     }
     close(descriptor);
     *status = sending.status;
@@ -4190,15 +4549,15 @@ bool destrier_server_stream(int64_t connection_word, String *text) {
     }
     if (!connection->stream_started) {
         connection->stream_started = true;
-        WebFields head = web_fields(text->bytes, (size_t)text->length);
+        Fields head = fields_of(text->bytes, (size_t)text->length);
         WebText out = {0};
-        int status = atoi(web_field_at(&head, 0));
+        int status = atoi(field_at(&head, 0));
         if (status < 100 || status > 999) {
             status = 200;
         }
-        const char *reason = web_field_at(&head, 2);
+        const char *reason = field_at(&head, 2);
         web_add_format(&out, "HTTP/1.1 %d %s\r\n", status, reason[0] != '\0' ? reason : "OK");
-        const char *media = web_field_at(&head, 1);
+        const char *media = field_at(&head, 1);
         web_add_header(&out, "content-type", 12, media, strlen(media));
         if (!connection->http10) {
             web_add_c(&out, "transfer-encoding: chunked\r\n");
@@ -4208,7 +4567,7 @@ bool destrier_server_stream(int64_t connection_word, String *text) {
         web_add(&out, "\r\n", 2);
         bool sent = web_send_text(connection, &out);
         free(out.bytes);
-        web_fields_free(&head);
+        fields_free(&head);
         return sent;
     }
     if (text->length == 0 || connection->head_only) {
@@ -4313,6 +4672,9 @@ static int web_parse_frame(WebConnection *connection, char **payload, size_t *le
     if (!masked) {
         return -1;  // clients must mask what they send
     }
+    if (opcode >= 8 && (size > 125 || !*final)) {
+        return -1;  // pings, pongs and closes are short and whole
+    }
     if (size > WEB_MESSAGE_LIMIT) {
         return -2;
     }
@@ -4381,40 +4743,40 @@ static bool web_socket_event(WebConnection *connection, size_t index, const char
 
 static bool web_socket_apply(WebConnection *connection, const char *kind, char **state,
                              String *reply) {
-    WebFields step = web_fields(reply->bytes, (size_t)reply->length);
+    Fields step = fields_of(reply->bytes, (size_t)reply->length);
     destrier_release(reply);
     free(*state);
-    *state = copy_text(web_field_at(&step, 0));
-    bool close_now = web_field_at(&step, 1)[0] != '\0';
+    *state = copy_text(field_at(&step, 0));
+    bool close_now = field_at(&step, 1)[0] != '\0';
     bool open = strcmp(kind, "close") != 0;
     const char *lists[4];
     for (int list = 0; list < 4; list++) {
-        lists[list] = web_field_at(&step, 2 + (size_t)list);
+        lists[list] = field_at(&step, 2 + (size_t)list);
     }
     // Topics are joined and left before anything is sent: a client that
     // reads what the reply sends (a welcome) is in its topics by then, so a
     // publish made after that reaches it.
-    WebFields joins = web_fields(lists[1], strlen(lists[1]));
+    Fields joins = fields_of(lists[1], strlen(lists[1]));
     for (size_t item = 0; item < joins.count && strcmp(kind, "close") != 0; item++) {
         web_join(connection, joins.items[item]);
     }
-    web_fields_free(&joins);
-    WebFields leaves = web_fields(lists[2], strlen(lists[2]));
+    fields_free(&joins);
+    Fields leaves = fields_of(lists[2], strlen(lists[2]));
     for (size_t item = 0; item < leaves.count; item++) {
         web_leave(connection, leaves.items[item]);
     }
-    web_fields_free(&leaves);
-    WebFields sends = web_fields(lists[0], strlen(lists[0]));
+    fields_free(&leaves);
+    Fields sends = fields_of(lists[0], strlen(lists[0]));
     for (size_t item = 0; item < sends.count && open; item++) {
         open = web_send_frame(connection, 1, sends.items[item], sends.lengths[item]);
     }
-    web_fields_free(&sends);
-    WebFields publishes = web_fields(lists[3], strlen(lists[3]));
+    fields_free(&sends);
+    Fields publishes = fields_of(lists[3], strlen(lists[3]));
     for (size_t item = 0; item + 1 < publishes.count; item += 2) {
         web_deliver(publishes.items[item], publishes.items[item + 1]);
     }
-    web_fields_free(&publishes);
-    web_fields_free(&step);
+    fields_free(&publishes);
+    fields_free(&step);
     if (close_now && open) {
         web_send_close(connection, 1000);
     }
@@ -4486,17 +4848,17 @@ static bool web_socket_open(WebConnection *connection, WebRequest *request, size
         return false;
     }
     {
-        WebFields step = web_fields(opened->bytes, (size_t)opened->length);
-        const char *refusal = web_field_at(&step, 6);
+        Fields step = fields_of(opened->bytes, (size_t)opened->length);
+        const char *refusal = field_at(&step, 6);
         if (refusal[0] != '\0') {
             String *answer = destrier_string_new(refusal, (int64_t)strlen(refusal));
             web_send_response(connection, answer, false);
             destrier_release(answer);
-            web_fields_free(&step);
+            fields_free(&step);
             destrier_release(opened);
             return false;
         }
-        web_fields_free(&step);
+        fields_free(&step);
     }
     WebText head = {0};
     web_add_format(&head,
@@ -4522,8 +4884,9 @@ static bool web_socket_topics(WebConnection *connection) {
     pthread_mutex_lock(&connection->lock);
     WebMessage *messages = connection->messages;
     connection->messages = connection->last_message = NULL;
+    connection->message_bytes = 0;
+    bool open = !connection->flooded;
     pthread_mutex_unlock(&connection->lock);
-    bool open = true;
     while (messages != NULL) {
         WebMessage *next = messages->next;
         if (open) {
@@ -4609,6 +4972,7 @@ static bool web_socket_serve(WebConnection *connection, unsigned wanted) {
         open = web_socket_topics(connection);
     }
     if (open && (wanted & WEB_WANT_READ)) {
+        connection->pinged = false;
         web_take(connection);
         open = web_socket_frames(connection);
         if (open && (connection->ended || connection->failed)) {
@@ -4617,10 +4981,14 @@ static bool web_socket_serve(WebConnection *connection, unsigned wanted) {
     }
     int64_t moment = now();
     if (open && (wanted & WEB_WANT_TIME) && moment >= connection->deadline) {
-        // Keeps proxies from closing a quiet connection.
-        open = web_send_frame(connection, 9, "", 0);
+        // Keeps proxies from closing a quiet connection, and finds the
+        // clients that are gone: they do not answer.
+        open = !connection->pinged && web_send_frame(connection, 9, "", 0);
+        connection->pinged = true;
     }
-    connection->deadline = moment + (int64_t)WEB_PING_MILLISECONDS * 1000000;
+    if (wanted & (WEB_WANT_READ | WEB_WANT_TIME)) {
+        connection->deadline = moment + (int64_t)WEB_PING_MILLISECONDS * 1000000;
+    }
     return open;
 }
 
@@ -4634,8 +5002,10 @@ static bool web_socket_serve(WebConnection *connection, unsigned wanted) {
 typedef struct WebCall {
     WebConnection *connection;
     WebRequest *request;
-    // A parsed multipart form: its parts as fields (see `web_multipart`).
+    // A multipart form, and once it was asked for, its parts as fields (see
+    // `web_multipart`).
     bool multipart;
+    bool parsed;
     WebText parts;
     // The query's names and values, decoded (and cleaned like fields),
     // alternating.
@@ -4733,8 +5103,8 @@ int64_t destrier_server_request_connection(int64_t word) {
     return small_word(web_call_of(word)->connection->id);
 }
 
-// `server_request_body(request)`: the body's bytes (none for a parsed
-// multipart form, whose parts are an attribute).
+// `server_request_body(request)`: the body's bytes (none for a multipart
+// form, whose parts are asked for apart).
 String *destrier_server_request_body(int64_t word) {
     WebCall *call = web_call_of(word);
     if (call->multipart) {
@@ -4829,8 +5199,8 @@ static void web_map_add(Map **map, const char *name, String *value) {
 // `server_request_attributes(request, languages)`: what the server
 // attaches to the request: "scheme", "query" (the query's names and values
 // as fields, for `query_values`), "languages" (taken over) and, for a
-// parsed multipart form, "form" (its parts as fields). The compiler passes
-// the empty map to fill.
+// multipart form, "form" ("@" and the call to ask for its parts). The
+// compiler passes the empty map to fill.
 Map *destrier_server_request_attributes(int64_t word, String *languages, Map *map) {
     WebCall *call = web_call_of(word);
     WebText query = {0};
@@ -4846,9 +5216,9 @@ Map *destrier_server_request_attributes(int64_t word, String *languages, Map *ma
     free(query.bytes);
     web_map_add(&map, "languages", languages);
     if (call->multipart) {
-        web_map_add(&map, "form",
-                    destrier_string_new(call->parts.bytes == NULL ? "" : call->parts.bytes,
-                                        (int64_t)call->parts.length));
+        char given[32];
+        int length = snprintf(given, sizeof given, "@%lld", (long long)(intptr_t)call);
+        web_map_add(&map, "form", destrier_string_new(given, length));
     }
     return map;
 }
@@ -4904,6 +5274,31 @@ static void web_head_map(WebHead *head, const MapNode *node, int64_t offset) {
 static void web_state_field(WebText *out, const char *bytes, size_t length) {
     web_add_length(out, length);
     web_add(out, bytes, length);
+}
+
+// `server_state("parts", call)`: the parts of the request's multipart form
+// as fields, its files written to temporary files the first time. Nothing
+// when the body is not one.
+static void web_state_parts(const char *call_text, WebText *out) {
+    WebCall *call = (WebCall *)(intptr_t)strtoll(call_text, NULL, 10);
+    if (call == NULL || !call->multipart) {
+        return;
+    }
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&lock);
+    if (!call->parsed) {
+        call->parsed = true;
+        WebRequest *request = call->request;
+        if (!web_multipart(web_header(request, "content-type"), request->body,
+                           request->body_length, &call->parts, &call->connection->uploads,
+                           &call->connection->upload_count)) {
+            call->parts.length = 0;
+        }
+    }
+    pthread_mutex_unlock(&lock);
+    if (call->parts.length > 0) {
+        web_add(out, call->parts.bytes, call->parts.length);
+    }
 }
 
 // `server_state("file", call, pages)`: the file served at the request's
@@ -4997,7 +5392,7 @@ static int web_send_held(WebConnection *connection, WebCall *call, bool keep_ali
     }
     if (sent && !bodiless && !connection->head_only) {
         if (held->descriptor >= 0) {
-            web_send_open_file(connection, held->descriptor);
+            web_send_open_file(connection, held->descriptor, held->length);
         } else {
             web_send(connection, held->bytes, (size_t)held->length);
         }
@@ -5071,14 +5466,20 @@ static int web_answer_request(WebConnection *connection, WebRequest *request, bo
     if (!web_layered && web_static(connection, request, *keep_alive, &status)) {
         return status;
     }
+    const char *type = web_header(request, "content-type");
+    bool multipart = type != NULL && strncasecmp(type, "multipart/form-data", 19) == 0;
+    if (multipart && web_multipart_count(type, request->body, request->body_length) >
+                         WEB_MULTIPART_PARTS) {
+        web_refuse(connection, 413, web_reason(413));
+        *keep_alive = false;
+        return 413;
+    }
     web_turn_begin();
     WebCall call = {connection, request};
-    // A multipart form is read here, where its files' bytes are still
-    // bytes: its fields go apart, its files to temporary files.
-    const char *type = web_header(request, "content-type");
-    call.multipart = type != NULL && strncasecmp(type, "multipart/form-data", 19) == 0 &&
-                     web_multipart(type, request->body, request->body_length, &call.parts,
-                                   &connection->uploads, &connection->upload_count);
+    // A multipart form is read once a handler asks for it (see
+    // `web_state_parts`): a request no route takes, or that the middleware
+    // refuses, writes no files.
+    call.multipart = multipart;
     web_call_query(&call);
     int64_t word = small_word((int64_t)(intptr_t)&call);
     String *response = web_call_closure(web_request_answer, web_request_adapter, &word);
@@ -5147,17 +5548,43 @@ static int web_answer_request(WebConnection *connection, WebRequest *request, bo
     return status;
 }
 
+// When a connection closes unless more comes: a quiet one after a minute; one
+// whose request is arriving after WEB_READ_MILLISECONDS without a byte, or
+// once the request is slower than WEB_READ_BYTES_PER_SECOND.
+static int64_t web_read_deadline(WebConnection *connection, int64_t moment, bool waiting) {
+    if (waiting) {
+        connection->arriving_since = 0;
+        return moment + (int64_t)WEB_IDLE_MILLISECONDS * 1000000;
+    }
+    if (connection->arriving_since == 0) {
+        connection->arriving_since = moment;
+    }
+    int64_t quiet = moment + (int64_t)WEB_READ_MILLISECONDS * 1000000;
+    int64_t slow = connection->arriving_since + (int64_t)WEB_READ_MILLISECONDS * 1000000 +
+                   (int64_t)web_buffered(connection) * 1000000000 / WEB_READ_BYTES_PER_SECOND;
+    return slow < quiet ? slow : quiet;
+}
+
 // Answers the requests buffered, one after the other. False when the
 // connection should close.
 static bool web_http_serve(WebConnection *connection, unsigned wanted) {
     if (web_tls != NULL && !connection->handshaken) {
-        // The client's hello has come; the rest of the handshake waits
-        // (SO_RCVTIMEO at most) on this thread.
-        connection->tls = destrier_tls_accept(web_tls, connection->socket);
+        // As much of the handshake as has come; the rest when it comes, so
+        // a slow client holds no thread.
         if (connection->tls == NULL) {
+            connection->tls = destrier_tls_accept(web_tls, connection->socket);
+        }
+        int done = connection->tls == NULL ? -1 : destrier_tls_shake(connection->tls);
+        if (done < 0 || (wanted & WEB_WANT_STOP)) {
             return false;
         }
+        if (done == 0) {
+            // (Its bytes do not count: the whole handshake has one deadline,
+            // the one a new connection has.)
+            return !(wanted & WEB_WANT_TIME) || now() < connection->deadline;
+        }
         connection->handshaken = true;
+        wanted |= WEB_WANT_READ;
     }
     if (wanted & WEB_WANT_READ) {
         web_take(connection);
@@ -5232,8 +5659,7 @@ static bool web_http_serve(WebConnection *connection, unsigned wanted) {
         return false;
     }
     if (wanted & WEB_WANT_READ) {
-        connection->deadline =
-            moment + (int64_t)(waiting ? WEB_IDLE_MILLISECONDS : WEB_READ_MILLISECONDS) * 1000000;
+        connection->deadline = web_read_deadline(connection, moment, waiting);
     }
     return true;
 }
@@ -5508,11 +5934,97 @@ static int web_poller_wait(uint64_t *token, int milliseconds) {
     return 1;
 }
 
-// A slot for a new connection, cleared. NULL when there are too many.
-static WebConnection *web_slot_take(void) {
+// The connections open from each public address (`Server(client_connections
+// = ...)`), under `web_lock`.
+typedef struct WebClient {
+    char network[64];
+    int count;
+    struct WebClient *next;
+} WebClient;
+
+#define WEB_CLIENT_BUCKETS 4096
+static WebClient *web_clients[WEB_CLIENT_BUCKETS];
+
+// An address as limits count it: an IPv6 address's first 64 bits, since one
+// customer has them all; any other as it is.
+static void web_client_network(const char *address, char network[64]) {
+    unsigned char bytes[16];
+    static const unsigned char mapped[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    snprintf(network, 64, "%s", address);
+    if (strchr(address, ':') == NULL || inet_pton(AF_INET6, address, bytes) != 1) {
+        return;
+    }
+    if (memcmp(bytes, mapped, sizeof mapped) == 0) {
+        inet_ntop(AF_INET, bytes + 12, network, 64);
+        return;
+    }
+    memset(bytes + 8, 0, 8);
+    char text[48];
+    if (inet_ntop(AF_INET6, bytes, text, sizeof text) != NULL) {
+        snprintf(network, 64, "%s/64", text);
+    }
+}
+
+// Counts a connection more or less for its address. False, without counting
+// it, when there are as many as allowed. Called with `web_lock` held.
+static bool web_client_count(const char *address, int change) {
+    char network[64];
+    web_client_network(address, network);
+    WebClient **link = &web_clients[web_text_hash(network) % WEB_CLIENT_BUCKETS];
+    while (*link != NULL && strcmp((*link)->network, network) != 0) {
+        link = &(*link)->next;
+    }
+    WebClient *client = *link;
+    if (client == NULL) {
+        if (change < 0) {
+            return true;
+        }
+        client = allocate_bytes(sizeof(WebClient));
+        memset(client, 0, sizeof *client);
+        memcpy(client->network, network, sizeof network);
+        *link = client;
+    }
+    if (change > 0 && client->count >= web_client_most) {
+        return false;
+    }
+    client->count += change;
+    if (client->count <= 0) {
+        *link = client->next;
+        free(client);
+    }
+    return true;
+}
+
+// Whether the connections of this peer are limited: those of a public address
+// calling the server itself. Behind proxies, every client has theirs, and a
+// proxy is usually on a private address.
+static bool web_client_limited(const struct sockaddr_storage *peer) {
+    if (web_client_most <= 0 || web_proxies > 0) {
+        return false;
+    }
+    if (peer->ss_family == AF_INET6) {
+        struct sockaddr_in6 v6;
+        memcpy(&v6, peer, sizeof v6);
+        if (IN6_IS_ADDR_V4MAPPED(&v6.sin6_addr)) {
+            return http_public_v4((const unsigned char *)&v6.sin6_addr + 12);
+        }
+    }
+    return http_public_address((const struct sockaddr *)peer);
+}
+
+// A slot for a new connection, cleared. NULL when there are too many, in all
+// or (when `limited`) from its address.
+static WebConnection *web_slot_take(const char *address, bool limited) {
     pthread_mutex_lock(&web_lock);
+    if (limited && !web_client_count(address, 1)) {
+        pthread_mutex_unlock(&web_lock);
+        return NULL;
+    }
     if (web_free_count == 0) {
         if (web_slot_count >= (uint32_t)WEB_SLOTS_PER_CHUNK * WEB_CHUNKS) {
+            if (limited) {
+                web_client_count(address, -1);
+            }
             pthread_mutex_unlock(&web_lock);
             return NULL;
         }
@@ -5603,6 +6115,10 @@ static void web_end(WebConnection *connection) {
     char *buffer = connection->buffer;
     char *state = connection->socket_state;
     char *message = connection->socket_message.bytes;
+    char *chunks = connection->chunks.bytes;
+    bool counted = connection->counted;
+    char address[64];
+    memcpy(address, connection->address, sizeof address);
     uint32_t slot = connection->slot;
     // What is before the lock is cleared; the slot's number stays, and
     // its generation changes.
@@ -5624,7 +6140,11 @@ static void web_end(WebConnection *connection) {
     free(buffer);
     free(state);
     free(message);
+    free(chunks);
     pthread_mutex_lock(&web_lock);
+    if (counted) {
+        web_client_count(address, -1);
+    }
     web_free_slots[web_free_count++] = slot;
     web_active--;
     pthread_cond_broadcast(&web_changed);
@@ -5699,10 +6219,10 @@ static void web_accept(void) {
 #endif
         struct timeval limit = {WEB_READ_MILLISECONDS / 1000, 0};
         setsockopt(client, SOL_SOCKET, SO_SNDTIMEO, &limit, sizeof limit);
-        if (web_tls != NULL) {
-            setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
-        }
-        WebConnection *connection = web_slot_take();
+        char address[64];
+        web_address(&peer, address, sizeof address);
+        bool limited = web_client_limited(&peer);
+        WebConnection *connection = web_slot_take(address, limited);
         if (connection == NULL) {
             socket_close(client);
             continue;
@@ -5713,7 +6233,8 @@ static void web_accept(void) {
         connection->in_use = true;
         connection->armed = true;
         connection->deadline = now() + (int64_t)WEB_IDLE_MILLISECONDS * 1000000;
-        web_address(&peer, connection->address, sizeof connection->address);
+        memcpy(connection->address, address, sizeof address);
+        connection->counted = limited;
         bool watched = web_poller_watch_connection(client, web_token(connection), true);
         if (!watched) {
             connection->armed = false;
@@ -6086,7 +6607,7 @@ static int64_t web_jobs_step(const char *kind, const char *state, char **rest) {
     const char *bytes;
     size_t length;
     int64_t wait = 1000;
-    if (web_read_field(&at, end, &bytes, &length)) {
+    if (field_next(&at, end, &bytes, &length)) {
         char *copy = web_copy(bytes, length);
         wait = web_number(copy);
         free(copy);
@@ -6299,9 +6820,9 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
     web_adapter = adapter;
     web_request_answer = request;
     web_request_adapter = request_adapter;
-    web_mounts = web_fields(files->bytes, (size_t)files->length);
-    web_caches = web_fields(caches->bytes, (size_t)caches->length);
-    web_sockets = web_fields(sockets->bytes, (size_t)sockets->length);
+    web_mounts = fields_of(files->bytes, (size_t)files->length);
+    web_caches = fields_of(caches->bytes, (size_t)caches->length);
+    web_sockets = fields_of(sockets->bytes, (size_t)sockets->length);
 
 #ifdef DESTRIER_WINDOWS
     // Ctrl-C, Ctrl-Break and the console closing stop the server, and so
@@ -6416,9 +6937,9 @@ String *destrier_server_run(String *host, int64_t port_word, String *certificate
         web_poller = -1;
         destrier_tls_server_end(web_tls);
         web_tls = NULL;
-        web_fields_free(&web_mounts);
-        web_fields_free(&web_caches);
-        web_fields_free(&web_sockets);
+        fields_free(&web_mounts);
+        fields_free(&web_caches);
+        fields_free(&web_sockets);
         pthread_mutex_lock(&web_running_lock);
         web_running = false;
         pthread_mutex_unlock(&web_running_lock);

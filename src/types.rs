@@ -405,6 +405,9 @@ pub struct Types {
     /// The members of classes declared `private`, by the class's name (that
     /// of its declaration, for a generic class filled in) and theirs.
     pub private_members: HashMap<(String, String), PrivateMember>,
+    /// The members of `Int`, `Float`, `Bool`, `Bytes` and `String`, in this
+    /// order.
+    plain_members: [OnceLock<Arc<Members>>; 5],
 }
 
 impl Types {
@@ -501,6 +504,11 @@ impl Types {
             Type::Enum(id) if ASSUMPTIONS.with_borrow(Vec::is_empty) => {
                 Some(&self.enums[*id].members)
             }
+            Type::Int => Some(&self.plain_members[0]),
+            Type::Float => Some(&self.plain_members[1]),
+            Type::Bool => Some(&self.plain_members[2]),
+            Type::Bytes => Some(&self.plain_members[3]),
+            Type::String => Some(&self.plain_members[4]),
             _ => None,
         };
         let Some(kept) = kept else {
@@ -529,6 +537,7 @@ impl Types {
         for info in &mut self.enums {
             info.members = OnceLock::new();
         }
+        self.plain_members = Default::default();
     }
 
     fn list_members(&self, ty: &Type) -> Option<Members> {

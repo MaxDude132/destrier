@@ -1,0 +1,27 @@
+# The C libraries dst carries, compiled into the programs that use them.
+#
+# Each line: its name, the version here, its repository, how its tags (or, for
+# `header:path`, the first line of a file) are written, and the newest version
+# looked at and left alone, when there is one. scripts/check-bundled.py says
+# which have a newer one; update this file with the library.
+#
+# Changed here from what their authors published:
+# - mbedtls: MBEDTLS_THREADING_C and MBEDTLS_THREADING_PTHREAD on; only
+#   `library` and `include`, without tests, programs and 3rdparty.
+# - cgltf: cgltf_validate checks the views first, and sizes that wrap around
+#   (CVE-2026-32845, CVE-2026-75148, not fixed in 1.15).
+# - stb_truetype reads past the end of a broken font (CVE-2026-18497, not
+#   fixed in 1.28): text_glyph_fits and text_font_read in text.c check a font
+#   before it is given to it.
+#
+mbedtls          3.6.8     https://github.com/Mbed-TLS/mbedtls         mbedtls-3.6.*
+sqlite           3.54.1    https://github.com/sqlite/sqlite            version-*         3.55.0
+mimalloc         2.3.2     https://github.com/microsoft/mimalloc       v2.*              2.5.6
+libwebp          1.6.0     https://github.com/webmproject/libwebp      v*
+cgltf            1.15      https://github.com/jkuhlmann/cgltf          v*
+wepoll           1.5.8     https://github.com/piscisaureus/wepoll      v*
+wgpu-native      29.0.1.1  https://github.com/gfx-rs/wgpu-native       v*
+stb_image        2.34      https://github.com/nothings/stb             header:stb_image.h
+stb_image_write  1.19      https://github.com/nothings/stb             header:stb_image_write.h
+stb_truetype     1.28      https://github.com/nothings/stb             header:stb_truetype.h
+stb_vorbis       1.25      https://github.com/nothings/stb             header:stb_vorbis.c

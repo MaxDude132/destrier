@@ -2,7 +2,7 @@
 //! Mac with Xcode.
 //!
 //! The program is the app's executable, built with DESTRIER_IOS_APP: it
-//! starts in SDL's UIKit application (runtime.c), with SDL3 and wgpu-native
+//! starts in SDL's UIKit application (runtime/apps.c), with SDL3 and wgpu-native
 //! as frameworks in the app's `Frameworks` folder. The icon goes through
 //! Xcode's asset compiler (`actool`), the `Info.plist` is written here.
 //!

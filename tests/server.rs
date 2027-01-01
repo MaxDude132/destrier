@@ -483,6 +483,146 @@ fn answers_stream_and_static_files_are_served() {
     assert_eq!(served.get("/static/missing.txt").status, 404);
 }
 
+#[test]
+fn requests_read_two_ways_are_refused() {
+    let served = Served::start("two_ways", false);
+    let status = |request: &str| {
+        let text = served.raw(request);
+        // Refused once: what follows is not read as another request.
+        assert_eq!(text.matches("HTTP/1.1 ").count(), 1, "{request}: {text}");
+        Answer::parse(&text).status
+    };
+    let hidden = "GET /hello/hidden HTTP/1.1\r\nHost: test\r\n\r\n";
+    let length = hidden.len();
+    for (headers, expected) in [
+        (
+            format!("Content-Length: {length}\r\nTransfer-Encoding: chunked"),
+            400,
+        ),
+        (
+            format!("Content-Length: 0\r\nContent-Length: {length}"),
+            400,
+        ),
+        (format!("Content-Length: +{length}"), 400),
+        (format!("Content-Length : {length}"), 400),
+        ("X-One: a\r\n Content-Length: 5".to_string(), 400),
+        ("X-One: a\nContent-Length: 5".to_string(), 400),
+        ("X-One: a\u{1}b".to_string(), 400),
+        ("Host: other".to_string(), 400),
+        ("Transfer-Encoding: gzip, chunked".to_string(), 501),
+    ] {
+        let request = format!("POST /users HTTP/1.1\r\nHost: test\r\n{headers}\r\n\r\n{hidden}");
+        assert_eq!(status(&request), expected, "{headers:?}");
+    }
+    // Chunks whose size is not one.
+    for chunks in ["0x5\r\nhello\r\n0\r\n\r\n", "5\r\nhelloGET\r\n0\r\n\r\n"] {
+        let request = format!(
+            "POST /users HTTP/1.1\r\nHost: test\r\nTransfer-Encoding: chunked\r\n\r\n{chunks}"
+        );
+        assert_eq!(status(&request), 400, "{chunks:?}");
+    }
+    let many = "X-One: a\r\n".repeat(201);
+    assert_eq!(status(&format!("GET /hello/a HTTP/1.1\r\n{many}\r\n")), 431);
+    let long = "a".repeat(70_000);
+    assert_eq!(
+        status(&format!("GET /hello/a HTTP/1.1\r\nX-One: {long}\r\n\r\n")),
+        431
+    );
+    // The server goes on.
+    assert_eq!(served.get("/hello/a").body, "hello a");
+}
+
+#[test]
+fn parts_of_files_and_hidden_ones() {
+    let served = Served::start_program("parts", KEPT_FILES, &[]);
+    let public = served.work.join("public");
+    std::fs::write(public.join("digits.bin"), "0123456789").unwrap();
+    std::fs::write(public.join(".env"), "SECRET=1").unwrap();
+    std::fs::create_dir_all(public.join(".well-known")).unwrap();
+    std::fs::write(public.join(".well-known/security.txt"), "Contact: us").unwrap();
+    let ask = |headers: &str| {
+        Answer::parse(&served.raw(&format!(
+            "GET /static/digits.bin HTTP/1.1\r\nHost: test\r\n{headers}Connection: close\r\n\r\n"
+        )))
+    };
+    let whole = ask("");
+    assert_eq!((whole.status, whole.body.as_str()), (200, "0123456789"));
+    assert!(
+        whole.head.contains("accept-ranges: bytes"),
+        "{}",
+        whole.head
+    );
+    for (range, body, place) in [
+        ("2-4", "234", "2-4/10"),
+        ("7-", "789", "7-9/10"),
+        ("-2", "89", "8-9/10"),
+        ("8-100", "89", "8-9/10"),
+    ] {
+        let part = ask(&format!("Range: bytes={range}\r\n"));
+        assert_eq!((part.status, part.body.as_str()), (206, body), "{range}");
+        assert!(
+            part.head.contains(&format!("content-range: bytes {place}")),
+            "{}",
+            part.head
+        );
+    }
+    let past = ask("Range: bytes=10-\r\n");
+    assert_eq!(past.status, 416);
+    assert!(
+        past.head.contains("content-range: bytes */10"),
+        "{}",
+        past.head
+    );
+    // Several parts, or a part of another version: the whole file.
+    assert_eq!(ask("Range: bytes=0-1,4-5\r\n").status, 200);
+    assert_eq!(ask("Range: bytes=0-1\r\nIf-Range: \"old\"\r\n").status, 200);
+    let tag = whole
+        .head
+        .lines()
+        .find_map(|line| line.strip_prefix("etag: "))
+        .expect("an etag")
+        .to_string();
+    assert_eq!(
+        ask(&format!("Range: bytes=0-1\r\nIf-Range: {tag}\r\n")).status,
+        206
+    );
+    assert_eq!(served.get("/static/.env").status, 404);
+    assert_eq!(served.get("/static/%2eenv").status, 404);
+    assert_eq!(
+        served.get("/static/.well-known/security.txt").body,
+        "Contact: us"
+    );
+}
+
+const ECHOED: &str = r#"from server import Server
+from http import Response
+
+app = Server()
+
+@app.get("/")
+fun echo(text: String) -> Response {
+    Response(200, "OK", Map("x-text" -> text), "done".to_bytes())
+}
+
+app.serve(port = 0)!
+"#;
+
+#[test]
+fn a_line_break_in_a_header_makes_no_other() {
+    let served = Served::start_program("echoed", ECHOED, &[]);
+    let answer = served.get("/?text=a%0d%0aset-cookie:%20session=x%0d%0a%0d%0ahidden");
+    assert!(
+        !answer
+            .head
+            .lines()
+            .any(|line| line.starts_with("set-cookie")),
+        "{}",
+        answer.head
+    );
+    assert!(answer.body.ends_with("done"), "{}", answer.body);
+    assert!(!answer.body.contains("hidden"), "{}", answer.body);
+}
+
 /// A folder's files on a server with rules for how long they are kept.
 const KEPT_FILES: &str = r#"from server import Server
 

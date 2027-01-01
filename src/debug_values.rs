@@ -1,5 +1,5 @@
 //! What the debugger (`crate::debug`) knows of a stopped program's values:
-//! the tree the program sends (see Probes in `runtime/runtime.c`), how it is
+//! the tree the program sends (see Probes in `runtime/probes.c`), how it is
 //! shown, and the small expressions over it that conditional breakpoints,
 //! log messages, watches and hovers use.
 //!

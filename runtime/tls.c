@@ -17,6 +17,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 #ifndef DESTRIER_WINDOWS
 #include <sys/socket.h>
 #endif
@@ -563,9 +565,13 @@ int destrier_web_push_seal(const unsigned char browser[65], const unsigned char 
 
 typedef struct DestrierTls {
     int socket;
+    // A server's: reads take what has come and never wait.
+    bool ready_only;
     mbedtls_ssl_context ssl;
     mbedtls_ssl_config config;
     mbedtls_x509_crt roots;
+    // The system's certificates, held during the handshake.
+    struct TrustedRoots *trusted;
 } DestrierTls;
 
 static int tls_send(void *argument, const unsigned char *bytes, size_t length) {
@@ -584,9 +590,12 @@ static int tls_send(void *argument, const unsigned char *bytes, size_t length) {
 static int tls_receive(void *argument, unsigned char *bytes, size_t length) {
     DestrierTls *tls = argument;
     for (;;) {
-        ssize_t received = recv(tls->socket, bytes, length, 0);
+        ssize_t received = recv(tls->socket, bytes, length, tls->ready_only ? MSG_DONTWAIT : 0);
         if (received >= 0) {
             return (int)received;
+        }
+        if (tls->ready_only && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            return MBEDTLS_ERR_SSL_WANT_READ;
         }
         if (errno != EINTR) {
             return MBEDTLS_ERR_NET_RECV_FAILED;
@@ -615,6 +624,61 @@ static const char *const root_files[] = {
     "/usr/local/etc/openssl/cert.pem",                   // Homebrew
     NULL,
 };
+
+// The system's trusted certificates once read, for the next connections:
+// reading them takes milliseconds each time. A connection takes a copy for
+// its handshake alone (checking a signature writes into the authority's
+// key), so a few are kept, for as long as the file they came from is the
+// same.
+typedef struct TrustedRoots {
+    mbedtls_x509_crt chain;
+    const char *file;
+    time_t changed;
+    long long size;
+} TrustedRoots;
+
+enum { ROOTS_KEPT = 4 };
+static pthread_mutex_t roots_lock = PTHREAD_MUTEX_INITIALIZER;
+static TrustedRoots *roots_kept[ROOTS_KEPT];
+
+static void roots_free(TrustedRoots *roots) {
+    if (roots != NULL) {
+        mbedtls_x509_crt_free(&roots->chain);
+        free(roots);
+    }
+}
+
+// One kept earlier whose file has not changed since, or NULL.
+static TrustedRoots *roots_take(void) {
+    for (;;) {
+        TrustedRoots *found = NULL;
+        pthread_mutex_lock(&roots_lock);
+        for (int index = 0; index < ROOTS_KEPT && found == NULL; index++) {
+            found = roots_kept[index];
+            roots_kept[index] = NULL;
+        }
+        pthread_mutex_unlock(&roots_lock);
+        struct stat now;
+        if (found == NULL || found->file == NULL ||
+            (stat(found->file, &now) == 0 && now.st_mtime == found->changed &&
+             (long long)now.st_size == found->size)) {
+            return found;
+        }
+        roots_free(found);
+    }
+}
+
+static void roots_give(TrustedRoots *roots) {
+    pthread_mutex_lock(&roots_lock);
+    for (int index = 0; index < ROOTS_KEPT && roots != NULL; index++) {
+        if (roots_kept[index] == NULL) {
+            roots_kept[index] = roots;
+            roots = NULL;
+        }
+    }
+    pthread_mutex_unlock(&roots_lock);
+    roots_free(roots);
+}
 
 #ifdef DESTRIER_WINDOWS
 #include <wincrypt.h>
@@ -703,10 +767,57 @@ static char *ios_check_chain(mbedtls_ssl_context *ssl, const char *host, int ver
 }
 #endif
 
+// Reads the system's trusted certificates; NULL when there are none.
+static TrustedRoots *roots_read(void) {
+    TrustedRoots *roots = calloc(1, sizeof *roots);
+    if (roots == NULL) {
+        return NULL;
+    }
+    mbedtls_x509_crt_init(&roots->chain);
+    int loaded = -1;
+    for (int index = 0; root_files[index] != NULL && loaded < 0; index++) {
+        struct stat now;
+        if (stat(root_files[index], &now) == 0) {
+            loaded = mbedtls_x509_crt_parse_file(&roots->chain, root_files[index]);
+            roots->file = root_files[index];
+            roots->changed = now.st_mtime;
+            roots->size = (long long)now.st_size;
+        }
+    }
+    if (loaded < 0) {
+        roots->file = NULL;
+    }
+#ifdef DESTRIER_WINDOWS
+    if (loaded < 0) {
+        loaded = windows_roots(&roots->chain);
+    }
+#endif
+#ifdef __ANDROID__
+    // Android keeps the authorities one file each: the updatable ones
+    // (Android 14), then the system's.
+    static const char *const android_roots[] = {
+        "/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts", NULL};
+    for (int index = 0; android_roots[index] != NULL && loaded < 0; index++) {
+        // Its count of files it could not read, or below 0 on failure.
+        if (access(android_roots[index], R_OK) == 0 &&
+            mbedtls_x509_crt_parse_path(&roots->chain, android_roots[index]) >= 0 &&
+            roots->chain.version != 0) {
+            loaded = 1;
+        }
+    }
+#endif
+    if (loaded < 0) {
+        roots_free(roots);
+        return NULL;
+    }
+    return roots;
+}
+
 void destrier_tls_end(DestrierTls *tls) {
     if (tls == NULL) {
         return;
     }
+    roots_give(tls->trusted);
     mbedtls_ssl_close_notify(&tls->ssl);
     mbedtls_ssl_free(&tls->ssl);
     mbedtls_ssl_config_free(&tls->config);
@@ -753,9 +864,8 @@ DestrierTls *destrier_tls_start(int socket, const char *host, int verify, const 
     if (system_checks) {
         mbedtls_ssl_conf_authmode(&tls->config, MBEDTLS_SSL_VERIFY_NONE);
     } else if (verify > 0) {
-        int loaded = -1;
         if (root_file != NULL) {
-            loaded = mbedtls_x509_crt_parse_file(&tls->roots, root_file);
+            int loaded = mbedtls_x509_crt_parse_file(&tls->roots, root_file);
             if (loaded < 0) {
                 char doing[512];
                 snprintf(doing, sizeof doing, "cannot read the certificates in %s", root_file);
@@ -764,38 +874,19 @@ DestrierTls *destrier_tls_start(int socket, const char *host, int verify, const 
                 return NULL;
             }
         } else {
-            for (int index = 0; root_files[index] != NULL && loaded < 0; index++) {
-                if (access(root_files[index], R_OK) == 0) {
-                    loaded = mbedtls_x509_crt_parse_file(&tls->roots, root_files[index]);
-                }
+            tls->trusted = roots_take();
+            if (tls->trusted == NULL) {
+                tls->trusted = roots_read();
             }
-#ifdef DESTRIER_WINDOWS
-            if (loaded < 0) {
-                loaded = windows_roots(&tls->roots);
-            }
-#endif
-#ifdef __ANDROID__
-            // Android keeps the authorities one file each: the updatable
-            // ones (Android 14), then the system's.
-            static const char *const android_roots[] = {
-                "/apex/com.android.conscrypt/cacerts", "/system/etc/security/cacerts", NULL};
-            for (int index = 0; android_roots[index] != NULL && loaded < 0; index++) {
-                // Its count of files it could not read, or below 0 on failure.
-                if (access(android_roots[index], R_OK) == 0 &&
-                    mbedtls_x509_crt_parse_path(&tls->roots, android_roots[index]) >= 0 &&
-                    tls->roots.version != 0) {
-                    loaded = 1;
-                }
-            }
-#endif
-            if (loaded < 0) {
+            if (tls->trusted == NULL) {
                 *error = strdup("cannot find the system's trusted certificates to check the "
                                 "server's; give a file with sslrootcert=path");
                 destrier_tls_end(tls);
                 return NULL;
             }
         }
-        mbedtls_ssl_conf_ca_chain(&tls->config, &tls->roots, NULL);
+        mbedtls_ssl_conf_ca_chain(
+            &tls->config, tls->trusted != NULL ? &tls->trusted->chain : &tls->roots, NULL);
         mbedtls_ssl_conf_authmode(&tls->config, MBEDTLS_SSL_VERIFY_REQUIRED);
     } else {
         mbedtls_ssl_conf_authmode(&tls->config, MBEDTLS_SSL_VERIFY_NONE);
@@ -851,6 +942,10 @@ DestrierTls *destrier_tls_start(int socket, const char *host, int verify, const 
         }
     }
 #endif
+    // Only the handshake reads the authorities.
+    mbedtls_ssl_conf_ca_chain(&tls->config, NULL, NULL);
+    roots_give(tls->trusted);
+    tls->trusted = NULL;
     return tls;
 }
 
@@ -870,11 +965,14 @@ int destrier_tls_send(DestrierTls *tls, const unsigned char *bytes, size_t lengt
     return 0;
 }
 
-// Receives some bytes: how many, 0 when the server closed the connection, or
-// -1 when it failed.
+// Receives some bytes: how many, 0 when the other side closed the connection,
+// -1 when it failed, or for a server's connection -2 when no more has come.
 long destrier_tls_receive(DestrierTls *tls, unsigned char *bytes, size_t length) {
     for (;;) {
         int received = mbedtls_ssl_read(&tls->ssl, bytes, length);
+        if (received == MBEDTLS_ERR_SSL_WANT_READ && tls->ready_only) {
+            return -2;
+        }
         if (received == MBEDTLS_ERR_SSL_WANT_READ || received == MBEDTLS_ERR_SSL_WANT_WRITE ||
             received == MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) {
             continue;
@@ -958,13 +1056,15 @@ DestrierTlsServer *destrier_tls_server_new(const char *certificate, const char *
     return server;
 }
 
-// Starts TLS on an accepted connection; NULL when the handshake failed.
+// Makes ready for TLS on an accepted connection, whose handshake
+// `destrier_tls_shake` then does; NULL when that cannot be.
 DestrierTls *destrier_tls_accept(DestrierTlsServer *server, int socket) {
     DestrierTls *tls = calloc(1, sizeof(DestrierTls));
     if (tls == NULL) {
         return NULL;
     }
     tls->socket = socket;
+    tls->ready_only = true;
     mbedtls_ssl_init(&tls->ssl);
     mbedtls_ssl_config_init(&tls->config);  // unused: the server's is shared
     mbedtls_x509_crt_init(&tls->roots);
@@ -973,15 +1073,22 @@ DestrierTls *destrier_tls_accept(DestrierTlsServer *server, int socket) {
         return NULL;
     }
     mbedtls_ssl_set_bio(&tls->ssl, tls, tls_send, tls_receive, NULL);
-    int result;
-    while ((result = mbedtls_ssl_handshake(&tls->ssl)) != 0) {
-        if (result != MBEDTLS_ERR_SSL_WANT_READ && result != MBEDTLS_ERR_SSL_WANT_WRITE) {
-            mbedtls_ssl_free(&tls->ssl);
-            mbedtls_ssl_config_free(&tls->config);
-            mbedtls_x509_crt_free(&tls->roots);
-            free(tls);
-            return NULL;
+    return tls;
+}
+
+// Goes on with a server's handshake as far as what has come allows: 1 once it
+// is done, 0 when more must come, -1 when it failed.
+int destrier_tls_shake(DestrierTls *tls) {
+    for (;;) {
+        int result = mbedtls_ssl_handshake(&tls->ssl);
+        if (result == 0) {
+            return 1;
+        }
+        if (result == MBEDTLS_ERR_SSL_WANT_READ) {
+            return 0;
+        }
+        if (result != MBEDTLS_ERR_SSL_WANT_WRITE) {
+            return -1;
         }
     }
-    return tls;
 }

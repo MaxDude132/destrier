@@ -172,12 +172,12 @@ impl Parser {
         self.at(&TokenKind::EndOfFile)
     }
 
-    fn advance(&mut self) -> Token {
-        let token = self.peek().clone();
+    fn advance(&mut self) -> &Token {
+        let position = self.position;
         if !self.at_end() {
             self.position += 1;
         }
-        token
+        &self.tokens[position.min(self.tokens.len() - 1)]
     }
 
     fn eat(&mut self, kind: &TokenKind) -> bool {
@@ -234,7 +234,7 @@ impl Parser {
 
     fn expect(&mut self, kind: &TokenKind, what: &str) -> Result<Token> {
         if self.at(kind) {
-            Ok(self.advance())
+            Ok(self.advance().clone())
         } else {
             Err(self.expected(what))
         }
@@ -242,7 +242,7 @@ impl Parser {
 
     fn expect_closing(&mut self, kind: &TokenKind, opening: Span, what: &str) -> Result<Token> {
         if self.at(kind) {
-            Ok(self.advance())
+            Ok(self.advance().clone())
         } else {
             Err(self.expected(what).with_related(opening, "opened here"))
         }
@@ -251,7 +251,7 @@ impl Parser {
     fn identifier(&mut self, what: &str) -> Result<Identifier> {
         match self.peek_kind().clone() {
             TokenKind::Identifier(name) => {
-                let token = self.advance();
+                let token = self.advance().clone();
                 Ok(Identifier {
                     name,
                     span: token.span,
@@ -271,7 +271,7 @@ impl Parser {
     /// keyword `in`, which a method may be called (`title.in(language)`).
     fn member_name(&mut self, what: &str) -> Result<Identifier> {
         if self.at(&TokenKind::In) {
-            let token = self.advance();
+            let token = self.advance().clone();
             return Ok(Identifier {
                 name: "in".to_string(),
                 span: token.span,
@@ -391,7 +391,7 @@ impl Parser {
                 continue;
             }
             if self.at(&TokenKind::RightBrace) {
-                let token = self.advance();
+                let token = self.advance().clone();
                 self.diagnostics.push(
                     Diagnostic::error("unexpected `}`", token.span)
                         .with_label("there is no open `{` for this to close"),
@@ -3474,7 +3474,7 @@ impl Parser {
     fn signed_number(&mut self) -> Result<(TokenKind, Span)> {
         let start = self.peek().span.start;
         let negative = self.eat(&TokenKind::Minus);
-        let token = self.advance();
+        let token = self.advance().clone();
         let kind = match token.kind {
             TokenKind::Integer(value) if negative => TokenKind::Integer(-value),
             TokenKind::Float(value) if negative => TokenKind::Float(-value),

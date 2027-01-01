@@ -10,6 +10,8 @@ Releases are built by [.github/workflows/release.yml](../.github/workflows/relea
 
 Each archive holds a folder `dst-<version>-<platform>/` with `dst` and `README.md`. [install.sh](../install.sh) downloads them.
 
+Each archive also gets an attestation, a statement signed by GitHub that this workflow built it from that commit; `install.sh --verify` checks it. Every action a workflow uses is pinned to a commit, and everything it downloads is checked against a SHA-256 written in the workflow.
+
 ## A tagged release
 
 1. Set `version` in `Cargo.toml` to the new version (say `1.1.0`), run `cargo build` so `Cargo.lock` follows, and merge that to `main`.
@@ -57,6 +59,10 @@ scripts/check-release.sh target/release/dst
 ```
 
 If Cargo already built `llvm-sys` against another LLVM, run `cargo clean -p llvm-sys` first.
+
+## The C libraries dst carries
+
+[runtime/bundled.txt](../runtime/bundled.txt) lists them with their versions and what was changed in each. Every Monday, [dependencies.yml](../.github/workflows/dependencies.yml) asks their repositories for newer ones (`scripts/check-bundled.py`) and looks the Rust crates up in the RustSec database (`cargo audit`); it fails when there is something to look at. After updating a library, change its line; to leave a version alone, name it at the end of the line.
 
 ## When GitHub has no macOS runner
 

@@ -21,6 +21,8 @@ curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh
 curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh -s -- --version 1.6.4 --dir /usr/local/bin
 ```
 
+`--verify` also checks that the archive was built by this repository's release workflow, from a statement GitHub signs: the sums are published in the same place as the archives, so they only show that the download is whole. It needs the [GitHub CLI](https://cli.github.com), signed in. By hand: `gh attestation verify dst-<version>-<platform>.tar.gz --repo MaxDude132/destrier`.
+
 Until the first version is tagged, only the nightly build exists, and the script says so: use `--nightly`. A nightly `dst --version` names its commit and date.
 
 Make sure the folder is on your `PATH` (`export PATH="$HOME/.local/bin:$PATH"` in your shell's profile).

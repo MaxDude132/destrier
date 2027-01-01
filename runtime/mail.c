@@ -67,52 +67,14 @@ static void mail_add_c(MailText *text, const char *bytes) {
     mail_add(text, bytes, strlen(bytes));
 }
 
-static size_t mail_characters(const char *bytes, size_t length) {
-    size_t count = 0;
-    for (size_t index = 0; index < length; index++) {
-        if (((unsigned char)bytes[index] & 0xC0) != 0x80) {
-            count++;
-        }
-    }
-    return count;
-}
-
 static void mail_field(MailText *text, const char *bytes, size_t length) {
     char size[32];
-    int written = snprintf(size, sizeof size, "%zu:", mail_characters(bytes, length));
-    mail_add(text, size, (size_t)written);
+    mail_add(text, size, field_start(size, length));
     mail_add(text, bytes, length);
 }
 
 static void mail_field_c(MailText *text, const char *bytes) {
     mail_field(text, bytes, strlen(bytes));
-}
-
-// The fields of `bytes`, each copied (NUL-terminated), at most `room`.
-static size_t mail_fields(const char *bytes, size_t length, char **fields, size_t room) {
-    size_t count = 0;
-    const char *at = bytes;
-    const char *end = bytes + length;
-    while (at < end && count < room) {
-        char *colon;
-        unsigned long long characters = strtoull(at, &colon, 10);
-        if (colon >= end || *colon != ':') {
-            break;
-        }
-        const char *start = colon + 1;
-        const char *stop = start;
-        while (characters > 0 && stop < end) {
-            stop++;
-            while (stop < end && ((unsigned char)*stop & 0xC0) == 0x80) {
-                stop++;
-            }
-            characters--;
-        }
-        fields[count] = strndup(start, (size_t)(stop - start));
-        count++;
-        at = stop;
-    }
-    return count;
 }
 
 // ----- The connection -------------------------------------------------------------------
@@ -1267,7 +1229,7 @@ String *destrier_mail_run(String *operation, String *arguments) {
     MailText out = {0};
     mail_add(&out, "", 0);
     char *fields[MAIL_FIELD_COUNT] = {0};
-    size_t count = mail_fields(arguments->bytes, (size_t)arguments->length, fields,
+    size_t count = fields_into(arguments->bytes, (size_t)arguments->length, fields,
                                MAIL_FIELD_COUNT);
     for (size_t index = count; index < MAIL_FIELD_COUNT; index++) {
         fields[index] = strdup("");

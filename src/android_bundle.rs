@@ -2,7 +2,7 @@
 //!
 //! The program is built once per processor (`arm64-v8a` for phones,
 //! `x86_64` for the emulator) as the library `libmain.so`, which SDL's
-//! Android activity loads beside SDL3 and wgpu-native and starts (runtime.c,
+//! Android activity loads beside SDL3 and wgpu-native and starts (apps.c,
 //! DESTRIER_ANDROID_APP): Destrier's own (runtime/android, which adds the
 //! back button, the last save before the app pauses, and notifications)
 //! over SDL's (`org.libsdl.app.SDLActivity`). The bundle is made with the

@@ -367,6 +367,85 @@ static uint32_t text_table(const GraphicsFont *font, const char *tag) {
     return 0;
 }
 
+static bool text_glyph_fits(const GraphicsFont *font, int32_t glyph, int depth) {
+    const stbtt_fontinfo *info = &font->info;
+    if (info->cff.size > 0) {
+        return true;  // (its reads stop at the table's end)
+    }
+    if (glyph < 0 || glyph >= info->numGlyphs || depth > 8) {
+        return false;
+    }
+    bool wide = info->indexToLocFormat != 0;
+    int64_t place = (int64_t)info->loca + (int64_t)glyph * (wide ? 4 : 2);
+    if (place + (wide ? 8 : 4) > font->length) {
+        return false;
+    }
+    int64_t start = wide ? text_u32(font, (uint32_t)place) : 2 * text_u16(font, (uint32_t)place);
+    int64_t end =
+        wide ? text_u32(font, (uint32_t)place + 4) : 2 * text_u16(font, (uint32_t)place + 2);
+    if (start == end) {
+        return true;  // nothing to draw
+    }
+    int64_t at = info->glyf + start;
+    if (at + 10 > font->length) {
+        return false;
+    }
+    int32_t contours = text_i16(font, (uint32_t)at);
+    at += 10;
+    if (contours < 0) {
+        // Made of other glyphs, each with its place and its size.
+        for (;;) {
+            if (at + 4 > font->length) {
+                return false;
+            }
+            uint32_t flags = text_u16(font, (uint32_t)at);
+            if (!text_glyph_fits(font, (int32_t)text_u16(font, (uint32_t)at + 2), depth + 1)) {
+                return false;
+            }
+            at += 4 + (flags & 1 ? 4 : 2) + (flags & 8 ? 2 : flags & 64 ? 4 : flags & 128 ? 8 : 0);
+            if (at > font->length) {
+                return false;
+            }
+            if (!(flags & 32)) {
+                return true;
+            }
+        }
+    }
+    if (contours == 0) {
+        return true;
+    }
+    if (at + 2 * (int64_t)contours + 2 > font->length) {
+        return false;
+    }
+    // Each contour ends after the one before it.
+    int64_t last = -1;
+    for (int32_t contour = 0; contour < contours; contour++) {
+        int64_t point = text_u16(font, (uint32_t)(at + 2 * contour));
+        if (point < last) {
+            return false;
+        }
+        last = point;
+    }
+    at += 2 * (int64_t)contours;
+    at += 2 + (int64_t)text_u16(font, (uint32_t)at);
+    // The points' flags, then what they say the coordinates take.
+    int64_t taken = 0;
+    for (int64_t point = 0; point <= last; point++) {
+        if (at + 2 > font->length) {
+            return false;
+        }
+        unsigned char flags = info->data[at++];
+        int64_t each = (flags & 2 ? 1 : flags & 16 ? 0 : 2) + (flags & 4 ? 1 : flags & 32 ? 0 : 2);
+        taken += each;
+        if (flags & 8) {
+            int64_t more = info->data[at++];
+            taken += each * (more < last - point ? more : last - point);
+            point += more;
+        }
+    }
+    return at + taken <= font->length;
+}
+
 static uint32_t text_tag(const char *tag) {
     return (uint32_t)(unsigned char)tag[0] << 24 | (uint32_t)(unsigned char)tag[1] << 16 |
            (uint32_t)(unsigned char)tag[2] << 8 | (uint32_t)(unsigned char)tag[3];
@@ -376,6 +455,21 @@ static bool text_feature(const GraphicsFont *font, uint32_t table, uint32_t scri
                          const char *feature, uint8_t *wanted, uint32_t lookups);
 
 static bool text_font_read(GraphicsFont *font, const unsigned char *data, int offset) {
+    // Every table is in the file, or the file is not read at all.
+    font->info.data = (unsigned char *)data;
+    if ((int64_t)offset + 12 > font->length) {
+        return false;
+    }
+    int64_t tables = text_u16(font, (uint32_t)offset + 4);
+    if (offset + 12 + 16 * tables > font->length) {
+        return false;
+    }
+    for (int64_t index = 0; index < tables; index++) {
+        uint32_t entry = (uint32_t)(offset + 12 + 16 * index);
+        if ((int64_t)text_u32(font, entry + 8) + text_u32(font, entry + 12) > font->length) {
+            return false;
+        }
+    }
     if (!stbtt_InitFont(&font->info, data, offset)) {
         // A font of pictures has no outlines, which stb_truetype asks for:
         // its characters' table and its measures are enough.
@@ -1029,6 +1123,9 @@ static bool text_layered(const GraphicsFont *font, int32_t glyph, double pixels_
     int box[4] = {1 << 20, 1 << 20, -(1 << 20), -(1 << 20)};
     for (uint32_t layer = 0; layer < count; layer++) {
         int part[4] = {0, 0, 0, 0};
+        if (!text_glyph_fits(font, (int32_t)text_u16(font, first + 4 * layer), 0)) {
+            return false;
+        }
         stbtt_GetGlyphBitmapBox(&font->info, (int)text_u16(font, first + 4 * layer), scale, scale,
                                 &part[0], &part[1], &part[2], &part[3]);
         if (part[2] > part[0] && part[3] > part[1]) {

@@ -4,6 +4,7 @@
 #     curl -fsSL https://raw.githubusercontent.com/MaxDude132/destrier/main/install.sh | sh
 #     curl -fsSL .../install.sh | sh -s -- --nightly
 #     sh install.sh --version 1.6.4 --dir /usr/local/bin
+#     sh install.sh --verify
 #
 # It picks the archive for this system, checks it against the release's
 # SHA256SUMS, and puts `dst` in ~/.local/bin unless --dir says otherwise.
@@ -15,14 +16,17 @@ repository=MaxDude132/destrier
 base=${DESTRIER_RELEASES_URL:-https://github.com/$repository/releases/download}
 version=latest
 directory=$HOME/.local/bin
+verify=no
 
 usage() {
     cat <<'TEXT'
-Usage: install.sh [--version X.Y.Z | --nightly] [--dir folder]
+Usage: install.sh [--version X.Y.Z | --nightly] [--dir folder] [--verify]
 
   --version X.Y.Z  install that release instead of the latest one
   --nightly        install the nightly build of main
   --dir folder     where to put dst (default: ~/.local/bin)
+  --verify         also check GitHub's signed statement that the release
+                   workflow built the archive (needs the GitHub CLI, gh)
 TEXT
 }
 
@@ -31,6 +35,7 @@ while [ $# -gt 0 ]; do
         --version) version=${2:?--version needs a version, like 1.6.4}; version=${version#v}; shift 2 ;;
         --nightly) version=nightly; shift ;;
         --dir) directory=${2:?--dir needs a folder}; shift 2 ;;
+        --verify) verify=yes; shift ;;
         -h | --help) usage; exit 0 ;;
         *) echo "install.sh: unknown option \`$1\`" >&2; usage >&2; exit 2 ;;
     esac
@@ -112,6 +117,13 @@ else
     actual=$(shasum -a 256 "$work/$archive" | cut -d ' ' -f 1)
 fi
 [ "$actual" = "$expected" ] || fail "$archive does not match its SHA-256 sum; try again"
+# The sums come from where the archive does; the signed statement does not.
+if [ "$verify" = yes ]; then
+    command -v gh > /dev/null || fail "--verify needs the GitHub CLI (https://cli.github.com)"
+    gh attestation verify "$work/$archive" --repo "$repository" \
+        --signer-workflow "$repository/.github/workflows/release.yml" > /dev/null ||
+        fail "$archive has no signed statement that $repository's release workflow built it"
+fi
 
 tar -xzf "$work/$archive" -C "$work"
 mkdir -p "$directory"

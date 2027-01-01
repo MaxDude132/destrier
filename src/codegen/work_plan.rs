@@ -1,6 +1,6 @@
 //! Plans for passing a value from one copy of a page's program to another
 //! (`work` in library/device.dst): a constant the runtime walks (`WorkPlan`
-//! in runtime/runtime.c) saying, for each type, how its value is laid out,
+//! in runtime/pages.c) saying, for each type, how its value is laid out,
 //! so that the runtime writes it as bytes in a Web Worker and builds it
 //! again in the page.
 //!

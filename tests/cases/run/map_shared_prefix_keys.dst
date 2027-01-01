@@ -1,5 +1,5 @@
 // String keys that share long starts: each tree node keeps 8 bytes of its
-// key from where the keys that can reach it stop sharing (runtime.c,
+// key from where the keys that can reach it stop sharing (collections.c,
 // `key_skip`), found from the two keys bounding the node, and a lookup
 // keeps how much of its key it shares with the bounds it passed. Keys here
 // share starts of every length around 8 and 16 bytes, are added in a

@@ -27,6 +27,28 @@ false
 
 Two hashes of one password differ, because each has its own salt. Hashing takes about 20 MB of memory and a few tens of milliseconds, on purpose: it makes guessing passwords from a stolen database slow. These are OWASP's settings (19 MiB, 2 passes, 1 lane). A hash made with other Argon2id settings, by Destrier or by another language's library, is checked with its own settings, so stored hashes stay valid if the settings change.
 
+`verify_password` also takes no hash at all, for a name nobody has: it is then `false`, after as long as a wrong password takes. A sign-in that answers faster for a name that does not exist tells anyone which names do, so look the person up, then always check:
+
+```destrier
+from security import verify_password
+
+class Person {
+    name: String
+    password: String
+}
+
+fun found(name: String) -> Person? {
+    none
+}
+
+person = found("nobody")
+print(verify_password("a guess", person? { person.password }))
+```
+
+```text output
+false
+```
+
 ## Random tokens
 
 `random_token(bytes = 32)` gives that many random bytes from the system, in base64url: for API keys and session ids. (For links sent by mail, the [authentication](authentication.md) module has tokens that work once.)
@@ -78,11 +100,30 @@ match unseal(token, "another secret, also thirty-two characters") {
 the token was not sealed with this secret, or was changed
 ```
 
-This is what the server's [sessions](server.md#signing-in) use.
+When one secret seals several kinds of tokens, say what each is for: `seal(text, secret, purpose = "invitation")` makes a token that only `unseal(token, secret, purpose = "invitation")` opens, so a token of one kind never passes for another.
+
+```destrier
+from security import seal, unseal, TokenError
+
+secret = "a secret of thirty-two characters!"
+invitation = seal("ada@example.com", secret, purpose = "invitation")
+print(unseal(invitation, secret, purpose = "invitation")!)
+match unseal(invitation, secret) {
+    Failure(error) => print(error.message)
+    text => print(text)
+}
+```
+
+```text output
+ada@example.com
+the token was not sealed with this secret, or was changed
+```
+
+This is what the server's [sessions](server.md#signing-in), [`OneUse`](authentication.md) and [`oauth`](oauth.md) use, each with a purpose of its own, so an app needs one secret for all of them.
 
 ## JSON Web Tokens
 
-For tokens that other services read, `encode_jwt(claims, secret)` makes a JSON Web Token signed with HS256, from the claims' JSON, and `decode_jwt(token, secret)` checks one and gives its claims' JSON. `expires_in` adds the `exp` claim. `decode_jwt` fails when the token is not signed with HS256 (it accepts no other algorithm, and never `none`), when its signature is wrong, when `exp` has passed or when `nbf` has not come yet.
+For tokens that other services read, `encode_jwt(claims, secret)` makes a JSON Web Token signed with HS256, from the claims' JSON, and `decode_jwt(token, secret)` checks one and gives its claims' JSON. `expires_in` adds the `exp` claim. `decode_jwt` fails when the token is not signed with HS256 (it accepts no other algorithm, and never `none`), when its signature is wrong, when `exp` has passed, when `nbf` has not come yet, or when either is not a number.
 
 ```destrier
 from security import encode_jwt, decode_jwt, TokenError

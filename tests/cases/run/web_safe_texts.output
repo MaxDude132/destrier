@@ -1,0 +1,5 @@
+name=a%3B Domain=evil%0D%0Ax-admin: yes; Path=/a%3Bb; HttpOnly; SameSite=Lax
+https://ada.example/ false
+javascript:alert(1) true
+%20JaVa%09script:alert(1) true
+/javascript: false

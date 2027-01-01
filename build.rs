@@ -283,6 +283,7 @@ fn cross_archive(
                     let object = objects.join(format!("{index}.o"));
                     let output = std::process::Command::new(compiler)
                         .args(["-c", "-O2", "-w", "-Iruntime"])
+                        .args(HARDENING)
                         .args(flags)
                         .args(["-Iruntime/mbedtls/include", "-Iruntime/mbedtls/library"])
                         .args(["-Iruntime/webp", "-DWEBP_USE_THREAD"])
@@ -351,14 +352,47 @@ fn dst_libraries() {
     // The regex engine, also in `dst` itself, so that the type checker
     // reports bad literal patterns with the parser programs use.
     println!("cargo:rerun-if-changed=runtime/regex.c");
-    cc::Build::new()
+    let mut regex = cc::Build::new();
+    regex
         .file("runtime/regex.c")
         .opt_level(2)
-        .warnings(false)
-        .define("DESTRIER_REGEX_ENGINE_ONLY", None)
-        .compile("destrier_regex");
+        .define("DESTRIER_REGEX_ENGINE_ONLY", None);
+    warn(&mut regex);
+    regex.compile("destrier_regex");
     // `dst --version` shows it (the release workflow sets it for nightlies).
     println!("cargo:rerun-if-env-changed=DESTRIER_BUILD");
+}
+
+/// What stops a program rather than let it write past a buffer: a mark on
+/// the stack of functions with arrays, and the C library's checked copies.
+/// As the runtime is compiled (`hardening_flags` in src/driver.rs).
+const HARDENING: [&str; 3] = [
+    "-fstack-protector-strong",
+    "-U_FORTIFY_SOURCE",
+    "-D_FORTIFY_SOURCE=2",
+];
+
+/// Adds [`HARDENING`], which MinGW's C library has only in part.
+fn harden(build: &mut cc::Build) {
+    if std::env::var("CARGO_CFG_TARGET_OS").is_ok_and(|os| os != "windows") {
+        for flag in HARDENING {
+            build.flag(flag);
+        }
+    }
+}
+
+/// The C compiler's warnings for Destrier's own files, shown by Cargo and,
+/// with `DESTRIER_DENY_WARNINGS` (CI), errors: as scripts/check-runtime.sh
+/// does for the rest of the runtime.
+fn warn(build: &mut cc::Build) {
+    println!("cargo:rerun-if-env-changed=DESTRIER_DENY_WARNINGS");
+    build
+        .warnings(true)
+        .extra_warnings(false)
+        .flag_if_supported("-Werror=implicit-function-declaration")
+        .flag_if_supported("-Werror=int-conversion")
+        .flag_if_supported("-Werror=incompatible-pointer-types")
+        .warnings_into_errors(std::env::var_os("DESTRIER_DENY_WARNINGS").is_some());
 }
 
 /// The archives `dst` carries for programs: mimalloc, and the bundled
@@ -381,11 +415,24 @@ fn program_libraries() {
     println!("cargo:rerun-if-changed=runtime/webp");
     println!("cargo:rerun-if-changed=runtime/tls.c");
     println!("cargo:rerun-if-changed=runtime/argon2.c");
-    let mut build = cc::Build::new();
-    build
-        .file("runtime/sqlite/sqlite3.c")
-        .file("runtime/tls.c")
+    // Destrier's own files, with the compiler's warnings; the libraries
+    // below are as their authors wrote them.
+    let mut own = cc::Build::new();
+    own.file("runtime/tls.c")
         .file("runtime/argon2.c")
+        .include("runtime/mbedtls/include")
+        .include("runtime/mbedtls/library")
+        .opt_level(2)
+        .debug(false)
+        .force_frame_pointer(true)
+        .cargo_metadata(false);
+    harden(&mut own);
+    warn(&mut own);
+    let mut build = cc::Build::new();
+    harden(&mut build);
+    build
+        .objects(own.compile_intermediates())
+        .file("runtime/sqlite/sqlite3.c")
         .include("runtime/mbedtls/include")
         .include("runtime/mbedtls/library")
         .include("runtime/webp")

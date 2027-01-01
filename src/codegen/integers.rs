@@ -3,7 +3,7 @@
 //! small integer in its upper 63 bits (`value * 2 + 1`); otherwise it points
 //! to a counted big integer of the runtime. Small arithmetic is done here,
 //! with one test of the tag bits; anything else calls the runtime (see the
-//! Integers section of `runtime/runtime.c`).
+//! Integers section of `runtime/integers.c`).
 
 use inkwell::IntPredicate;
 use inkwell::attributes::{Attribute, AttributeLoc};

@@ -114,7 +114,7 @@ static int zip_by_count(const void *left, const void *right) {
 // longer than `longest` bits.
 static void zip_code_lengths(const uint32_t *counts, int symbols, int longest, uint8_t *lengths) {
     ZipCount used[ZIP_CODES];
-    int64_t tree[ZIP_CODES];
+    int64_t tree[ZIP_CODES] = {0};
     int n = 0;
     memset(lengths, 0, (size_t)symbols);
     for (int i = 0; i < symbols; i++) {
