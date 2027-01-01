@@ -1,0 +1,173 @@
+// The admin's API, as `dst` adds it to a program: what every admin has. Each
+// table has the routes of `table.dst`. `$name` is a gap that
+// `src/web/admin/writer.rs` fills (see `src/templates.rs`).
+
+//// add_account
+fun admin#add_account() -> () {
+    name = $environment("DESTRIER_ADMIN_NAME") ?? ""
+    password = $environment("DESTRIER_ADMIN_PASSWORD") ?? ""
+    made = $accounts.create(name = name, password = $hash(password), joined = $now())
+    match made {
+        Failure(error) => $panic("cannot add the admin account: {error.message}")
+        added => print("added the admin account `{added.name}`")
+    }
+}
+
+//// values
+class admin#Session {
+    admin: Int
+}
+
+class admin#Problem {
+    message: String
+    field: String = ""
+    code: Int = 400
+
+    fun status() -> Int {
+        self.code
+    }
+
+    fun from(error: $sql_error) -> admin#Problem {
+        admin#Problem(error.message, "", 500)
+    }
+}
+
+class admin#Credentials {
+    name: String
+    password: String
+}
+
+class admin#Choice {
+    id: Int
+    label: String
+}
+
+class admin#Hit {
+    table: String
+    id: Int
+    label: String
+}
+
+class admin#Ids {
+    ids: List<Int>
+}
+
+class admin#Done {
+    message: String
+}
+
+class admin#Deleted {
+    deleted: Int
+}
+
+class admin#Count {
+    table: String
+    total: Int
+    can_add: Bool
+}
+
+class admin#Change {
+    at: $instant
+    who: String
+    table: String
+    row: Int
+    label: String
+    done: String
+    fields: String
+}
+
+class admin#Home {
+    tables: List<admin#Count>
+    changes: List<admin#Change>
+}
+
+class admin#Stored {
+    path: String
+}
+
+//// accounts
+fun admin#who(session: admin#Session) -> $administrator ! admin#Problem {
+    found = $accounts.filter($accounts.id == session.admin).first()!
+    account = found ?? fail admin#Problem("signed out", "", 401)
+    $administrator(account.id, account.name)
+}
+
+fun admin#refused(error: $sql_error) -> admin#Problem {
+    admin#Problem(error.message, "", 400)
+}
+
+fun admin#kept(error: $sql_error) -> admin#Problem {
+    if error.message.lowercase().contains("foreign key") {
+        admin#Problem("other rows still refer to this one: change or delete them first", "", 400)
+    } else {
+        admin#refused(error)
+    }
+}
+
+//// sign_in
+@$server.post("/admin/api/sign-in", docs = false)
+fun admin#sign_in(request: $request, credentials: admin#Credentials) -> $sign_in<admin#Session> ! admin#Problem {
+    fun named(asked: $request) -> String {
+        credentials.name.lowercase()
+    }
+    // Passwords cannot be guessed at length, from one place nor from many.
+    limits = [
+        $limit(30, $duration.of_minutes(15), name = "admin sign-in from", key = $network),
+        $limit(300, $duration.of_hours(1), name = "admin sign-in as", key = named),
+    ]
+    fun refused(limit: $limit) -> Bool {
+        match limit.take(request) {
+            Failure(_) => true
+            _ => false
+        }
+    }
+    if limits.any(refused) {
+        fail admin#Problem("too many attempts: try again in a few minutes", "", 429)
+    }
+    found = $accounts.filter($accounts.name == credentials.name).first()!
+    // (Without an account it takes as long, and says the same.)
+    right = $verify(credentials.password, found? { found.password })
+    account = found ?? fail admin#Problem("wrong name or password", "", 401)
+    if !right {
+        fail admin#Problem("wrong name or password", "", 401)
+    }
+    $sign_in(admin#Session(account.id))
+}
+
+@$server.post("/admin/api/sign-out", docs = false)
+fun admin#sign_out() -> $sign_out {
+    $sign_out()
+}
+
+@$server.get("/admin/api/me", docs = false)
+fun admin#me(session: $signed_in<admin#Session>) -> $administrator ! admin#Problem {
+    admin#who(session)!
+}
+
+//// search
+@$server.get("/admin/api/search", docs = false)
+fun admin#search(session: $signed_in<admin#Session>, q: String = "") -> List<admin#Hit> ! admin#Problem {
+    who = admin#who(session)!
+    none#: List<admin#Hit> = []
+    $hits
+    $joined
+}
+
+//// changes
+fun admin#note(who: $administrator, table: String, row: Int, label: String, done: String, fields: String = "") -> () ! $sql_error {
+    $changes.create(at = $now(), who = who.name, table_name = table, row_id = row, label = label, done = done, fields = fields)!
+    ()
+}
+
+fun admin#change(change: $changes) -> admin#Change {
+    admin#Change(change.at, change.who, change.table_name, change.row_id, change.label, change.done, change.fields)
+}
+
+//// home
+@$server.get("/admin/api/-/home", docs = false)
+fun admin#home(session: $signed_in<admin#Session>) -> admin#Home ! admin#Problem {
+    who = admin#who(session)!
+    tables: List<admin#Count> = [$counts]
+    changes: List<admin#Change> = $recent
+    admin#Home(tables, changes)
+}

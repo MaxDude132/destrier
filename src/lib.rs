@@ -64,6 +64,7 @@ pub mod sql;
 pub mod stable;
 pub mod stores;
 pub mod syntax;
+pub mod templates;
 pub mod testing;
 pub mod tree;
 pub mod types;
