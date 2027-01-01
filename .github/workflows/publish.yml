@@ -1,0 +1,210 @@
+name: Publish packages
+
+# After the Release workflow publishes a tagged release vX.Y.Z, this
+# publishes it to:
+#
+# - Docker Hub, as maxdude132/destrier:X.Y.Z, X.Y, X and latest, for
+#   linux/amd64 and linux/arm64 (packaging/Dockerfile);
+# - the Homebrew tap MaxDude132/homebrew-tap, as Formula/destrier.rb
+#   (packaging/homebrew-formula.sh).
+#
+# Both are checked first: the image compiles and runs a program on each
+# platform, and the formula installs and passes `brew test` on macOS and
+# Linux. A pull request that changes them checks them against the latest
+# release and publishes nothing. To publish a release again (or one made
+# before this workflow existed), run it by hand with its version.
+#
+# Needs these repository secrets (see docs/releasing.md):
+#   DOCKERHUB_USERNAME, DOCKERHUB_TOKEN  Docker Hub user and access token
+#   HOMEBREW_TAP_TOKEN                   token that can push to the tap
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  pull_request:
+    paths:
+      - packaging/**
+      - install.sh
+      - .github/workflows/publish.yml
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Release to publish, like 1.0.0
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: maxdude132/destrier
+  TAP: MaxDude132/homebrew-tap
+
+jobs:
+  version:
+    # Release also runs for nightly builds and pull requests: only a
+    # successful run on a v* tag publishes anything.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      EVENT: ${{ github.event_name }}
+      INPUT: ${{ inputs.version }}
+      TAG: ${{ github.event.workflow_run.head_branch }}
+    steps:
+      - id: version
+        run: |
+          case $EVENT in
+            workflow_dispatch) version=${INPUT#v}; publish=true ;;
+            workflow_run) version=${TAG#v}; publish=true ;;
+            # The newest release whose archives are already uploaded: a
+            # release made on GitHub's page gets them only when its build ends.
+            *) version=$(gh api "repos/$GH_REPO/releases" --jq \
+                 '[.[] | select(.prerelease | not) | select(any(.assets[]; .name == "SHA256SUMS"))][0].tag_name')
+               version=${version#v}; publish=false ;;
+          esac
+          if ! echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+            echo "::error::\`$version\` is not a version like 1.0.0"
+            exit 1
+          fi
+          # The archives must be there: the formula and the image use them.
+          gh release download "v$version" --pattern SHA256SUMS --dir /tmp
+          echo "Version $version, publish: $publish"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+  image:
+    needs: version
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-qemu-action@v3
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build for each platform and check it
+        # A program is compiled and run on each platform, which proves dst,
+        # its C compiler and the C library work together there.
+        run: |
+          echo 'print("Hello, world")' > /tmp/hello.dst
+          for platform in linux/amd64 linux/arm64; do
+            docker buildx build --platform "$platform" --load \
+              --build-arg DST_VERSION="$VERSION" \
+              --file packaging/Dockerfile --tag destrier-test .
+            docker run --rm --platform "$platform" destrier-test --version | tee /tmp/version
+            [ "$(cat /tmp/version)" = "dst $VERSION" ]
+            docker run --rm --platform "$platform" -v /tmp:/src destrier-test run hello.dst | tee /tmp/output
+            [ "$(cat /tmp/output)" = "Hello, world" ]
+          done
+          docker image ls destrier-test
+
+      - name: Sign in to Docker Hub
+        if: needs.version.outputs.publish == 'true'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Push to Docker Hub
+        if: needs.version.outputs.publish == 'true'
+        run: |
+          major=${VERSION%%.*}
+          minor=${VERSION%.*}
+          docker buildx build --platform linux/amd64,linux/arm64 --push \
+            --build-arg DST_VERSION="$VERSION" --file packaging/Dockerfile \
+            --tag "$IMAGE:$VERSION" --tag "$IMAGE:$minor" --tag "$IMAGE:$major" --tag "$IMAGE:latest" .
+          docker buildx imagetools inspect "$IMAGE:$VERSION"
+
+  formula:
+    needs: version
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write the formula
+        run: |
+          gh release download "v$VERSION" --pattern SHA256SUMS --dir /tmp
+          packaging/homebrew-formula.sh "$VERSION" /tmp/SHA256SUMS > destrier.rb
+          cat destrier.rb
+      - uses: actions/upload-artifact@v4
+        with:
+          name: formula
+          path: destrier.rb
+
+  test-formula:
+    needs: formula
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-26, ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_FROM_API: ""
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: formula
+      - name: Install, test and audit the formula from a local tap
+        run: |
+          if ! command -v brew > /dev/null; then
+            if [ -x /home/linuxbrew/.linuxbrew/bin/brew ]; then
+              eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+            else
+              # GitHub's arm64 Linux runners come without Homebrew.
+              NONINTERACTIVE=1 /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+              eval "$(/home/linuxbrew/.linuxbrew/bin/brew shellenv)"
+            fi
+          fi
+          brew --version
+          brew tap-new --no-git local/test
+          cp destrier.rb "$(brew --repository local/test)/Formula/destrier.rb"
+          brew install local/test/destrier
+          dst --version
+          brew test local/test/destrier
+          brew audit --formula local/test/destrier
+          brew style local/test/destrier
+
+  tap:
+    needs: [version, test-formula]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: formula
+      - name: Push the formula to the tap
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::The HOMEBREW_TAP_TOKEN secret is not set (see docs/releasing.md)"
+            exit 1
+          fi
+          # The tap may still be empty, with no branch yet.
+          git clone "https://x-access-token:$TOKEN@github.com/$TAP.git" tap
+          cd tap
+          git checkout -B main
+          mkdir -p Formula
+          cp ../destrier.rb Formula/destrier.rb
+          git add Formula/destrier.rb
+          if git diff --cached --quiet; then
+            echo "The tap already has this formula."
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit -m "destrier $VERSION"
+          git push origin HEAD:main
